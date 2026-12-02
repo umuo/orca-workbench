@@ -1,0 +1,515 @@
+import { access, readdir, stat } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { constants } from 'node:fs';
+import { homedir } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { z } from 'zod';
+import { allowlistedEnv } from '../policy.mjs';
+
+const execFileAsync = promisify(execFile);
+let cachedLoginShellDirs = null;
+let pathHydratedOnce = false;
+
+export function resetPathDiscoveryCache() {
+  cachedLoginShellDirs = null;
+  pathHydratedOnce = false;
+}
+
+export const DEFAULT_CAPABILITIES = Object.freeze({
+  sessions: false,
+  resumeSession: false,
+  cancel: false,
+  steering: false,
+  approval: false,
+  usage: false,
+  planMode: false,
+  delegate: false,
+});
+
+export const customAcpConfigSchema = z.object({
+  id: z.string().regex(/^[a-z][a-z0-9_-]{1,39}$/, 'ID 需以小写字母开头，仅含小写字母、数字、-、_'),
+  name: z.string().trim().min(1).max(64),
+  vendor: z.string().trim().min(1).max(48).default('Custom'),
+  command: z.string().trim().min(1).max(512),
+  args: z.array(z.string().max(256)).max(24).default([]),
+  defaultMode: z.enum(['read-only', 'workspace-write']).default('read-only'),
+  enabled: z.boolean().default(true),
+  description: z.string().trim().max(240).optional().default(''),
+});
+
+export async function isExecutableFile(file) {
+  if (!file || typeof file !== 'string') return false;
+  try {
+    await access(file, constants.X_OK);
+    return (await stat(file)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+async function resolveMacLoginShellPath() {
+  if (process.platform !== 'darwin') return [];
+  if (cachedLoginShellDirs !== null) return cachedLoginShellDirs;
+  try {
+    const shell = process.env.SHELL && path.isAbsolute(process.env.SHELL) ? process.env.SHELL : '/bin/zsh';
+    const { stdout } = await execFileAsync(shell, ['-lc', 'printf "__SA_PATH__%s__SA_END__" "$PATH"'], {
+      timeout: 3000,
+      maxBuffer: 256 * 1024,
+      shell: false,
+    });
+    const match = String(stdout ?? '').match(/__SA_PATH__([\s\S]*?)__SA_END__/);
+    if (match?.[1]) {
+      cachedLoginShellDirs = [...new Set(match[1].split(path.delimiter).filter(path.isAbsolute))];
+      return cachedLoginShellDirs;
+    }
+  } catch {}
+  cachedLoginShellDirs = [];
+  return cachedLoginShellDirs;
+}
+
+async function discoverExternalVolumeBinDirs() {
+  if (process.platform !== 'darwin') return [];
+  try {
+    const entries = await readdir('/Volumes');
+    const candidates = [];
+    for (const vol of entries) {
+      if (!vol || vol.startsWith('.') || vol === 'Macintosh HD') continue;
+      const volRoot = path.join('/Volumes', vol);
+      candidates.push(
+        path.join(volRoot, 'envs', 'antigravity-cli', 'bin'),
+        path.join(volRoot, 'antigravity-cli', 'bin'),
+        path.join(volRoot, '.antigravity', 'bin'),
+        path.join(volRoot, '.local', 'bin'),
+      );
+    }
+    const checked = await Promise.allSettled(
+      candidates.map(async dir => ((await stat(dir)).isDirectory() ? dir : null)),
+    );
+    return checked
+      .filter(r => r.status === 'fulfilled' && Boolean(r.value))
+      .map(r => r.value);
+  } catch {
+    return [];
+  }
+}
+
+async function getCandidatePathDirs(envPath = process.env.PATH ?? '') {
+  const dirs = new Set(envPath.split(path.delimiter).filter(path.isAbsolute));
+  if (process.platform === 'darwin') {
+    const [loginDirs, extVolDirs] = await Promise.all([
+      resolveMacLoginShellPath(),
+      discoverExternalVolumeBinDirs(),
+    ]);
+    for (const d of loginDirs) dirs.add(d);
+
+    const home = homedir();
+    for (const extra of [
+      path.join(home, '.local', 'bin'),
+      path.join(home, '.antigravity', 'bin'),
+      '/opt/homebrew/bin',
+      '/usr/local/bin',
+      path.join(home, '.npm-global', 'bin'),
+    ]) {
+      dirs.add(extra);
+    }
+    // Also check latest nvm node bin when launched from macOS Finder/Dock (minimal launchd PATH).
+    try {
+      const nvmDir = path.join(home, '.nvm', 'versions', 'node');
+      const versions = (await readdir(nvmDir)).sort().reverse();
+      if (versions[0]) dirs.add(path.join(nvmDir, versions[0], 'bin'));
+    } catch {}
+
+    for (const d of extVolDirs) dirs.add(d);
+  }
+  return [...dirs];
+}
+
+function buildProxyUrl(scheme, host, portStr) {
+  const cleanHost = String(host || '').trim();
+  const port = Number.parseInt(String(portStr || '').trim(), 10);
+  if (!cleanHost || !Number.isFinite(port) || port <= 0 || port > 65535) return null;
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(cleanHost)) return `${cleanHost}:${port}`;
+  const formattedHost = cleanHost.includes(':') && !cleanHost.startsWith('[') ? `[${cleanHost}]` : cleanHost;
+  return `${scheme}://${formattedHost}:${port}`;
+}
+
+/**
+ * Parse `scutil --proxy` output into explicit HTTP/HTTPS/SOCKS proxy URLs and NO_PROXY list.
+ */
+export function parseMacScutilProxy(output) {
+  const scalars = {};
+  const exceptions = [];
+  let inExceptions = false;
+
+  for (const line of String(output ?? '').split(/\r?\n/)) {
+    if (inExceptions) {
+      if (/^\s*\}/.test(line)) {
+        inExceptions = false;
+        continue;
+      }
+      const item = line.match(/^\s*\d+\s*:\s*(.+)$/);
+      if (item?.[1]) exceptions.push(item[1].trim());
+      continue;
+    }
+    if (/^\s*ExceptionsList\s*:\s*<array>\s*\{/.test(line)) {
+      inExceptions = true;
+      continue;
+    }
+    if (/^\s*[A-Za-z0-9_]+\s*:\s*<[^>]+>\s*\{/.test(line)) continue;
+    const kv = line.match(/^\s*([A-Za-z0-9_]+)\s*:\s*(.+)$/);
+    if (kv) scalars[kv[1]] = kv[2].trim();
+  }
+
+  const httpProxy = scalars.HTTPEnable === '1'
+    ? buildProxyUrl('http', scalars.HTTPProxy, scalars.HTTPPort)
+    : null;
+  const httpsProxy = scalars.HTTPSEnable === '1'
+    ? buildProxyUrl('http', scalars.HTTPSProxy, scalars.HTTPSPort)
+    : null;
+  const socksProxy = scalars.SOCKSEnable === '1'
+    ? buildProxyUrl('socks5', scalars.SOCKSProxy, scalars.SOCKSPort)
+    : null;
+  const noProxy = (exceptions.length > 0 || scalars.ExcludeSimpleHostnames === '1')
+    ? [...new Set([...exceptions, 'localhost', '127.0.0.1'].filter(Boolean))].join(',')
+    : null;
+
+  return { httpProxy, httpsProxy, socksProxy, noProxy };
+}
+
+/**
+ * Hydrate HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY from macOS System Preferences when launched via Finder/Dock.
+ */
+export async function hydrateMacGuiProxy() {
+  const empty = { proxyHydrated: false, httpProxy: null, httpsProxy: null, allProxy: null, noProxy: null };
+  if (process.platform !== 'darwin') return empty;
+  const existingKeys = ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'ALL_PROXY', 'all_proxy'];
+  if (existingKeys.some(key => Boolean(String(process.env[key] || '').trim()))) {
+    return empty;
+  }
+  try {
+    const { stdout } = await execFileAsync('/usr/sbin/scutil', ['--proxy'], {
+      timeout: 2000,
+      maxBuffer: 64 * 1024,
+      shell: false,
+    });
+    const parsed = parseMacScutilProxy(stdout);
+    if (parsed.httpProxy) process.env.HTTP_PROXY = parsed.httpProxy;
+    if (parsed.httpsProxy) process.env.HTTPS_PROXY = parsed.httpsProxy;
+    let allProxy = null;
+    if (!parsed.httpProxy && !parsed.httpsProxy && parsed.socksProxy) {
+      allProxy = parsed.socksProxy;
+      process.env.ALL_PROXY = allProxy;
+    }
+    const proxyHydrated = Boolean(parsed.httpProxy || parsed.httpsProxy || allProxy);
+    if (proxyHydrated && parsed.noProxy && !process.env.NO_PROXY && !process.env.no_proxy) {
+      process.env.NO_PROXY = parsed.noProxy;
+    }
+    return {
+      proxyHydrated,
+      httpProxy: parsed.httpProxy,
+      httpsProxy: parsed.httpsProxy,
+      allProxy,
+      noProxy: parsed.noProxy,
+    };
+  } catch {
+    return empty;
+  }
+}
+
+export async function hydrateMacGuiPath() {
+  const initialPath = process.env.PATH ?? '';
+  if (process.platform !== 'darwin') {
+    return { initialPath, hydratedPath: initialPath, addedDirs: [] };
+  }
+  const candidates = await getCandidatePathDirs(initialPath);
+  const existingSet = new Set(initialPath.split(path.delimiter).filter(Boolean));
+  const addedDirs = candidates.filter(dir => !existingSet.has(dir));
+  if (addedDirs.length > 0 || !pathHydratedOnce) {
+    process.env.PATH = [...new Set([...existingSet, ...candidates])].join(path.delimiter);
+    pathHydratedOnce = true;
+  }
+  return { initialPath, hydratedPath: process.env.PATH ?? '', addedDirs };
+}
+
+function mergeDirIntoPath(basePath, dir) {
+  const parts = String(basePath || '').split(path.delimiter).filter(Boolean);
+  if (dir && !parts.includes(dir)) parts.unshift(dir);
+  return parts.join(path.delimiter);
+}
+
+export async function findBinaryInPath(binaryName, envPath = process.env.PATH ?? '') {
+  if (!binaryName) return null;
+  if (path.isAbsolute(binaryName)) {
+    return (await isExecutableFile(binaryName)) ? binaryName : null;
+  }
+  const dirs = await getCandidatePathDirs(envPath);
+  for (const dir of dirs) {
+    const candidate = path.join(dir, binaryName);
+    if (await isExecutableFile(candidate)) return candidate;
+  }
+  return null;
+}
+
+const rawRepoRoot = fileURLToPath(new URL('../..', import.meta.url));
+const repoRoot = rawRepoRoot.includes('app.asar')
+  ? rawRepoRoot.replace(/app\.asar(?=[\\/]|$)/, 'app.asar.unpacked')
+  : rawRepoRoot;
+
+export function resolveUnpackedPath(p) {
+  if (typeof p !== 'string') return p;
+  return p.includes('app.asar') && !p.includes('app.asar.unpacked')
+    ? p.replace(/app\.asar(?=[\\/]|$)/, 'app.asar.unpacked')
+    : p;
+}
+
+async function resolveCodexAdapterEntry() {
+  const directJs = path.join(repoRoot, 'node_modules', '@agentclientprotocol', 'codex-acp', 'dist', 'index.js');
+  if (await isExecutableFile(directJs)) return directJs;
+  const binLink = path.join(repoRoot, 'node_modules', '.bin', 'codex-acp');
+  if (await isExecutableFile(binLink)) return binLink;
+  return null;
+}
+
+/**
+ * T3 Code–inspired Provider Drivers:
+ * Each driver declares its driverKind, metadata, detection logic, and RuntimeMode → launch config mapping.
+ */
+export const BUILT_IN_DRIVERS = Object.freeze([
+  {
+    driverKind: 'codex-acp',
+    id: 'codex',
+    name: 'Codex',
+    vendor: 'OpenAI',
+    async detect() {
+      const binary = await findBinaryInPath('codex');
+      const adapterBin = await resolveCodexAdapterEntry();
+      const hasAdapter = binary && Boolean(adapterBin);
+      if (!hasAdapter) {
+        return {
+          binary,
+          command: null,
+          args: [],
+          environment: {},
+          nativeAcp: false,
+          canExecute: false,
+          enabled: false,
+          capabilities: { ...DEFAULT_CAPABILITIES },
+        };
+      }
+      const isJsEntry = adapterBin.endsWith('.js');
+      return {
+        binary,
+        command: isJsEntry ? process.execPath : adapterBin,
+        args: isJsEntry ? [adapterBin] : [],
+        environment: allowlistedEnv(process.env, {
+          CODEX_PATH: binary,
+          INITIAL_AGENT_MODE: 'read-only',
+          MODEL_PROVIDER: 'openai',
+          NO_BROWSER: '1',
+          ...(isJsEntry ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
+        }),
+        nativeAcp: true,
+        canExecute: true,
+        enabled: true,
+        capabilities: {
+          ...DEFAULT_CAPABILITIES,
+          sessions: true,
+          cancel: true,
+          approval: true,
+          planMode: true,
+        },
+      };
+    },
+    buildLaunchEnv(profile, { mode }) {
+      return allowlistedEnv(profile.environment ?? process.env, {
+        CODEX_PATH: profile.environment?.CODEX_PATH ?? profile.binary ?? '',
+        INITIAL_AGENT_MODE: mode === 'workspace-write' ? 'workspace-write' : 'read-only',
+        MODEL_PROVIDER: profile.environment?.MODEL_PROVIDER ?? 'openai',
+        NO_BROWSER: '1',
+        ...(profile.command === process.execPath ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
+      });
+    },
+  },
+  {
+    driverKind: 'claude-acp',
+    id: 'claude',
+    name: 'Claude Code',
+    vendor: 'Anthropic',
+    async detect() {
+      const binary = await findBinaryInPath('claude');
+      const localAdapter = path.join(repoRoot, 'node_modules', '.bin', 'claude-code-acp');
+      const globalAdapter = await findBinaryInPath('claude-code-acp');
+      const adapterBin = (await isExecutableFile(localAdapter)) ? localAdapter : globalAdapter;
+      if (!binary || !adapterBin) {
+        return {
+          binary,
+          command: null,
+          args: [],
+          environment: {},
+          nativeAcp: false,
+          canExecute: false,
+          enabled: false,
+          capabilities: { ...DEFAULT_CAPABILITIES },
+        };
+      }
+      return {
+        binary,
+        command: adapterBin,
+        args: [],
+        environment: allowlistedEnv(process.env, { NO_BROWSER: '1' }),
+        nativeAcp: true,
+        canExecute: true,
+        enabled: true,
+        capabilities: {
+          ...DEFAULT_CAPABILITIES,
+          sessions: true,
+          cancel: true,
+          approval: true,
+          planMode: true,
+        },
+      };
+    },
+    buildLaunchEnv(profile) {
+      return allowlistedEnv(profile.environment ?? process.env, { NO_BROWSER: '1' });
+    },
+  },
+  {
+    driverKind: 'antigravity-acp',
+    id: 'antigravity',
+    name: 'Antigravity',
+    vendor: 'Google',
+    async detect() {
+      const override = process.env.SUPER_AGENT_AGY_PATH || process.env.AGY_PATH || '';
+      const binary = (override && (await isExecutableFile(override)))
+        ? override
+        : await findBinaryInPath('agy');
+      if (!binary) {
+        return {
+          binary: null,
+          command: null,
+          args: [],
+          environment: {},
+          nativeAcp: false,
+          canExecute: false,
+          enabled: false,
+          capabilities: { ...DEFAULT_CAPABILITIES },
+        };
+      }
+      const mergedPath = mergeDirIntoPath(process.env.PATH ?? '', path.dirname(binary));
+      return {
+        binary,
+        command: binary,
+        args: ['acp'],
+        environment: allowlistedEnv(process.env, {
+          PATH: mergedPath,
+          AGY_CLI_DISABLE_AUTO_UPDATE: '1',
+        }),
+        nativeAcp: true,
+        canExecute: true,
+        enabled: true,
+        capabilities: {
+          ...DEFAULT_CAPABILITIES,
+          sessions: true,
+          resumeSession: true,
+          cancel: true,
+          approval: true,
+          planMode: true,
+        },
+      };
+    },
+    buildLaunchEnv(profile) {
+      const mergedSource = { ...process.env, ...(profile.environment ?? {}) };
+      const basePath = mergedSource.PATH || '';
+      const binDir = profile.binary ? path.dirname(profile.binary) : '';
+      return allowlistedEnv(mergedSource, {
+        ...(binDir ? { PATH: mergeDirIntoPath(basePath, binDir) } : {}),
+        AGY_CLI_DISABLE_AUTO_UPDATE: '1',
+      });
+    },
+  },
+  {
+    driverKind: 'opencode-acp',
+    id: 'opencode',
+    name: 'OpenCode',
+    vendor: 'OpenCode',
+    async detect() {
+      const binary = await findBinaryInPath('opencode');
+      if (!binary) {
+        return {
+          binary: null,
+          command: null,
+          args: [],
+          environment: {},
+          nativeAcp: false,
+          canExecute: false,
+          enabled: false,
+          capabilities: { ...DEFAULT_CAPABILITIES },
+        };
+      }
+      return {
+        binary,
+        command: binary,
+        args: ['acp'],
+        environment: allowlistedEnv(process.env),
+        nativeAcp: true,
+        canExecute: true,
+        enabled: true,
+        capabilities: {
+          ...DEFAULT_CAPABILITIES,
+          sessions: true,
+          cancel: true,
+          approval: true,
+        },
+      };
+    },
+    buildLaunchEnv(profile) {
+      return allowlistedEnv(profile.environment ?? process.env);
+    },
+  },
+]);
+
+export const CUSTOM_ACP_DRIVER = Object.freeze({
+  driverKind: 'custom-acp',
+  configSchema: customAcpConfigSchema,
+  async resolveInstance(rawConfig) {
+    const cfg = customAcpConfigSchema.parse(rawConfig);
+    const resolvedBin = await findBinaryInPath(cfg.command);
+    const executable = Boolean(resolvedBin);
+    return {
+      id: cfg.id,
+      name: cfg.name,
+      vendor: cfg.vendor,
+      description: cfg.description,
+      driverKind: 'custom-acp',
+      kind: 'external',
+      provider: cfg.vendor.toLowerCase(),
+      harness: 'external',
+      protocol: 'acp',
+      binary: resolvedBin,
+      command: resolvedBin || cfg.command,
+      args: cfg.args,
+      defaultMode: cfg.defaultMode,
+      environment: allowlistedEnv(process.env),
+      nativeAcp: executable,
+      canExecute: executable && cfg.enabled,
+      enabled: cfg.enabled,
+      isCustom: true,
+      capabilities: {
+        ...DEFAULT_CAPABILITIES,
+        sessions: executable,
+        cancel: executable,
+        approval: executable,
+      },
+    };
+  },
+  buildLaunchEnv(profile) {
+    return allowlistedEnv(profile.environment ?? process.env);
+  },
+});
+
+export function getDriverByKind(driverKind) {
+  if (driverKind === 'custom-acp') return CUSTOM_ACP_DRIVER;
+  return BUILT_IN_DRIVERS.find(d => d.driverKind === driverKind) ?? CUSTOM_ACP_DRIVER;
+}

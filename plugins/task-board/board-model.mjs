@@ -1,0 +1,293 @@
+export const BOARD_COLUMNS = Object.freeze([
+  { id: 'todo', label: '待办', emptyText: '暂无待办任务' },
+  { id: 'running', label: '执行中', emptyText: '暂无执行中任务' },
+  { id: 'attention', label: '等我处理', emptyText: '暂无待处理或异常任务' },
+  { id: 'done', label: '已完成', emptyText: '暂无已完成任务' },
+]);
+
+const TEST_TOOL_RE = /(?:run[_-]?tests?|workspace:run_tests|runWorkspaceTests|\b(?:tests?|testing|vitest|jest|pytest|mocha|ava|tap)\b|(?:cargo|go|npm|pnpm|yarn)\s+test|node\s+--test)/i;
+const TEST_OBJ_RE = /(?:跑|运行|执行|验证|补充).{0,8}测试|单元测试|回归测试|集成测试/;
+const ACTION_VERB_RE = /^(?:修复|验证|编写|实现|检查|重构|排查|分析|审查|更新|补充|优化|构建|测试|处理|设计|梳理|清理|合并)/;
+
+const KIND_LABELS = Object.freeze({
+  plan: '规划',
+  execute: '执行',
+  review: 'Agent 审查',
+  repair: '修复',
+  merge: '合并',
+});
+
+function oneLine(text, max = 140) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean;
+}
+
+export function cleanConversationTitle(title, manualTitle = false) {
+  const raw = String(title || '').trim();
+  if (!raw) return '未命名会话';
+  if (manualTitle) return oneLine(raw, 64);
+  let cleaned = raw.split(/\r?\n/)[0].trim();
+  const slashMatch = cleaned.match(/^\/(?:goal|plan)\s+(.+)$/i);
+  if (slashMatch?.[1]?.trim()) cleaned = slashMatch[1].trim();
+  const mentionMatch = cleaned.match(/^@[^\s@]+\s+(.+)$/);
+  if (mentionMatch?.[1]?.trim()) cleaned = mentionMatch[1].trim();
+  return oneLine(cleaned || raw, 64) || '未命名会话';
+}
+
+export function formatActorText(task) {
+  const role = String(task?.roleName || '').trim();
+  const agent = String(task?.agent || task?.agentId || '').trim();
+  if (role && agent) return `@${role} · ${agent}`;
+  if (role) return `@${role}`;
+  if (agent) return agent;
+  return 'Super Agent';
+}
+
+function deriveRunningAction(task) {
+  if (task?.state === 'CANCEL_REQUESTED') return '正在停止任务';
+  const toolName = String(task?.latestTool || '').trim();
+  const obj = oneLine(task?.objective || '', 80);
+
+  if (TEST_TOOL_RE.test(toolName) || TEST_OBJ_RE.test(obj)) {
+    return toolName ? `正在跑测试（${oneLine(toolName, 36)}）` : '正在跑测试';
+  }
+  if (toolName) {
+    return `正在执行工具：${oneLine(toolName, 40)}`;
+  }
+  if (task?.kind === 'review') return 'Agent 正在独立审查变更';
+  if (task?.kind === 'merge') return '正在准备本地合并';
+  if (task?.kind === 'repair') return '正在自动修复问题';
+  if (task?.kind === 'plan') return '正在拆解规划方案';
+  if (task?.state === 'WAITING_AGENT') return '等待执行 Agent 响应';
+
+  const clause = obj.split(/[，,。；;：:\n]/)[0].trim();
+  if (clause && clause.length <= 16) {
+    if (ACTION_VERB_RE.test(clause)) return `正在${clause}`;
+    if (!/[a-zA-Z]{5,}/.test(clause)) return `正在处理「${clause}」`;
+  }
+  return '正在执行任务';
+}
+
+function deriveApprovalAction(task) {
+  const ap = task?.pendingApproval || null;
+  if (ap?.targetBranch || ap?.kind === 'git_merge' || ap?.kind === 'merge') {
+    const target = ap.targetBranch || 'main';
+    const src = ap.branch ? `将 ${ap.branch} ` : '';
+    return `等你人工批准：${src}合并到 ${target}`;
+  }
+  if (ap?.title) {
+    const clean = String(ap.title).replace(/^(?:等待审批|请求批准|请求确认|批准)\s*[:：]?\s*/, '').trim();
+    if (clean) return `等你人工批准：${oneLine(clean, 80)}`;
+  }
+  const reason = oneLine(task?.waitingReason || '', 80);
+  return reason || '等待人工审批操作';
+}
+
+function deriveFailureAction(task, isInterrupted) {
+  const detail = oneLine(task?.waitingReason || task?.result || '', 90);
+  if (isInterrupted) {
+    if (detail) return detail.includes('中断') ? detail : `中断待核查：${detail}`;
+    return '执行中断，状态标记为中断待核查';
+  }
+  if (detail) return detail.includes('失败') ? detail : `执行失败：${detail}`;
+  return '执行失败，待人工排查';
+}
+
+/**
+ * Classifies one task record into one of the 4 board columns and produces
+ * explicit badges distinguishing Agent Review vs Human Approval vs Failure/Interruption.
+ */
+export function classifyTaskCard(task) {
+  const state = task?.state || 'CREATED';
+  const kind = task?.kind || 'execute';
+  const isReview = kind === 'review';
+  const isMerge = kind === 'merge';
+  const hasPendingApproval = Boolean(task?.pendingApproval) || state === 'WAITING_APPROVAL';
+  const objectiveText = oneLine(task?.objective || task?.task || task?.planKey || '未命名任务', 180);
+  const conversationTitle = cleanConversationTitle(task?.conversationTitle, task?.conversationManualTitle);
+  const actorText = formatActorText(task);
+  const kindLabel = KIND_LABELS[kind] || kind;
+  const isLatestRun = task?.isLatestRun !== false;
+  const runGoal = oneLine(task?.runGoal || '', 80);
+  const baseCard = {
+    taskId: task.taskId,
+    runId: task.runId,
+    runGoal,
+    isLatestRun,
+    conversationId: task.conversationId,
+    conversationTitle,
+    objectiveText,
+    actorText,
+    kindLabel,
+    state,
+  };
+
+  if (hasPendingApproval) {
+    return {
+      ...baseCard,
+      column: 'attention',
+      badgeText: '人工审批',
+      badgeTone: 'warn',
+      isHumanApproval: true,
+      isAgentReview: false,
+      isFailure: false,
+      pendingApprovalId: task?.pendingApproval?.id || null,
+      actionText: deriveApprovalAction(task),
+    };
+  }
+
+  if (state === 'FAILED' || state === 'INTERRUPTED') {
+    const isInterrupted = state === 'INTERRUPTED';
+    return {
+      ...baseCard,
+      column: 'attention',
+      badgeText: isInterrupted ? '中断待核查' : '执行失败',
+      badgeTone: 'danger',
+      isHumanApproval: false,
+      isAgentReview: isReview,
+      isFailure: true,
+      pendingApprovalId: null,
+      actionText: deriveFailureAction(task, isInterrupted),
+    };
+  }
+
+  if (state === 'RUNNING' || state === 'WAITING_AGENT' || state === 'CANCEL_REQUESTED') {
+    let badgeText = '执行中';
+    let badgeTone = 'info';
+    if (state === 'CANCEL_REQUESTED') {
+      badgeText = '确认停止中';
+      badgeTone = 'warn';
+    } else if (isReview) {
+      badgeText = 'Agent 审查';
+      badgeTone = 'info';
+    } else if (state === 'WAITING_AGENT') {
+      badgeText = '等待 Agent';
+    }
+    return {
+      ...baseCard,
+      column: 'running',
+      badgeText,
+      badgeTone,
+      isHumanApproval: false,
+      isAgentReview: isReview,
+      isFailure: false,
+      pendingApprovalId: null,
+      actionText: deriveRunningAction(task),
+    };
+  }
+
+  if (state === 'CREATED' || state === 'BLOCKED' || state === 'READY') {
+    const stateText = state === 'BLOCKED' ? '等待依赖' : state === 'CREATED' ? '已创建' : '待执行';
+    const badgeText = isReview ? `Agent 审查 · ${stateText}` : stateText;
+    const actionText = state === 'BLOCKED'
+      ? '等待前置依赖任务完成'
+      : (isReview ? '等待 Agent 开始独立审查' : '等待调度执行');
+    return {
+      ...baseCard,
+      column: 'todo',
+      badgeText,
+      badgeTone: 'neutral',
+      isHumanApproval: false,
+      isAgentReview: isReview,
+      isFailure: false,
+      pendingApprovalId: null,
+      actionText,
+    };
+  }
+
+  // SUCCEEDED / CANCELLED -> done
+  const isCancelled = state === 'CANCELLED';
+  let badgeText = isCancelled ? '已取消' : '已完成';
+  let badgeTone = isCancelled ? 'neutral' : 'success';
+  let actionText = isCancelled ? '任务已取消' : '任务执行完成';
+
+  if (!isCancelled && isReview) {
+    if (task?.acceptanceState === 'failed') {
+      badgeText = 'Agent 审查未通过';
+      badgeTone = 'danger';
+      actionText = oneLine(task?.result || 'Agent 审查未通过', 90);
+    } else {
+      badgeText = 'Agent 审查通过';
+      badgeTone = 'success';
+      actionText = oneLine(task?.result || 'Agent 独立审查已通过', 90);
+    }
+  } else if (!isCancelled && isMerge) {
+    badgeText = '已合并';
+    actionText = oneLine(task?.result || '已完成本地分支合并', 90);
+  } else if (!isCancelled && task?.result) {
+    actionText = oneLine(task.result, 90);
+  }
+
+  return {
+    ...baseCard,
+    column: 'done',
+    badgeText,
+    badgeTone,
+    isHumanApproval: false,
+    isAgentReview: isReview,
+    isFailure: false,
+    pendingApprovalId: null,
+    actionText,
+  };
+}
+
+function emptyColumnMap() {
+  return { todo: [], running: [], attention: [], done: [] };
+}
+
+/**
+ * Builds deduplicated column & swimlane view model from host task snapshot.
+ */
+export function buildBoardViewModel(snapshot, { scope = 'project', activeConversationId = null, swimlane = false } = {}) {
+  const rawTasks = Array.isArray(snapshot?.tasks) ? snapshot.tasks : [];
+  const rawConvs = Array.isArray(snapshot?.conversations) ? snapshot.conversations : [];
+  const convOrder = new Map(rawConvs.map((c, idx) => [c.id, idx]));
+
+  const seenTaskIds = new Set();
+  const columns = emptyColumnMap();
+  const laneMap = new Map();
+  let totalCount = 0;
+
+  for (const task of rawTasks) {
+    if (!task?.taskId || seenTaskIds.has(task.taskId)) continue;
+    seenTaskIds.add(task.taskId);
+    if (scope === 'conversation' && (!activeConversationId || task.conversationId !== activeConversationId)) {
+      continue;
+    }
+
+    const card = classifyTaskCard(task);
+    columns[card.column].push(card);
+    totalCount += 1;
+
+    if (swimlane) {
+      const convId = card.conversationId || 'unknown';
+      let lane = laneMap.get(convId);
+      if (!lane) {
+        lane = {
+          conversationId: convId,
+          conversationTitle: card.conversationTitle,
+          totalCount: 0,
+          columns: emptyColumnMap(),
+        };
+        laneMap.set(convId, lane);
+      }
+      lane.columns[card.column].push(card);
+      lane.totalCount += 1;
+    }
+  }
+
+  const swimlanes = swimlane
+    ? [...laneMap.values()].sort((a, b) => {
+        const ia = convOrder.has(a.conversationId) ? convOrder.get(a.conversationId) : 9999;
+        const ib = convOrder.has(b.conversationId) ? convOrder.get(b.conversationId) : 9999;
+        return ia - ib;
+      })
+    : [];
+
+  return {
+    totalCount,
+    columns,
+    swimlanes,
+  };
+}

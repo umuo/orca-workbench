@@ -1,0 +1,897 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' sa-plugin:; style-src 'self' sa-plugin:; connect-src 'none'; object-src 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Super Agent</title>
+  <link rel="stylesheet" href="./style.css">
+  <script src="./markdown.js" defer></script>
+  <script src="./sidebar-model.js" defer></script>
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <!-- LEFT SIDEBAR: Conversation Threads & Project Context (Codex Desktop style) -->
+  <aside class="sidebar">
+    <header class="brand">
+      <span class="logo" aria-hidden="true">◆</span>
+      <span class="brand-name">Super Agent</span>
+      <button id="collapse-sidebar" class="icon-btn sidebar-collapse-btn" title="折叠左侧栏 (⌘B)" aria-label="折叠左侧栏">◧</button>
+    </header>
+
+    <button id="new" class="primary-new">
+      <span>＋ 新建对话</span>
+      <kbd>⌘N</kbd>
+    </button>
+
+    <div class="sidebar-workspace">
+      <button id="pick-project" class="workspace-pill" title="点击切换本地工作空间目录">
+        <span class="ws-icon" aria-hidden="true">◫</span>
+        <span class="ws-text">
+          <strong id="project-name">super-agent</strong>
+          <small id="project-meta">读取 Git 状态…</small>
+        </span>
+        <span class="ws-switch">切换</span>
+      </button>
+      <div id="recent-projects" class="recent-projects hidden" aria-label="最近工作空间"></div>
+    </div>
+
+    <div class="sidebar-section history-section">
+      <div class="sidebar-label">
+        <span>对话线程</span>
+        <span id="thread-count" class="count-badge">0</span>
+      </div>
+      <input id="search-threads" class="search-input" type="search" placeholder="搜索对话…" aria-label="搜索对话线程">
+      <div id="sidebar-error" class="sidebar-error hidden" role="alert" aria-live="assertive">
+        <span id="sidebar-error-text" class="sidebar-error-text"></span>
+        <button id="sidebar-error-dismiss" type="button" class="sidebar-error-dismiss" title="关闭错误提示" aria-label="关闭错误提示">×</button>
+      </div>
+      <nav id="threads" aria-label="对话列表"></nav>
+    </div>
+
+    <div class="sidebar-bottom">
+      <div id="sidebar-plugin-views" class="sidebar-plugin-views hidden" aria-label="插件视图入口"></div>
+      <div class="sidebar-quick-links">
+        <button class="side-link-btn" data-view="roles" title="职位配置"><span>@</span> 职位</button>
+        <button class="side-link-btn" data-view="team" title="本地执行团队"><span>›_</span> 团队</button>
+      </div>
+      <button id="open-settings" class="sidebar-settings-btn">
+        <span>⚙ 设置</span>
+        <kbd>⌘,</kbd>
+      </button>
+    </div>
+  </aside>
+
+  <!-- CENTER MAIN AREA: Processing Timeline on Top + Pinned Composer at Bottom -->
+  <main class="main-area">
+    <header class="topbar">
+      <div class="breadcrumb">
+        <button id="toggle-sidebar" class="icon-btn topbar-sidebar-btn" title="展开/折叠左侧栏 (⌘B)" aria-label="切换左侧栏" aria-expanded="true">◧</button>
+        <span id="crumb-project" class="muted">super-agent</span>
+        <span class="sep">/</span>
+        <strong id="title">新对话</strong>
+        <span id="run-status-pill" class="pill hidden"></span>
+      </div>
+      <div class="topbar-actions">
+        <button id="theme-toggle" class="icon-btn" title="切换浅色/深色主题" aria-label="切换主题">◐</button>
+        <button id="toggle" class="ghost-btn" aria-controls="inspector" aria-expanded="false">
+          <span>检查器</span>
+          <span id="topbar-diff-count" class="mini-badge hidden">0</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- View 1: Main Conversation & Processing Workspace -->
+    <section id="view-workspace" class="view-pane workspace-pane">
+      <!-- Scrollable Processing Stream -->
+      <div id="timeline-scroll" class="timeline-scroll">
+        <div class="timeline-inner">
+          <!-- Empty State (Personal AI Chief-of-Staff welcome) -->
+          <div id="hero" class="hero-empty">
+            <div class="hero-emblem" aria-hidden="true">◆</div>
+            <h1>你好，有什么我可以帮你？</h1>
+            <p>我是你的私人 AI 管家——随时陪你聊思路、答疑与查进度；需要落地工程任务时，我会为你调动手下的执行 Agent 并行完成。支持 <code>/goal</code> 持续目标、<code>/</code> 技能命令与 <code>@</code> 指派。</p>
+            <div class="starter-chips">
+              <button type="button" class="starter-chip" data-prompt="帮我梳理一下当前项目的架构和最值得优先改进的 3 个点。">
+                聊聊架构与改进思路
+              </button>
+              <button type="button" class="starter-chip" data-prompt="/goal 检查当前项目并补充关键测试覆盖，直到全部测试通过。">
+                /goal 持续自治目标
+              </button>
+              <button type="button" class="starter-chip" data-prompt="@架构师 先设计接口契约，确认后让 @后端工程师 和 @前端工程师 并行实现，最后由 @审查官 独立审查。">
+                @角色 委派手下并行协作
+              </button>
+            </div>
+          </div>
+
+          <!-- Active Thread Feed (Multi-turn Conversation + Optional Delegated Agents + Approvals) -->
+          <div id="process-feed" class="process-feed hidden">
+            <!-- Multi-Turn Conversation History -->
+            <div id="conversation-turns" class="conversation-turns"></div>
+
+            <!-- Lightweight Thinking / Error Banner (visible even in pure Direct chat) -->
+            <div id="direct-feedback" class="feedback-bar hidden" role="status"></div>
+
+            <!-- Delegated Sub-Agents Execution Panel (collapsed to compact summary by default) -->
+            <section id="agent-turn" class="agent-turn hidden" aria-label="委派执行状态">
+              <div id="exec-summary-bar" class="exec-summary-bar">
+                <div class="exec-summary-main">
+                  <span id="exec-summary-dot" class="roster-dot" aria-hidden="true"></span>
+                  <span id="plan-summary" class="exec-summary-text"></span>
+                </div>
+                <div id="exec-inline-alerts" class="exec-inline-alerts hidden"></div>
+                <button type="button" id="btn-toggle-exec-detail" class="exec-toggle-btn" aria-expanded="false" aria-controls="exec-detail-body">
+                  <span id="exec-toggle-label">查看详情</span>
+                  <span class="exec-toggle-caret" aria-hidden="true">▾</span>
+                </button>
+              </div>
+
+              <div id="historical-run-banner" class="historical-run-banner hidden" role="status">
+                <span class="pill warn">历史轮次</span>
+                <span id="historical-run-label" class="historical-run-label"></span>
+                <button type="button" id="btn-return-latest-run" class="btn-secondary small">返回最新轮次</button>
+              </div>
+
+              <!-- Dedicated Approval Action Row(s) directly under Summary Bar -->
+              <div id="exec-approval-rows" class="exec-approval-rows hidden" aria-label="待审批操作"></div>
+
+              <div id="exec-detail-body" class="exec-detail-body hidden">
+                <div class="agent-turn-head">
+                  <span class="turn-avatar sa-av" aria-hidden="true">◆</span>
+                  <strong>委派执行详情</strong>
+                  <div id="run-controls" class="run-controls hidden">
+                    <button id="btn-run-auto" class="btn-primary small" title="唤醒常驻 Super Agent 监督循环：并行执行 → 跑测试 → 独立审查 → 定向修复 → 合并审批">⚡ 监督全流程</button>
+                    <button id="btn-run-parallel" class="btn-secondary small">并行执行就绪任务</button>
+                    <button id="btn-run-tests" class="btn-secondary small" title="在当前工作空间/Worktree 中运行项目测试并保存为审查证据">运行测试</button>
+                    <button id="btn-request-review" class="btn-secondary small">发起独立审查</button>
+                    <button id="btn-request-merge" class="btn-secondary small">申请合并</button>
+                    <button id="btn-cancel-run" class="btn-danger-ghost small">停止 Run</button>
+                  </div>
+                </div>
+
+                <div id="feedback-bar" class="feedback-bar hidden" role="status"></div>
+
+                <!-- Inline Pending Approvals (full detail view inside expanded panel) -->
+                <div id="approvals-section" class="approvals-wrap hidden">
+                  <div id="approvals-list" class="approvals-list"></div>
+                </div>
+
+                <!-- Concurrent Agents Status Bar + View Mode Switcher -->
+                <div id="concurrent-bar" class="concurrent-bar hidden">
+                  <div id="agent-filters" class="agent-filters" role="tablist" aria-label="按状态筛选并发 Agent"></div>
+                  <div id="agent-view-mode" class="segmented compact-seg" role="radiogroup" aria-label="并发视图模式">
+                    <button type="button" data-mode="split" class="active">列表 + 详情</button>
+                    <button type="button" data-mode="grid">并行多窗</button>
+                  </div>
+                </div>
+
+                <!-- Master-Detail Split View: Left Concurrent Agent List + Right Live Execution Process -->
+                <div id="agents-split" class="agents-split hidden">
+                  <div id="agents-roster" class="agents-roster" role="listbox" aria-label="并发 Agent 列表"></div>
+                  <div id="agent-detail" class="agent-detail" aria-live="polite"></div>
+                </div>
+
+                <!-- Side-by-Side Concurrent Grid View -->
+                <ol id="plan" class="task-list concurrent-grid hidden"></ol>
+              </div>
+            </section>
+          </div>
+        </div>
+      </div>
+
+      <!-- Bottom-Pinned Composer Dock (Minimal, typing-first) -->
+      <div class="composer-dock">
+        <div class="composer-dock-inner">
+          <div id="steer-conflict-bar" class="steer-conflict-bar hidden" role="alert"></div>
+          <div id="steer-status-bar" class="steer-status-bar hidden" role="status" aria-live="polite"></div>
+          <section id="queue-panel" class="queue-panel hidden" aria-label="待发送消息队列">
+            <div class="queue-panel-head">
+              <div class="queue-panel-title-wrap">
+                <strong id="queue-panel-title">待发送队列 (0)</strong>
+                <span id="queue-pause-pill" class="pill warn hidden">已暂停</span>
+              </div>
+              <button type="button" id="btn-resume-queue" class="btn-primary small hidden">▶ 恢复队列</button>
+            </div>
+            <div id="queue-pause-reason" class="queue-pause-reason hidden" role="status"></div>
+            <ol id="queue-list" class="queue-list"></ol>
+          </section>
+          <div class="composer">
+            <div id="mention-popover" class="mention-popover hidden" role="listbox" aria-label="选择职位或 Agent"></div>
+            <div id="slash-popover" class="mention-popover hidden" role="listbox" aria-label="选择命令、ACP 能力或 Skill"></div>
+
+            <!-- Composer Settings Popover (Source, ACP Thinking/Speed, Execution Mode, Team) -->
+            <div id="composer-settings-popover" class="composer-settings-popover hidden" role="dialog" aria-label="输入与运行选项">
+              <div class="csp-row">
+                <label class="csp-label" for="composer-source-select">来源</label>
+                <select id="composer-source-select" class="csp-select" aria-label="选择主 Agent 驱动或厂商">
+                  <option value="">读取中…</option>
+                </select>
+              </div>
+              <div id="composer-acp-options" class="csp-acp-options hidden"></div>
+              <div class="csp-row">
+                <span class="csp-label">委派执行</span>
+                <button type="button" id="composer-mode-pill" class="csp-toggle-btn" title="切换委派执行模式：分步确认 / 自动编排">
+                  <span id="composer-mode-label">分步确认</span>
+                </button>
+              </div>
+              <div class="csp-row csp-row-foot">
+                <span class="csp-label">执行团队</span>
+                <button type="button" id="composer-team-pill" class="csp-link-btn" title="查看手下可用执行团队">
+                  <span id="composer-team-label">0 位手下</span>
+                  <span aria-hidden="true">→</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="composer-chips-row">
+              <div id="directive-chips" class="mention-chips"></div>
+              <div id="mention-chips" class="mention-chips"></div>
+            </div>
+            <textarea id="draft" aria-label="对话输入框" maxlength="16000" placeholder="输入消息…（/ 技能，@ 指派，⌘↵ 发送）" rows="2"></textarea>
+            <div class="composer-footer">
+              <div class="composer-meta-pills">
+                <label id="composer-model-pill" class="meta-pill model-select-pill" title="切换当前对话模型">
+                  <span class="pill-dot"></span>
+                  <select id="composer-model-select" class="composer-model-select" aria-label="选择当前模型">
+                    <option value="">读取中…</option>
+                  </select>
+                </label>
+                <button type="button" id="composer-settings-btn" class="meta-pill composer-settings-btn" aria-expanded="false" aria-controls="composer-settings-popover" title="来源、思考深度、加速与执行模式">
+                  <span>⚙ 选项</span>
+                </button>
+                <button type="button" id="composer-slash-btn" class="meta-pill" title="插入 /goal、ACP 原生命令与 Skills">/ 技能</button>
+                <button type="button" id="composer-at-btn" class="meta-pill" title="插入 @职位 或 @Agent">@ 指派</button>
+                <span id="saved" class="saved-hint" role="status" aria-live="polite"></span>
+              </div>
+              <div class="composer-actions">
+                <button type="button" id="btn-stop-turn" class="composer-stop-btn hidden" title="手动停止当前任务（保留队列）">停止</button>
+                <button type="button" id="btn-steer" class="composer-steer-btn hidden" title="引导当前任务">引导当前任务</button>
+                <button id="assign" class="send-btn" title="发送 (⌘↵)">
+                  <span id="assign-label">发送</span>
+                  <span class="send-arrow" aria-hidden="true">↑</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- View 2: Roles Management -->
+    <section id="view-roles" class="view-pane hidden">
+      <div class="stage wide">
+        <div class="view-header">
+          <div>
+            <h2>职位配置（@Role）</h2>
+            <p class="muted">将业务职位绑定到具体执行 Agent 与运行模式。修改职位不会篡改历史任务的已锁定执行者。</p>
+          </div>
+          <button id="roles-back" class="btn-secondary small">← 返回对话</button>
+        </div>
+        <div id="roles-grid" class="roles-grid"></div>
+      </div>
+    </section>
+
+    <!-- View 3: Team & Capability Matrix -->
+    <section id="view-team" class="view-pane hidden">
+      <div class="stage wide">
+        <div class="view-header">
+          <div>
+            <h2>本地 Agent 与实测能力矩阵</h2>
+            <p class="muted">能力由适配器契约与真实 ACP 握手决定，不根据模型名称臆测。未核实的 CLI 保持禁用。</p>
+          </div>
+          <div class="btn-row">
+            <button id="rescan-team" class="btn-secondary small">↻ 重新检测本机 CLI</button>
+            <button id="team-back" class="btn-secondary small">← 返回对话</button>
+          </div>
+        </div>
+        <div id="team-matrix" class="team-matrix"></div>
+      </div>
+    </section>
+
+    <!-- Generic Host Pane for Workspace View Plugins -->
+    <section id="view-plugin-host" class="view-pane plugin-view-host hidden" aria-label="插件工作区视图"></section>
+
+    <!-- View 4: Codex Desktop–style Settings Panel -->
+    <section id="view-settings" class="view-pane settings-shell hidden" aria-label="应用设置">
+      <aside class="settings-rail">
+        <button id="settings-back" class="settings-back-btn">← 返回对话</button>
+        <div class="settings-rail-title">设置</div>
+        <nav class="settings-nav" role="tablist" aria-label="设置分类">
+          <button class="settings-nav-item active" data-section="general" role="tab" aria-selected="true"><span>◐</span> 通用与外观</button>
+          <button class="settings-nav-item" data-section="models" role="tab" aria-selected="false"><span>◈</span> 模型与提供方</button>
+          <button class="settings-nav-item" data-section="orchestration" role="tab" aria-selected="false"><span>⎇</span> 编排与策略</button>
+          <button class="settings-nav-item" data-section="workspace" role="tab" aria-selected="false"><span>◫</span> Git 与工作空间</button>
+          <button class="settings-nav-item" data-section="security" role="tab" aria-selected="false"><span>⛨</span> 安全与审批</button>
+          <button class="settings-nav-item" data-section="agents" role="tab" aria-selected="false"><span>›_</span> 本地 Agent</button>
+          <button class="settings-nav-item" data-section="plugins" role="tab" aria-selected="false"><span>⊞</span> 插件</button>
+        </nav>
+        <div class="settings-rail-footer">
+          <button id="settings-reset" class="text-btn">恢复默认设置</button>
+          <span id="settings-toast" class="settings-toast" role="status"></span>
+        </div>
+      </aside>
+
+      <div class="settings-content">
+        <!-- 1. General & Appearance -->
+        <div id="set-sec-general" class="settings-section">
+          <div class="settings-heading">
+            <h2>通用与外观</h2>
+            <p>调整界面主题、信息密度与窗口行为，改动会即时保存并生效。</p>
+          </div>
+
+          <div class="setting-group">
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>外观主题</strong>
+                <span>选择浅色、深色或跟随 macOS 系统外观。</span>
+              </div>
+              <div class="segmented" id="seg-theme" role="radiogroup" aria-label="外观主题">
+                <button type="button" data-val="system">跟随系统</button>
+                <button type="button" data-val="light">浅色</button>
+                <button type="button" data-val="dark">深色</button>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>界面密度</strong>
+                <span>紧凑模式适合同时查看多个并行子任务卡片。</span>
+              </div>
+              <div class="segmented" id="seg-density" role="radiogroup" aria-label="界面密度">
+                <button type="button" data-val="comfortable">舒适</button>
+                <button type="button" data-val="compact">紧凑</button>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>默认展开子任务输出</strong>
+                <span>子任务运行中或完成后自动展开流式输出区域。</span>
+              </div>
+              <label class="switch"><input id="set-auto-expand" type="checkbox"><span></span></label>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>退出前确认活动任务</strong>
+                <span>存在运行中的子 Agent 进程时，关闭窗口前弹出确认。</span>
+              </div>
+              <label class="switch"><input id="set-confirm-quit" type="checkbox"><span></span></label>
+            </div>
+          </div>
+
+          <div class="setting-group">
+            <div class="setting-group-label">快捷键</div>
+            <div class="setting-row compact-row"><div class="setting-info"><strong>新建对话线程</strong></div><kbd class="keycap">⌘ N</kbd></div>
+            <div class="setting-row compact-row"><div class="setting-info"><strong>提交并发送</strong></div><kbd class="keycap">⌘ ↵</kbd></div>
+            <div class="setting-row compact-row"><div class="setting-info"><strong>折叠 / 展开左侧栏</strong></div><kbd class="keycap">⌘ B</kbd></div>
+            <div class="setting-row compact-row"><div class="setting-info"><strong>切换右侧检查器</strong></div><kbd class="keycap">⌘ I</kbd></div>
+            <div class="setting-row compact-row"><div class="setting-info"><strong>打开 / 关闭设置</strong></div><kbd class="keycap">⌘ ,</kbd></div>
+            <div class="setting-row compact-row"><div class="setting-info"><strong>从设置返回对话</strong></div><kbd class="keycap">Esc</kbd></div>
+          </div>
+        </div>
+
+        <!-- 2. Models & Providers -->
+        <div id="set-sec-models" class="settings-section hidden">
+          <div class="settings-heading">
+            <h2>主 Agent 驱动与模型</h2>
+            <p>通过下拉框选择本机 ACP Agent（免 API Key）或任意官方模型厂商，各厂商密钥独立加密保存。</p>
+          </div>
+
+          <div class="setting-group">
+            <form id="settings-model-form" class="settings-form-body">
+              <div class="setting-row">
+                <div class="setting-info">
+                  <strong>主 Agent 厂商 / 驱动</strong>
+                  <span>切换厂商不会清除其他厂商已保存的密钥。</span>
+                </div>
+                <select id="sm-provider" class="setting-control wide-control" aria-label="选择主 Agent 厂商或驱动">
+                  <option value="acp">本地 ACP Agent（免 API Key）</option>
+                  <option value="openai">OpenAI</option>
+                  <option value="anthropic">Anthropic</option>
+                  <option value="deepseek">DeepSeek</option>
+                  <option value="openai-compatible">OpenAI Compatible API</option>
+                </select>
+              </div>
+
+              <div class="setting-row" id="sm-url-row">
+                <div class="setting-info">
+                  <strong>Base URL</strong>
+                  <span>支持 https:// 远程地址，或本机环回 http://127.0.0.1 / localhost。</span>
+                </div>
+                <input id="sm-base-url" class="setting-control wide-control" type="url" maxlength="300" placeholder="https://api.example.com/v1">
+              </div>
+
+              <div class="setting-row" id="sm-api-row">
+                <div class="setting-info">
+                  <strong>API 协议模式</strong>
+                  <span>DeepSeek 及多数兼容服务使用 Chat Completions。</span>
+                </div>
+                <select id="sm-api-mode" class="setting-control">
+                  <option value="chat">Chat Completions</option>
+                  <option value="responses">Responses</option>
+                </select>
+              </div>
+
+              <div class="setting-row">
+                <div class="setting-info">
+                  <strong id="sm-models-label">可用模型列表</strong>
+                  <span id="sm-models-hint">自动从当前提供方拉取可用模型，选中即切换。</span>
+                </div>
+                <div class="model-picker-controls">
+                  <select id="sm-model-select" class="setting-control wide-control" aria-label="从拉取的模型列表中选择">
+                    <option value="">请先配置 API Key 或点击刷新获取</option>
+                  </select>
+                  <button type="button" id="sm-refresh-models" class="btn-secondary small" title="重新拉取可用列表">↻ 刷新</button>
+                </div>
+              </div>
+
+              <div class="setting-row" id="sm-model-id-row">
+                <div class="setting-info">
+                  <strong>模型 ID（当前选中 / 手动覆盖）</strong>
+                  <span>下拉选择会自动同步到这里；若兼容端点未开放 /models，也可直接手动填写。</span>
+                </div>
+                <input id="sm-model" class="setting-control wide-control" required maxlength="160" placeholder="输入模型 ID">
+              </div>
+
+              <div class="setting-row">
+                <div class="setting-info">
+                  <strong>规划调用超时（秒）</strong>
+                  <span>主 Agent 单次规划超时上限（30–300 秒）。</span>
+                </div>
+                <input id="set-plan-timeout" class="setting-control num-control" type="number" min="30" max="300" step="10">
+              </div>
+
+              <div class="setting-row actions-row">
+                <div id="sm-status" class="muted" role="status">读取中…</div>
+                <div class="btn-row">
+                  <button type="button" id="sm-test" class="btn-secondary small">测试连接</button>
+                  <button type="button" id="sm-clear-key" class="btn-danger-ghost small">清除密钥</button>
+                  <button type="button" id="sm-enter-key" class="btn-secondary small">录入 API Key</button>
+                  <button type="submit" id="sm-save" class="btn-primary small">保存配置</button>
+                </div>
+              </div>
+            </form>
+          </div>
+        </div>
+
+        <!-- 3. Orchestration & Policy -->
+        <div id="set-sec-orchestration" class="settings-section hidden">
+          <div class="settings-heading">
+            <h2>编排与策略</h2>
+            <p>由确定性 Runtime 强制执行的并发、重试、修复轮次与超时限制，模型输出无法绕过。</p>
+          </div>
+
+          <div class="setting-group">
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>全局最大并发子任务</strong>
+                <span>同时运行的外部 ACP 子 Agent 上限（1–6，默认 3）。</span>
+              </div>
+              <input id="set-max-concurrency" class="setting-control num-control" type="number" min="1" max="6">
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>最大委派深度</strong>
+                <span>主 Agent 深度为 0；MVP 推荐保持 1 层（1–2）。</span>
+              </div>
+              <input id="set-max-depth" class="setting-control num-control" type="number" min="1" max="2">
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>单任务最大自动重试</strong>
+                <span>任务失败或中断后允许创建的重试尝试上限（0–5）。</span>
+              </div>
+              <input id="set-max-retries" class="setting-control num-control" type="number" min="0" max="5">
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>审查失败最大修复轮次</strong>
+                <span>独立 Reviewer 验收未通过时触发自动修复的上限（0–5）。</span>
+              </div>
+              <input id="set-max-repairs" class="setting-control num-control" type="number" min="0" max="5">
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>单 Run 最大任务节点数</strong>
+                <span>防止单次规划拆分过多子任务导致失控（4–24）。</span>
+              </div>
+              <input id="set-max-tasks" class="setting-control num-control" type="number" min="4" max="24">
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>子任务执行超时（秒）</strong>
+                <span>单个子 Agent 进程超时后将标记为中断待核查（30–600）。</span>
+              </div>
+              <input id="set-task-timeout" class="setting-control num-control" type="number" min="30" max="600" step="10">
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>规划完成后自动派发就绪任务</strong>
+                <span>关闭时由用户审阅分工后再手动点击执行（默认关闭）。</span>
+              </div>
+              <label class="switch"><input id="set-auto-dispatch" type="checkbox"><span></span></label>
+            </div>
+          </div>
+        </div>
+
+        <!-- 4. Git & Workspace -->
+        <div id="set-sec-workspace" class="settings-section hidden">
+          <div class="settings-heading">
+            <h2>Git 与工作空间</h2>
+            <p>控制代码任务的隔离 Worktree 位置、未提交修改保护与合并策略。</p>
+          </div>
+
+          <div class="setting-group">
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>新任务默认执行模式</strong>
+                <span>只读模式不修改文件；隔离 Worktree 模式为每个写任务创建独立分支。</span>
+              </div>
+              <select id="set-default-mode" class="setting-control">
+                <option value="read-only">只读（read-only）</option>
+                <option value="workspace-write">隔离 Worktree（workspace-write）</option>
+              </select>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>Worktree 存放目录</strong>
+                <span id="set-wt-dir-desc">当前使用系统临时目录（tmpdir/super-agent-worktrees）</span>
+              </div>
+              <div class="btn-row">
+                <select id="set-wt-mode" class="setting-control">
+                  <option value="tmpdir">系统临时目录</option>
+                  <option value="custom">自定义目录</option>
+                </select>
+                <button type="button" id="set-pick-wt" class="btn-secondary small">选择目录</button>
+              </div>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>保护主工作区未提交修改</strong>
+                <span>合并前检测主工作区是否有未提交改动，存在则拒绝覆盖。</span>
+              </div>
+              <label class="switch"><input id="set-protect-dirty" type="checkbox"><span></span></label>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>合并前强制人工审批</strong>
+                <span>所有集成分支合并至目标分支前需核对 actionDigest 并显式批准。</span>
+              </div>
+              <label class="switch"><input id="set-require-merge-approval" type="checkbox"><span></span></label>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>失败或冲突时保留 Worktree 现场</strong>
+                <span>便于人工审查冲突文件与差异，不自动删除失败工作树。</span>
+              </div>
+              <label class="switch"><input id="set-preserve-failed" type="checkbox"><span></span></label>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>禁止自动执行 git push</strong>
+                <span>安全基线约束：Super Agent 仅做本地合并，推送始终交由用户。</span>
+              </div>
+              <span class="pill success">强制启用</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- 5. Security & Approvals -->
+        <div id="set-sec-security" class="settings-section hidden">
+          <div class="settings-heading">
+            <h2>安全与审批</h2>
+            <p>审批时效、取消确认宽限期以及进程隔离与数据存储边界。</p>
+          </div>
+
+          <div class="setting-group">
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>审批单有效期（分钟）</strong>
+                <span>超时后审批自动失效，需重新核对操作摘要（5–120）。</span>
+              </div>
+              <input id="set-approval-ttl" class="setting-control num-control" type="number" min="5" max="120">
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>ACP 取消宽限期（秒）</strong>
+                <span>发送 session/cancel 后等待协议确认的时间；超时强杀并记为中断（2–30）。</span>
+              </div>
+              <input id="set-cancel-grace" class="setting-control num-control" type="number" min="2" max="30">
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>密钥与凭据自动脱敏</strong>
+                <span>覆盖 OpenAI / Anthropic / DeepSeek / GitHub / Bearer / Private Key，防止写入 Context 与事件流。</span>
+              </div>
+              <span class="pill success">强制启用</span>
+            </div>
+          </div>
+
+          <div class="setting-group">
+            <div class="setting-group-label">运行时与隔离信息</div>
+            <div id="settings-runtime-meta" class="meta-grid"></div>
+          </div>
+
+          <div class="setting-group">
+            <div class="setting-row compact-row">
+              <div class="setting-info">
+                <strong>运行日志（自动脱敏 JSONL）</strong>
+                <span>记录主进程、ACP 调度与 IPC 异常，密钥与凭据均已自动脱敏。</span>
+              </div>
+              <button type="button" id="refresh-logs" class="btn-secondary small">↻ 刷新日志</button>
+            </div>
+            <pre id="logs-viewer" class="logs-viewer">点击「刷新日志」加载最近运行日志…</pre>
+          </div>
+        </div>
+
+        <!-- 6. Local Agents & Custom ACP Providers -->
+        <div id="set-sec-agents" class="settings-section hidden">
+          <div class="settings-heading">
+            <h2>本地 Agent 与 ACP 注册表</h2>
+            <p>参考 T3 Code 的 Driver + Instance 架构，统一管理内置 ACP 执行器与自定义本地 ACP 命令，握手探测结果将自动更新能力矩阵。</p>
+          </div>
+
+          <div class="btn-row" style="margin-bottom: 12px;">
+            <button type="button" id="set-toggle-custom-acp" class="btn-primary small">＋ 添加自定义 ACP Agent</button>
+            <button type="button" id="set-rescan-agents" class="btn-secondary small">↻ 重新检测本机 CLI</button>
+            <button type="button" id="set-goto-roles" class="btn-secondary small">管理职位配置（@Role）→</button>
+          </div>
+
+          <div id="custom-acp-box" class="setting-group hidden">
+            <div class="setting-group-label">
+              <span>注册自定义本地 ACP Agent（custom-acp）</span>
+              <select id="acp-preset-select" class="setting-control compact-select" aria-label="快速填入厂商预设">
+                <option value="">快速填入厂商预设…</option>
+                <option value="codex">Codex ACP (OpenAI)</option>
+                <option value="claude">Claude Code ACP (Anthropic)</option>
+                <option value="antigravity">Antigravity CLI ACP (Google)</option>
+                <option value="opencode">OpenCode ACP</option>
+              </select>
+            </div>
+            <form id="custom-acp-form" class="settings-form-body">
+              <div class="setting-row">
+                <div class="setting-info">
+                  <strong>实例 ID 与显示名称</strong>
+                  <span>ID 仅含小写字母/数字/-/_，保存后即可在团队、职位与 @ 指派中使用。</span>
+                </div>
+                <div class="btn-row">
+                  <input id="ca-id" class="setting-control" required pattern="[a-z][a-z0-9_-]{1,39}" placeholder="例如 my-agent" style="min-width:130px;width:140px;">
+                  <input id="ca-name" class="setting-control" required maxlength="64" placeholder="显示名称（如 My ACP Agent）" style="min-width:160px;">
+                </div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-info">
+                  <strong>可执行命令与参数</strong>
+                  <span>支持 PATH 中的命令或绝对路径；参数按空格分隔（如 <code>--acp</code>）。</span>
+                </div>
+                <div class="btn-row">
+                  <input id="ca-cmd" class="setting-control" required maxlength="512" placeholder="命令（如 agy / /usr/local/bin/agent）" style="min-width:190px;">
+                  <input id="ca-args" class="setting-control" maxlength="256" placeholder="参数（可选，空格分隔）" style="min-width:150px;">
+                </div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-info">
+                  <strong>厂商标识与默认模式</strong>
+                  <span>写模式支持通过统一审批卡片实时批准或拒绝外部 Agent 权限请求。</span>
+                </div>
+                <div class="btn-row">
+                  <input id="ca-vendor" class="setting-control" maxlength="48" placeholder="厂商（如 Custom）" value="Custom" style="min-width:110px;width:120px;">
+                  <select id="ca-mode" class="setting-control" style="min-width:160px;">
+                    <option value="read-only">只读（read-only）</option>
+                    <option value="workspace-write">隔离 Worktree（workspace-write）</option>
+                  </select>
+                </div>
+              </div>
+              <div class="setting-row actions-row">
+                <span id="ca-status" class="muted" role="status"></span>
+                <div class="btn-row">
+                  <button type="button" id="ca-cancel" class="btn-secondary small">取消</button>
+                  <button type="submit" id="ca-save" class="btn-primary small">注册并检测</button>
+                </div>
+              </div>
+            </form>
+          </div>
+
+          <div id="settings-agents-list" class="team-matrix"></div>
+          <p id="settings-agent-probe" class="status-note" role="status"></p>
+        </div>
+
+        <!-- 7. Local Plugins -->
+        <div id="set-sec-plugins" class="settings-section hidden">
+          <div class="settings-heading">
+            <h2>本地插件</h2>
+            <p>统一管理版本化 <code>plugin.json</code> 代码插件与纯 <code>SKILL.md</code> 技能插件包；所有插件默认禁用，启用后即时接入 <code>/</code> 与会话 <code>⋯</code> 入口。</p>
+          </div>
+
+          <div class="btn-row" style="margin-bottom: 12px; align-items: center;">
+            <button type="button" id="set-rescan-plugins" class="btn-secondary small">↻ 重新扫描插件</button>
+            <span id="settings-plugins-summary" class="muted"></span>
+          </div>
+
+          <div id="settings-plugins-list" class="team-matrix"></div>
+          <p id="settings-plugin-status" class="status-note" role="status"></p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- RIGHT PANEL: File Changes & Diff Viewer by Default (Codex Desktop style) -->
+  <aside id="inspector" class="inspector">
+    <header class="inspector-tabs" role="tablist">
+      <button class="ins-tab active" data-tab="changes" role="tab" aria-selected="true">文件变更</button>
+      <button class="ins-tab" data-tab="files" role="tab" aria-selected="false">文件</button>
+      <button class="ins-tab" data-tab="agents" role="tab" aria-selected="false">团队</button>
+      <button class="ins-tab" data-tab="events" role="tab" aria-selected="false">事件</button>
+    </header>
+
+    <div class="inspector-body">
+      <!-- Tab 1 (Default): File Changes & Diff Viewer -->
+      <div id="ins-changes" class="ins-pane changes-pane">
+        <div class="changes-header">
+          <div class="changes-summary">
+            <span id="diff-branch" class="mono-tag">⎇ --</span>
+            <span id="diff-stats" class="diff-stats-inline"></span>
+          </div>
+          <div class="btn-row">
+            <button id="run-tests-btn" class="text-btn" title="运行当前项目测试">运行测试</button>
+            <button id="refresh-changes" class="text-btn" title="刷新文件变更">↻ 刷新</button>
+          </div>
+        </div>
+
+        <!-- Active Run Worktree / Integration Diffs (when present) -->
+        <div id="run-worktrees-box" class="diff-section hidden">
+          <div class="diff-section-title">
+            <span>Run 隔离 Worktree 与产物</span>
+            <button id="btn-cleanup-worktrees" type="button" class="text-btn hidden" title="清理已完成 Worktree（保留失败/冲突现场）">清理已完成</button>
+          </div>
+          <div id="ws-list" class="stack-list"></div>
+        </div>
+
+        <!-- Changed Files List -->
+        <div class="diff-section">
+          <div class="diff-section-title">
+            <span>工作区变更文件</span>
+            <span id="changed-file-count" class="muted">0</span>
+          </div>
+          <div id="changed-files-list" class="changed-files-list">
+            <div class="diff-empty">工作区暂无文件变更</div>
+          </div>
+        </div>
+
+        <!-- Unified Diff Preview -->
+        <div id="diff-viewer-box" class="diff-viewer-box hidden">
+          <div class="diff-viewer-head">
+            <strong id="diff-viewer-path"></strong>
+            <div class="btn-row">
+              <button id="diff-viewer-copy" type="button" class="text-btn" title="复制当前 Diff">复制</button>
+              <button id="diff-viewer-close" type="button" class="text-btn" title="收起 Diff">收起</button>
+            </div>
+          </div>
+          <div id="diff-viewer-body" class="diff-viewer-body"></div>
+        </div>
+      </div>
+
+      <!-- Tab 1.5: Read-Only Project File Browser -->
+      <div id="ins-files" class="ins-pane changes-pane hidden">
+        <div class="changes-header">
+          <div id="file-tree-breadcrumb" class="file-breadcrumb"></div>
+          <button id="refresh-tree" type="button" class="text-btn" title="刷新目录">↻ 刷新</button>
+        </div>
+        <div id="file-tree-list" class="changed-files-list">
+          <div class="diff-empty">加载目录中…</div>
+        </div>
+        <div id="file-viewer-box" class="diff-viewer-box hidden">
+          <div class="diff-viewer-head">
+            <strong id="file-viewer-path"></strong>
+            <div class="btn-row">
+              <button id="file-viewer-copy" type="button" class="text-btn">复制</button>
+              <button id="file-viewer-close" type="button" class="text-btn">收起</button>
+            </div>
+          </div>
+          <pre id="file-viewer-body" class="file-viewer-body"></pre>
+        </div>
+      </div>
+
+      <!-- Tab 2: Quick Team & Model Status -->
+      <div id="ins-agents" class="ins-pane hidden">
+        <div class="card">
+          <div class="ins-head">
+            <h3>主 Agent 规划模型</h3>
+            <button id="ins-edit-model" class="text-btn">配置 →</button>
+          </div>
+          <div id="ins-model-summary" class="mono-block">读取中…</div>
+        </div>
+
+        <div class="ins-head" style="margin-top: 4px;">
+          <span id="status" class="muted">0 位成员参与分工</span>
+          <button id="scan" class="text-btn" title="重新检测">↻ 刷新</button>
+        </div>
+        <div id="agents" class="member-list"></div>
+        <p id="connection" class="status-note" role="status"></p>
+
+        <div class="card">
+          <div class="ins-head">
+            <h3>运行时约束策略</h3>
+            <button id="ins-open-settings" class="text-btn">全部设置 →</button>
+          </div>
+          <dl id="ins-policy-kv" class="kv-list">
+            <div><dt>并发上限</dt><dd>3 个活动子任务</dd></div>
+            <div><dt>最大委派深度</dt><dd>1 层</dd></div>
+            <div><dt>自动重试 / 修复</dt><dd>最多 2 次 / 2 轮</dd></div>
+            <div><dt>Git 自动推送</dt><dd>禁止</dd></div>
+          </dl>
+        </div>
+      </div>
+
+      <!-- Tab 3: Usage & Event Replay -->
+      <div id="ins-events" class="ins-pane hidden">
+        <div class="card">
+          <h3>用量与成本</h3>
+          <dl id="usage-kv" class="kv-list">
+            <div><dt>总 Tokens</dt><dd>未知</dd></div>
+            <div><dt>估算成本</dt><dd>未知</dd></div>
+          </dl>
+          <p class="card-desc">供应商未回报真实用量时如实显示「未知」，不编造进度百分比。</p>
+        </div>
+        <div class="card">
+          <h3>产物 Artifacts</h3>
+          <div id="artifact-list" class="stack-list muted">暂无产物记录</div>
+        </div>
+        <div class="card">
+          <div class="ins-head">
+            <h3>事件流（Replay）</h3>
+            <span id="event-cursor" class="mono-tag">seq 0</span>
+          </div>
+          <div id="event-log" class="event-log"></div>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <div id="thread-action-menu" class="thread-menu-popover hidden" role="menu" aria-label="对话操作"></div>
+
+  <div id="confirm-dialog-backdrop" class="confirm-dialog-backdrop hidden" aria-hidden="true">
+    <div id="confirm-dialog" class="confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirm-dialog-title" aria-describedby="confirm-dialog-desc">
+      <h2 id="confirm-dialog-title" class="confirm-dialog-title">确认删除对话</h2>
+      <p id="confirm-dialog-desc" class="confirm-dialog-desc"></p>
+      <div id="confirm-dialog-warning" class="confirm-dialog-warning hidden" role="note"></div>
+      <div class="confirm-dialog-actions">
+        <button id="confirm-dialog-cancel" type="button" class="ghost-btn">取消</button>
+        <button id="confirm-dialog-confirm" type="button" class="danger-btn">删除对话</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="plugin-result-backdrop" class="confirm-dialog-backdrop hidden" aria-hidden="true">
+    <div id="plugin-result-dialog" class="plugin-result-dialog" role="dialog" aria-modal="true" aria-labelledby="plugin-result-title">
+      <div class="plugin-result-head">
+        <div class="plugin-result-titles">
+          <h2 id="plugin-result-title" class="confirm-dialog-title">插件执行结果</h2>
+          <div id="plugin-result-meta" class="muted"></div>
+        </div>
+        <button id="plugin-result-close-top" type="button" class="icon-btn" title="关闭" aria-label="关闭插件结果弹窗">×</button>
+      </div>
+      <div id="plugin-result-body" class="plugin-result-body markdown-body"></div>
+      <div class="confirm-dialog-actions">
+        <button id="plugin-result-copy" type="button" class="ghost-btn">复制摘要</button>
+        <button id="plugin-result-open-thread" type="button" class="ghost-btn">切换到该会话</button>
+        <button id="plugin-result-close" type="button" class="btn-primary small">完成</button>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

@@ -1,0 +1,298 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import '../ui/sidebar-model.js';
+import { TaskStore } from '../runtime/task-store.mjs';
+
+const {
+  SIDEBAR_GROUPS,
+  deriveThreadTitle,
+  deriveTaskActionLabel,
+  deriveTaskActionVerb,
+  deriveThreadState,
+  partitionSubtasks,
+  groupAndSortThreads,
+  getConversationDeleteInfo,
+} = globalThis.SuperAgentSidebar;
+
+test('deriveThreadTitle cleans slash/@ prefixes for auto titles but preserves manually renamed titles', () => {
+  assert.equal(
+    deriveThreadTitle({ title: '/goal 修复批量折扣', manualTitle: false }),
+    '修复批量折扣',
+  );
+  assert.equal(
+    deriveThreadTitle({ body: '@后端工程师 修复数量边界', manualTitle: false }),
+    '修复数量边界',
+  );
+  assert.equal(
+    deriveThreadTitle({ title: '/goal 保留手动原标题', manualTitle: true }),
+    '/goal 保留手动原标题',
+  );
+  assert.equal(
+    deriveThreadTitle({ title: '  @审查官 核心协议审阅 ', manualTitle: true }),
+    '@审查官 核心协议审阅',
+  );
+});
+
+test('deriveThreadState prioritizes pending approval even when tasks are still running', () => {
+  const mixedDraft = {
+    id: 'conv-mixed',
+    title: '修复批量折扣',
+    plan: [
+      { taskId: 't1', state: 'RUNNING', roleName: '后端工程师', objective: '继续优化边界日志', latestTool: 'npm test' },
+      { taskId: 't2', state: 'WAITING_APPROVAL', kind: 'merge', waitingReason: '等待合并到 main' },
+    ],
+    approvals: [
+      { id: 'ap1', kind: 'git_merge', decision: 'pending', title: '批准合并到 main', payload: { targetBranch: 'main' } },
+    ],
+  };
+
+  const state = deriveThreadState(mixedDraft);
+  assert.equal(state.group, 'attention');
+  assert.equal(state.badge, '待审批');
+  assert.equal(state.badgeTone, 'warn');
+  assert.equal(state.dot, 'waiting');
+  assert.equal(state.subtitle, '等你批准合并到 main');
+});
+
+test('deriveThreadState summarizes single, parallel, direct reply, and completed conversations accurately', () => {
+  const singleRunningTest = deriveThreadState({
+    id: 'c1',
+    title: '修复批量折扣',
+    plan: [
+      { taskId: 't1', state: 'RUNNING', roleName: '后端工程师', objective: '修复数量边界', latestTool: 'runWorkspaceTests' },
+    ],
+    approvals: [],
+  });
+  assert.equal(singleRunningTest.group, 'active');
+  assert.equal(singleRunningTest.dot, 'running pulse');
+  assert.equal(singleRunningTest.subtitle, '后端工程师正在跑测试');
+
+  const parallel = deriveThreadState({
+    id: 'c2',
+    title: '修复批量折扣',
+    plan: [
+      { taskId: 't1', state: 'RUNNING', roleName: '后端工程师', objective: '修复数量边界' },
+      { taskId: 't2', state: 'RUNNING', roleName: '测试工程师', objective: '验证折扣测试', latestTool: 'npm test' },
+      { taskId: 't3', state: 'RUNNING', roleName: '前端工程师', objective: '更新界面展示' },
+    ],
+    approvals: [],
+  });
+  assert.equal(parallel.group, 'active');
+  assert.equal(parallel.subtitle, '正在跑测试 · 另有 2 项进行中');
+
+  const directReplying = deriveThreadState(
+    { id: 'c3', body: '解释一下 ACP 重连逻辑', plan: [], messages: [{ role: 'user', content: 'hi' }] },
+    { replyingIds: new Set(['c3']) },
+  );
+  assert.equal(directReplying.group, 'active');
+  assert.equal(directReplying.subtitle, '正在回复');
+
+  const completed = deriveThreadState({
+    id: 'c4',
+    title: '修复批量折扣',
+    runStatus: 'COMPLETED',
+    plan: [
+      { taskId: 't1', state: 'SUCCEEDED', roleName: '后端工程师', objective: '修复数量边界' },
+      { taskId: 't2', state: 'SUCCEEDED', roleName: '审查官', objective: '独立审查' },
+    ],
+    approvals: [{ id: 'ap1', decision: 'approved', payload: { targetBranch: 'main' } }],
+  });
+  assert.equal(completed.group, 'recent');
+  assert.equal(completed.badge, '');
+  assert.equal(completed.subtitle, '已完成 2 项任务');
+});
+
+test('partitionSubtasks prioritizes pending/running over completed tasks cleanly', () => {
+  const { priority, completed } = partitionSubtasks([
+    { taskId: 'done-1', state: 'SUCCEEDED', objective: '完成底座迁移' },
+    { taskId: 'run-1', state: 'RUNNING', objective: '验证折扣测试' },
+    { taskId: 'wait-1', state: 'WAITING_APPROVAL', objective: '批准合并到 main' },
+    { taskId: 'done-2', state: 'SUCCEEDED', objective: '修复数量边界' },
+  ]);
+
+  assert.deepEqual(priority.map(t => t.taskId), ['wait-1', 'run-1']);
+  assert.deepEqual(completed.map(t => t.taskId), ['done-1', 'done-2']);
+  assert.equal(deriveTaskActionLabel(completed[1]), '修复数量边界');
+  assert.equal(deriveTaskActionVerb(priority[1]), '正在跑测试');
+});
+
+test('groupAndSortThreads hides empty groups, deduplicates IDs, and keeps intra-group order stable', () => {
+  const prevOrder = new Map([
+    ['active', ['a', 'b']],
+  ]);
+  const drafts = [
+    { id: 'a', body: 'A 对话', orderTs: 1000, plan: [], messages: [{ role: 'user', content: 'A' }] },
+    { id: 'b', body: 'B 对话', orderTs: 5000, plan: [{ taskId: 'tb', state: 'RUNNING', objective: '执行测试' }] },
+    { id: 'b', body: '重复 B', orderTs: 9999, plan: [] },
+    {
+      id: 'c',
+      body: 'C 对话',
+      orderTs: 2000,
+      plan: [{ taskId: 'tc', state: 'WAITING_APPROVAL', waitingReason: '合并到 main' }],
+      approvals: [{ id: 'apc', kind: 'git_merge', decision: 'pending', payload: { targetBranch: 'main' } }],
+    },
+  ];
+
+  const grouped = groupAndSortThreads(drafts, {
+    replyingIds: new Set(['a']),
+    previousGroupOrder: prevOrder,
+  });
+
+  // Only attention and active should appear; 'recent' is empty and hidden
+  assert.deepEqual(grouped.map(g => g.id), ['attention', 'active']);
+  assert.equal(SIDEBAR_GROUPS[0].label, '需要处理');
+  assert.deepEqual(grouped[0].items.map(i => i.draft.id), ['c']);
+  // Preserved ['a', 'b'] despite b having higher orderTs
+  assert.deepEqual(grouped[1].items.map(i => i.draft.id), ['a', 'b']);
+
+  const allRenderedIds = grouped.flatMap(g => g.items.map(i => i.draft.id));
+  assert.equal(allRenderedIds.length, new Set(allRenderedIds).size);
+
+  // Newly entering threads append after kept items in attention/active, and prepend in recent
+  const withEntering = groupAndSortThreads(
+    [
+      ...drafts,
+      { id: 'old-recent', body: '旧完成', orderTs: 500, plan: [], messages: [{ role: 'user', content: 'old' }] },
+      { id: 'just-done', body: '刚完成', orderTs: 8000, plan: [], messages: [{ role: 'user', content: 'done' }] },
+      { id: 'new-attn', body: '新审批', orderTs: 9000, plan: [{ taskId: 'tna', state: 'WAITING_APPROVAL' }], approvals: [{ id: 'ana', decision: 'pending', kind: 'git_merge', payload: { targetBranch: 'main' } }] },
+      { id: 'new-active', body: '新进行中', orderTs: 9000, plan: [{ taskId: 'tact', state: 'RUNNING', objective: '跑测试' }] },
+    ],
+    {
+      replyingIds: new Set(['a']),
+      previousGroupOrder: new Map([
+        ['attention', ['c']],
+        ['active', ['a', 'b']],
+        ['recent', ['old-recent']],
+      ]),
+    },
+  );
+  assert.deepEqual(withEntering[0].items.map(i => i.draft.id), ['c', 'new-attn']);
+  assert.deepEqual(withEntering[1].items.map(i => i.draft.id), ['a', 'b', 'new-active']);
+  assert.deepEqual(withEntering[2].items.map(i => i.draft.id), ['just-done', 'old-recent']);
+});
+
+test('TaskStore tracks manual_title, latestTool, runStatus, and emits run.updated', () => {
+  const store = new TaskStore(':memory:');
+  try {
+    const convId = randomUUID();
+    const reqId = randomUUID();
+    store.reserve(reqId, convId, '原始自动标题', ['codex']);
+    const [task] = store.record(
+      '原始自动标题',
+      [{ id: 'exec-1', agentId: 'codex', roleName: '后端工程师', kind: 'execute', mode: 'workspace-write', objective: '修复数量边界', acceptance: 'ok', dependsOn: [] }],
+      reqId,
+      { conversation: convId },
+    );
+
+    store.renameConversation(convId, '手动自定义标题');
+    // Upserting later without overwriteTitle must preserve manual_title and renamed title
+    store.upsertConversation({ id: convId, title: '新自动覆盖尝试', latestRunId: task.runId });
+
+    store.startAttempt(task.taskId);
+    store.event(task.taskId, null, 'tool.started', { toolName: 'npm test' }, { runId: task.runId });
+
+    const updatedEvents = [];
+    const unsub = store.subscribe(evt => {
+      if (evt.type === 'run.updated') updatedEvents.push(evt);
+    });
+    store.setRunStatus(task.runId, 'WAITING_APPROVAL');
+    unsub();
+
+    assert.equal(updatedEvents.length, 1);
+    assert.equal(updatedEvents[0].runId, task.runId);
+    assert.equal(updatedEvents[0].payload.status, 'WAITING_APPROVAL');
+
+    const hist = store.history();
+    const rec = hist.find(h => h.id === convId);
+    assert.ok(rec);
+    assert.equal(rec.title, '手动自定义标题');
+    assert.equal(rec.manualTitle, true);
+    assert.equal(rec.runStatus, 'WAITING_APPROVAL');
+    assert.equal(rec.plan[0].latestTool, 'npm test');
+
+    store.event(task.taskId, null, 'tool.finished', { toolName: 'npm test' }, { runId: task.runId });
+    assert.equal(store.get(task.taskId).latestTool, null);
+  } finally {
+    store.db.close();
+  }
+});
+
+test('getConversationDeleteInfo reports running tasks and active replies accurately', () => {
+  const withRunning = getConversationDeleteInfo({
+    id: 'conv-run',
+    title: '/goal 重构删除流程',
+    manualTitle: false,
+    runStatus: 'RUNNING',
+    plan: [
+      { taskId: 't1', state: 'RUNNING', roleName: '前端工程师', objective: '增加删除确认弹窗' },
+      { taskId: 't2', state: 'WAITING_AGENT', roleName: '后端工程师', objective: '等待事务结束' },
+      { taskId: 't3', state: 'SUCCEEDED', roleName: '测试工程师', objective: '补充单测' },
+    ],
+  });
+  assert.equal(withRunning.title, '重构删除流程');
+  assert.equal(withRunning.hasActiveWork, true);
+  assert.equal(withRunning.runningTaskCount, 2);
+  assert.deepEqual(withRunning.runningTaskLabels, [
+    '前端工程师：增加删除确认弹窗',
+    '后端工程师：等待事务结束',
+  ]);
+
+  const withReply = getConversationDeleteInfo(
+    { id: 'conv-reply', title: '即时问答', manualTitle: true, plan: [] },
+    { replyingIds: new Set(['conv-reply']) },
+  );
+  assert.equal(withReply.title, '即时问答');
+  assert.equal(withReply.hasActiveWork, true);
+  assert.equal(withReply.isReplying, true);
+  assert.equal(withReply.runningTaskCount, 0);
+
+  const idle = getConversationDeleteInfo({
+    id: 'conv-idle',
+    title: '已归档会话',
+    runStatus: 'COMPLETED',
+    plan: [{ taskId: 'td', state: 'SUCCEEDED', objective: '已完成项' }],
+  });
+  assert.equal(idle.hasActiveWork, false);
+  assert.equal(idle.runningTaskCount, 0);
+});
+
+test('TaskStore.listConversationRunIds and transactional deleteConversation roll back cleanly on failure', () => {
+  const store = new TaskStore(':memory:');
+  try {
+    const convId = randomUUID();
+    const reqId = randomUUID();
+    store.reserve(reqId, convId, '可回滚测试会话', ['codex']);
+    const tasks = store.record(
+      '可回滚测试会话',
+      [{ id: 't1', agentId: 'codex', kind: 'execute', mode: 'workspace-write', objective: 'run job', acceptance: 'ok', dependsOn: [] }],
+      reqId,
+      { conversation: convId },
+    );
+    const runId = tasks[0].runId;
+    assert.deepEqual(store.listConversationRunIds(convId), [runId]);
+
+    // Protect row with BEFORE DELETE trigger to test rollback atomicity
+    store.db.exec(`
+      CREATE TRIGGER protect_conv_delete
+      BEFORE DELETE ON sa_conversations
+      WHEN OLD.id = '${convId}'
+      BEGIN
+        SELECT RAISE(ABORT, '触发器阻断删除');
+      END;
+    `);
+    assert.throws(() => store.deleteConversation(convId), /触发器阻断删除/);
+
+    // Verify transaction rolled back completely (messages, tasks, runs, and conversation still intact)
+    assert.equal(store.getRun(runId).tasks.length, 1);
+    assert.ok(store.history().some(h => h.id === convId));
+
+    store.db.exec('DROP TRIGGER protect_conv_delete');
+    const deleted = store.deleteConversation(convId);
+    assert.equal(deleted.deleted, true);
+    assert.deepEqual(deleted.deletedRunIds, [runId]);
+    assert.equal(store.history().some(h => h.id === convId), false);
+  } finally {
+    store.db.close();
+  }
+});

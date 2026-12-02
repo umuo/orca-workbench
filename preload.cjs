@@ -1,0 +1,118 @@
+const { contextBridge, ipcRenderer } = require('electron');
+
+contextBridge.exposeInMainWorld('desktop', {
+  // Agents, Custom ACP Providers & Roles
+  listAgents: () => ipcRenderer.invoke('agents:list'),
+  probe: id => ipcRenderer.invoke('agents:probe', id),
+  saveCustomAgent: config => ipcRenderer.invoke('providers:save_custom', config),
+  deleteCustomAgent: id => ipcRenderer.invoke('providers:delete_custom', id),
+  setProviderEnabled: (id, enabled) => ipcRenderer.invoke('providers:set_enabled', id, enabled),
+  setProviderModel: (id, modelId) => ipcRenderer.invoke('providers:set_model', id, modelId),
+  setProviderConfig: (id, configId, value) => ipcRenderer.invoke('providers:set_config', id, configId, value),
+  listSkills: () => ipcRenderer.invoke('skills:list'),
+  readSkill: skillId => ipcRenderer.invoke('skills:read', skillId),
+  listPlugins: () => ipcRenderer.invoke('plugins:list'),
+  rescanPlugins: () => ipcRenderer.invoke('plugins:rescan'),
+  setPluginEnabled: (pluginId, enabled, sourcePath = null) => ipcRenderer.invoke('plugins:set_enabled', pluginId, enabled, sourcePath),
+  executePluginCommand: payload => ipcRenderer.invoke('plugins:execute', payload),
+  onPluginsChanged: callback => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('plugins:changed', listener);
+    return () => ipcRenderer.removeListener('plugins:changed', listener);
+  },
+  listRoles: () => ipcRenderer.invoke('roles:list'),
+  saveRole: role => ipcRenderer.invoke('roles:save', role),
+  readLogs: limit => ipcRenderer.invoke('diagnostics:logs', limit),
+
+  // Project / Workspace, File Diffs, Tree & Test Runner
+  pickProject: () => ipcRenderer.invoke('project:pick'),
+  selectRecentProject: dirPath => ipcRenderer.invoke('project:select_recent', dirPath),
+  inspectProject: () => ipcRenderer.invoke('project:inspect'),
+  projectChanges: () => ipcRenderer.invoke('project:changes'),
+  projectFileDiff: filePath => ipcRenderer.invoke('project:file_diff', filePath),
+  projectTree: relDir => ipcRenderer.invoke('project:tree', relDir),
+  projectReadFile: relPath => ipcRenderer.invoke('project:read_file', relPath),
+  cleanupWorktrees: runId => ipcRenderer.invoke('workspace:cleanup', runId),
+  runWorkspaceTests: opts => ipcRenderer.invoke('workspace:run_tests', opts),
+  onWorkspaceChanged: callback => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('workspace:changed', listener);
+    return () => ipcRenderer.removeListener('workspace:changed', listener);
+  },
+  onMenuCommand: callback => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, command) => callback(command);
+    ipcRenderer.on('menu:command', listener);
+    return () => ipcRenderer.removeListener('menu:command', listener);
+  },
+
+  // Supervisor Model Settings
+  modelSettings: () => ipcRenderer.invoke('model:read'),
+  saveModel: payload => ipcRenderer.invoke('model:save', payload),
+  clearModelKey: provider => ipcRenderer.invoke('model:clear_key', provider),
+  listModels: options => ipcRenderer.invoke('model:list', options),
+  modelCatalog: options => ipcRenderer.invoke('model:catalog', options),
+  testModel: () => ipcRenderer.invoke('model:test'),
+
+  // App Settings (Codex Desktop–style full settings)
+  readSettings: () => ipcRenderer.invoke('settings:read'),
+  saveSettings: patch => ipcRenderer.invoke('settings:save', patch),
+  resetSettings: () => ipcRenderer.invoke('settings:reset'),
+  pickWorktreeDir: () => ipcRenderer.invoke('settings:pick_worktree_dir'),
+  runtimeMeta: () => ipcRenderer.invoke('settings:meta'),
+
+  // Conversations, Runs, Multi-Turn & Orchestration
+  history: () => ipcRenderer.invoke('runs:history'),
+  renameConversation: (conversationId, title) => ipcRenderer.invoke('conversations:rename', conversationId, title),
+  deleteConversation: conversationId => ipcRenderer.invoke('conversations:delete', conversationId),
+  rollbackConversation: (conversationId, messageId, inclusive) =>
+    ipcRenderer.invoke('conversations:rollback', conversationId, messageId, inclusive),
+  forkConversation: (conversationId, upToMessageId, title) =>
+    ipcRenderer.invoke('conversations:fork', conversationId, upToMessageId, title),
+  getRun: runId => ipcRenderer.invoke('runs:get', runId),
+  allocate: (goal, team, request, conversation, mentions, executionMode, extra) =>
+    ipcRenderer.invoke('agents:allocate', goal, team, request, conversation, mentions, executionMode, extra),
+  sendFollowUp: (runId, text, team, mentions, executionMode, extra) =>
+    ipcRenderer.invoke('runs:message', runId, text, team, mentions, executionMode, extra),
+  startAutoWorkflow: (runId, teamIds) => ipcRenderer.invoke('runs:auto', runId, teamIds),
+  cancelRun: runId => ipcRenderer.invoke('runs:cancel', runId),
+  getQueueState: conversationId => ipcRenderer.invoke('queue:get', conversationId),
+  enqueueMessage: payload => ipcRenderer.invoke('queue:enqueue', payload),
+  updateQueuedMessage: (conversationId, itemId, content) =>
+    ipcRenderer.invoke('queue:update', conversationId, itemId, content),
+  removeQueuedMessage: (conversationId, itemId) =>
+    ipcRenderer.invoke('queue:remove', conversationId, itemId),
+  reorderQueuedMessage: (conversationId, itemId, opts) =>
+    ipcRenderer.invoke('queue:reorder', conversationId, itemId, opts),
+  resumeQueue: conversationId => ipcRenderer.invoke('queue:resume', conversationId),
+  promoteQueuedToSteer: payload => ipcRenderer.invoke('queue:promote_to_steer', payload),
+  steerConversation: payload => ipcRenderer.invoke('conversations:steer', payload),
+  stopConversation: conversationId => ipcRenderer.invoke('conversations:stop', conversationId),
+
+  // Task operations
+  dispatch: (id, idempotencyKey) => ipcRenderer.invoke('tasks:dispatch', id, idempotencyKey),
+  dispatchParallel: runId => ipcRenderer.invoke('tasks:dispatch_parallel', runId),
+  cancel: id => ipcRenderer.invoke('tasks:cancel', id),
+  retry: (id, expectedVersion) => ipcRenderer.invoke('tasks:retry', id, expectedVersion),
+  status: ids => ipcRenderer.invoke('tasks:status', ids),
+  getTaskSnapshot: opts => ipcRenderer.invoke('tasks:snapshot', opts),
+  requestReview: (runId, options) => ipcRenderer.invoke('tasks:review', runId, options),
+  evaluateReview: reviewTaskId => ipcRenderer.invoke('tasks:evaluate_review', reviewTaskId),
+  requestMerge: (runId, targetBranch) => ipcRenderer.invoke('tasks:merge', runId, targetBranch),
+
+  // Approvals & Event Replay
+  resolveApproval: (approvalId, decision, actionDigest) =>
+    ipcRenderer.invoke('approval:resolve', approvalId, decision, actionDigest),
+  replayEvents: (runId, afterSeq, limit) =>
+    ipcRenderer.invoke('events:replay', runId, afterSeq, limit),
+
+  // Real-time event stream push from main process
+  onRuntimeEvent: callback => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('runtime:event', listener);
+    return () => ipcRenderer.removeListener('runtime:event', listener);
+  },
+});

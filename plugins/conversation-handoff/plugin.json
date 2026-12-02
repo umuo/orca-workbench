@@ -1,0 +1,29 @@
+{
+  "manifestVersion": 1,
+  "id": "conversation-handoff",
+  "name": "会话交接",
+  "version": "1.0.0",
+  "description": "提炼指定会话的目标、任务进展、审批状态与提交记录，生成可直接交接的 Markdown 摘要。",
+  "minHostVersion": "0.1.0",
+  "capabilities": [
+    "conversation:read",
+    "tasks:read",
+    "approvals:read",
+    "git:read",
+    "messages:write"
+  ],
+  "entry": "./index.mjs",
+  "timeoutMs": 5000,
+  "commands": [
+    {
+      "id": "handoff",
+      "title": "生成会话交接摘要",
+      "slash": "handoff",
+      "description": "生成目标、任务、审批与提交记录的会话交接摘要",
+      "entryPoints": [
+        "slash",
+        "thread_menu"
+      ]
+    }
+  ]
+}

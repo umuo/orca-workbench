@@ -1,0 +1,78 @@
+{
+  "name": "super-agent-desktop",
+  "productName": "Super Agent",
+  "description": "macOS desktop multi-agent supervisor and ACP orchestration workspace",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "main": "desktop.mjs",
+  "scripts": {
+    "start": "env -u ELECTRON_RUN_AS_NODE electron .",
+    "test": "node --test tests/*.test.mjs",
+    "audit:licenses": "node scripts/audit-licenses.mjs",
+    "icon:build": "node scripts/generate-icon.mjs",
+    "package:mac": "npm run audit:licenses && electron-builder --mac dir && node scripts/build-dmg.mjs"
+  },
+  "author": "Super Agent Contributors",
+  "build": {
+    "appId": "dev.superagent.desktop",
+    "productName": "Super Agent",
+    "npmRebuild": false,
+    "directories": {
+      "output": "dist",
+      "buildResources": "resources"
+    },
+    "files": [
+      "desktop.mjs",
+      "preload.cjs",
+      "agents.mjs",
+      "probe.mjs",
+      "ui/**/*",
+      "plugins/**/*",
+      "resources/icon.png",
+      "resources/icon.icns",
+      "runtime/**/*",
+      "runtime/node_modules/**/*",
+      "!node_modules/@openai/codex-*/**",
+      "!runtime/node_modules/**/.cache/**",
+      "!runtime/node_modules/**/*.map",
+      "!runtime/node_modules/**/*.d.ts",
+      "!runtime/node_modules/**/*.d.mts",
+      "!tests/**",
+      "!scripts/**",
+      "!dist/**"
+    ],
+    "asar": true,
+    "asarUnpack": [
+      "runtime/**/*",
+      "plugins/**/*",
+      "node_modules/@agentclientprotocol/**/*",
+      "node_modules/.bin/**/*"
+    ],
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "icon": "resources/icon.icns",
+      "identity": null,
+      "hardenedRuntime": false,
+      "extendInfo": {
+        "NSRemovableVolumesUsageDescription": "Super Agent 需要访问外置磁盘（/Volumes/*）上的代码仓库以及已安装的本地 ACP CLI（如 agy）。"
+      },
+      "target": [
+        {
+          "target": "dir",
+          "arch": [
+            "arm64"
+          ]
+        }
+      ]
+    }
+  },
+  "devDependencies": {
+    "electron": "39.8.10",
+    "electron-builder": "^26.18.0"
+  },
+  "dependencies": {
+    "@agentclientprotocol/codex-acp": "2.12.1",
+    "@agentclientprotocol/sdk": "2.12.0"
+  }
+}

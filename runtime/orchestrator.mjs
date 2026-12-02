@@ -1,0 +1,604 @@
+import { listAgents } from '../agents.mjs';
+import { dispatch, dispatchParallel, cancel, cancelRun, awaitTasks, resolvePermissionApproval } from './executor.mjs';
+import { inspectRepository, integrateBranches, applyApprovedMerge } from './workspace.mjs';
+import { redactText } from './policy.mjs';
+import { resolveApprovalEvidence } from './approval-evidence.mjs';
+
+const REVIEW_FAIL_RE = /\b(REVIEW_FAILED|REJECTED|REJECT|FAILED_REVIEW)\b|审查未通过|验收不通过/i;
+
+export class Orchestrator {
+  constructor(store, options = {}) {
+    this.store = store;
+    this.getAgents = options.getAgents ?? listAgents;
+    this.worktreeBaseDir = options.worktreeBaseDir;
+    this.taskTimeoutMs = options.taskTimeoutMs ?? 120000;
+    this.cancelGraceMs = options.cancelGraceMs ?? 5000;
+    this.activeWorkflows = new Set();
+  }
+
+  isWorkflowRunning(runId) {
+    return this.activeWorkflows.has(runId);
+  }
+
+  startAutomatedWorkflow(runId, options = {}) {
+    if (this.activeWorkflows.has(runId)) {
+      return { started: false, alreadyRunning: true, runId };
+    }
+    this.activeWorkflows.add(runId);
+    const promise = this.runAutomatedWorkflow(runId, options)
+      .then(run => {
+        if (run?.conversationId) {
+          const done = run.tasks.filter(t => t.state === 'SUCCEEDED').length;
+          const waitingApproval = run.approvals.some(a => a.decision === 'pending');
+          const summary = waitingApproval
+            ? `⚡ 自动编排已推进至合并审批阶段（${done}/${run.tasks.length} 完成），请核对审批卡片后决定是否合并。`
+            : `⚡ 自动编排流程已结束（当前状态：${run.status}，${done}/${run.tasks.length} 任务完成）。`;
+          try {
+            this.store.addMessage({
+              conversationId: run.conversationId,
+              runId,
+              role: 'assistant',
+              content: summary,
+              metadata: { kind: 'workflow_settled', status: run.status },
+            });
+          } catch {}
+        }
+        return run;
+      })
+      .catch(err => {
+        try {
+          const run = this.store.getRun(runId);
+          if (run?.conversationId) {
+            this.store.addMessage({
+              conversationId: run.conversationId,
+              runId,
+              role: 'assistant',
+              content: `自动编排中断：${err?.message || '未知错误'}`,
+              metadata: { kind: 'workflow_error' },
+            });
+          }
+        } catch {}
+      })
+      .finally(() => {
+        this.activeWorkflows.delete(runId);
+      });
+    return { started: true, alreadyRunning: false, runId, promise };
+  }
+
+  async dispatchTask(taskId, options = {}) {
+    const agents = options.agents ?? await this.getAgents();
+    return dispatch(this.store, taskId, {
+      timeoutMs: this.taskTimeoutMs,
+      ...options,
+      agents,
+      worktreeBaseDir: options.worktreeBaseDir ?? this.worktreeBaseDir,
+    });
+  }
+
+  async dispatchParallel(taskIds, options = {}) {
+    const agents = options.agents ?? await this.getAgents();
+    return dispatchParallel(this.store, taskIds, {
+      timeoutMs: this.taskTimeoutMs,
+      ...options,
+      agents,
+      worktreeBaseDir: options.worktreeBaseDir ?? this.worktreeBaseDir,
+    });
+  }
+
+  async dispatchAllReady(runId, options = {}) {
+    const tasks = this.store.tasks(runId);
+    const ready = tasks.filter(t => t.state === 'READY' && t.kind !== 'merge');
+    if (!ready.length) return [];
+    const activeCount = this.store.db
+      .prepare("SELECT count(*) AS n FROM sa_attempts WHERE state IN ('RUNNING','CANCEL_REQUESTED','WAITING_AGENT')")
+      .get().n;
+    const availableSlots = Math.max(0, (options.maxConcurrency ?? this.store.policy.maxConcurrency) - activeCount);
+    if (availableSlots === 0) return [];
+    const batch = ready.slice(0, availableSlots).map(t => t.taskId);
+    return this.dispatchParallel(batch, options);
+  }
+
+  awaitTasks(taskIds, options = {}) {
+    return awaitTasks(this.store, taskIds, options);
+  }
+
+  sendMessage(taskId, text) {
+    const task = this.store.get(taskId);
+    const safeText = redactText(text);
+    const evt = this.store.event(taskId, task.attemptId ?? null, 'task.message_queued', {
+      text: safeText,
+      mode: 'next_turn',
+    });
+    return { queued: true, eventId: evt.eventId, taskId };
+  }
+
+  cancelTask(taskId, options = {}) {
+    return cancel(this.store, taskId, { graceMs: this.cancelGraceMs, ...options });
+  }
+
+  cancelRun(runId, options = {}) {
+    return cancelRun(this.store, runId, { graceMs: this.cancelGraceMs, ...options });
+  }
+
+  retryTask(taskId, options = {}) {
+    return this.store.retryTask(taskId, options);
+  }
+
+  /**
+   * Integrate completed task branches (if Git repo) and create an independent Reviewer task
+   * carrying real artifacts, real diff, and acceptance criteria (T05, T07).
+   */
+  async requestReview(runId, options = {}) {
+    const run = this.store.getRun(runId);
+    const targetTasks = options.targetTaskIds?.length
+      ? options.targetTaskIds.map(id => this.store.get(id))
+      : run.tasks.filter(t => t.state === 'SUCCEEDED' && ['execute', 'repair'].includes(t.kind));
+
+    if (!targetTasks.length) {
+      throw new Error('NO_COMPLETED_TASKS_TO_REVIEW');
+    }
+
+    const agents = options.agents ?? await this.getAgents();
+    const roles = this.store.listRoles();
+    const reviewerRole = roles.find(r => r.id === (options.reviewerRoleId || 'reviewer'));
+    const reviewerAgentId = options.reviewerAgentId || reviewerRole?.profileId;
+    const reviewerAgent = agents.find(a => a.id === reviewerAgentId && a.canExecute);
+    if (!reviewerAgent) {
+      const err = new Error(`Reviewer agent unavailable: ${reviewerAgentId}`);
+      err.code = 'REVIEWER_UNAVAILABLE';
+      throw err;
+    }
+
+    const artifactIds = [];
+    for (const t of targetTasks) {
+      const arts = this.store.listArtifacts(runId, t.taskId);
+      for (const a of arts) artifactIds.push(a.id);
+    }
+    // Always include real test_output artifacts from this run as hard evidence for the Reviewer (T05).
+    for (const a of this.store.listArtifacts(runId)) {
+      if (a.kind === 'test_output' && !artifactIds.includes(a.id)) {
+        artifactIds.push(a.id);
+      }
+    }
+
+    // If tasks created Git worktree branches, build a candidate integration branch & diff first.
+    let integrationResult = null;
+    let integrationWorkspaceId = null;
+    let integrationBranch = null;
+    let integrationHeadCommit = null;
+    let integrationArtifactId = null;
+    const targetWorkspaces = run.workspaces.filter(w => targetTasks.some(t => t.taskId === w.taskId) && w.branch);
+    const taskBranches = targetWorkspaces.map(w => w.branch);
+    const sourceTaskIds = targetTasks.map(t => t.taskId);
+    const sourceBranches = [...new Set(taskBranches)];
+    const sourceCommits = [...new Set(targetWorkspaces.map(w => w.headCommit).filter(Boolean))];
+
+    if (run.projectRoot && taskBranches.length > 0) {
+      const baseCommit = run.workspaces.find(w => w.baseCommit)?.baseCommit;
+      integrationResult = await integrateBranches({
+        projectRoot: run.projectRoot,
+        runId,
+        baseCommit,
+        branches: [...new Set(taskBranches)],
+        worktreeBaseDir: options.worktreeBaseDir ?? this.worktreeBaseDir,
+      });
+
+      const intWs = this.store.recordWorkspace({
+        runId,
+        taskId: null,
+        projectRoot: run.projectRoot,
+        rootPath: integrationResult.integrationPath,
+        branch: integrationResult.integrationBranch,
+        baseCommit: integrationResult.baseCommit,
+        headCommit: integrationResult.headCommit,
+        status: integrationResult.ok ? 'INTEGRATED' : 'CONFLICT',
+        diffSummary: integrationResult.diffSummary,
+        conflicts: integrationResult.conflicts,
+      });
+      integrationWorkspaceId = intWs.id;
+      integrationBranch = integrationResult.integrationBranch;
+      integrationHeadCommit = integrationResult.headCommit;
+
+      const intArtifact = this.store.recordArtifact({
+        runId,
+        taskId: targetTasks[0].taskId,
+        kind: integrationResult.ok ? 'integration_diff' : 'merge_conflict',
+        uri: integrationResult.integrationPath,
+        content: integrationResult.diffText || integrationResult.diffSummary,
+        metadata: {
+          workspaceId: intWs.id,
+          integrationBranch: integrationResult.integrationBranch,
+          branch: integrationResult.integrationBranch,
+          baseCommit: integrationResult.baseCommit,
+          headCommit: integrationResult.headCommit,
+          diffSummary: integrationResult.diffSummary,
+          conflicts: integrationResult.conflicts,
+          changedFiles: integrationResult.changedFiles ?? [],
+          sourceTaskIds,
+          sourceBranches,
+          sourceCommits,
+        },
+      });
+      integrationArtifactId = intArtifact.id;
+      artifactIds.push(intArtifact.id);
+    }
+
+    const reviewIndex = run.tasks.filter(t => t.kind === 'review').length + 1;
+    const reviewPlanKey = `review-${reviewIndex}`;
+    const acceptanceList = targetTasks.map(t => `[${t.planKey}] ${t.acceptance}`);
+    const reviewTask = this.store.addTaskToRun(runId, {
+      id: reviewPlanKey,
+      agentId: reviewerAgent.id,
+      agent: reviewerAgent.name,
+      roleId: reviewerRole?.id ?? 'reviewer',
+      roleName: reviewerRole?.name ?? '审查官',
+      kind: 'review',
+      mode: 'read-only',
+      objective: options.objective || `独立审查以下已完成任务的真实产物与 Diff：${targetTasks.map(t => t.planKey).join(', ')}`,
+      task: options.objective || `独立审查任务产物：${targetTasks.map(t => t.planKey).join(', ')}`,
+      acceptance: options.acceptance || '核对所有验收标准、Diff 与冲突情况，明确输出 REVIEW_PASSED 或 REVIEW_FAILED 及修复建议。',
+      acceptanceCriteria: acceptanceList,
+      dependsOn: targetTasks.map(t => t.planKey),
+      artifactIds,
+      reviewedTaskIds: targetTasks.map(t => t.taskId),
+      integrationWorkspaceId,
+      integrationBranch,
+      integrationHeadCommit,
+      integrationArtifactId,
+      depth: 1,
+    });
+
+    return { reviewTask, integration: integrationResult };
+  }
+
+  /**
+   * Evaluate Reviewer output and either pass acceptance or create a bounded Repair task (T05).
+   */
+  evaluateReviewOutcome(reviewTaskId, options = {}) {
+    const reviewTask = this.store.get(reviewTaskId);
+    if (reviewTask.state !== 'SUCCEEDED') {
+      throw new Error(`Review task has not finished cleanly (state: ${reviewTask.state})`);
+    }
+    const output = String(reviewTask.result ?? '');
+    const failed = REVIEW_FAIL_RE.test(output);
+    const reviewedTaskIds = reviewTask.reviewedTaskIds ?? [];
+
+    if (!failed) {
+      this.store.setAcceptanceState(reviewTaskId, 'passed');
+      for (const tid of reviewedTaskIds) {
+        this.store.setAcceptanceState(tid, 'passed');
+      }
+      return { passed: true, repairTask: null };
+    }
+
+    this.store.setAcceptanceState(reviewTaskId, 'failed');
+    for (const tid of reviewedTaskIds) {
+      this.store.setAcceptanceState(tid, 'failed');
+    }
+
+    if (options.autoCreateRepair === false) {
+      return { passed: false, repairTask: null };
+    }
+
+    // Enforce bounded repair rounds (T05 / T11).
+    let round;
+    try {
+      round = this.store.incrementRepairRounds(reviewTask.runId);
+    } catch (err) {
+      if (err.code === 'REPAIR_LIMIT_REACHED') {
+        this.store.setRunStatus(reviewTask.runId, 'REPAIR_LIMIT_REACHED');
+        return { passed: false, repairTask: null, repairLimitReached: true };
+      }
+      throw err;
+    }
+
+    const targetTask = options.repairTargetTaskId
+      ? this.store.get(options.repairTargetTaskId)
+      : (reviewedTaskIds.length ? this.store.get(reviewedTaskIds[0]) : null);
+
+    if (!targetTask) {
+      return { passed: false, repairTask: null };
+    }
+
+    const repairTask = this.store.addTaskToRun(reviewTask.runId, {
+      id: `repair-${round}-${targetTask.planKey}`.slice(0, 40),
+      agentId: targetTask.agentId,
+      agent: targetTask.agent,
+      roleId: targetTask.roleId,
+      roleName: targetTask.roleName,
+      kind: 'repair',
+      mode: targetTask.mode || 'read-only',
+      objective: `根据审查意见修复 [${targetTask.planKey}]：${output.slice(0, 1200)}`,
+      task: `修复 [${targetTask.planKey}] 的审查问题（第 ${round} 轮）`,
+      acceptance: targetTask.acceptance,
+      dependsOn: [reviewTask.planKey],
+      parentId: reviewTask.taskId,
+      depth: 1,
+    });
+
+    return { passed: false, repairTask, round };
+  }
+
+  /**
+   * Generate a merge plan and create an Approval gate bound to actionDigest (T07, T11).
+   */
+  async requestMerge(runId, options = {}) {
+    const run = this.store.getRun(runId);
+    if (!run.projectRoot) throw new Error('NO_PROJECT_ROOT');
+    const repo = await inspectRepository(run.projectRoot);
+    if (!repo.isGit) throw new Error('NOT_A_GIT_REPOSITORY');
+
+    const sourceWorkspaces = run.workspaces.filter(w => w.taskId && w.branch && w.status === 'COMPLETED');
+    let integrationWs = run.workspaces
+      .filter(w => w.status === 'INTEGRATED' || w.status === 'CONFLICT')
+      .at(-1);
+
+    let integrationArt = null;
+    if (integrationWs) {
+      integrationArt = [...(run.artifacts || [])].reverse().find(a =>
+        (a.kind === 'integration_diff' || a.kind === 'merge_conflict') &&
+        (a.metadata?.workspaceId === integrationWs.id ||
+          (integrationWs.headCommit && a.metadata?.headCommit === integrationWs.headCommit) ||
+          (integrationWs.branch && (a.metadata?.integrationBranch === integrationWs.branch || a.metadata?.branch === integrationWs.branch)))
+      ) || null;
+    }
+
+    const sourceTaskIds = integrationArt?.metadata?.sourceTaskIds?.length
+      ? integrationArt.metadata.sourceTaskIds
+      : [...new Set(sourceWorkspaces.map(w => w.taskId).filter(Boolean))];
+    const sourceBranches = integrationArt?.metadata?.sourceBranches?.length
+      ? integrationArt.metadata.sourceBranches
+      : [...new Set(sourceWorkspaces.map(w => w.branch).filter(Boolean))];
+    const sourceCommits = integrationArt?.metadata?.sourceCommits?.length
+      ? integrationArt.metadata.sourceCommits
+      : [...new Set(sourceWorkspaces.map(w => w.headCommit).filter(Boolean))];
+
+    if (!integrationWs) {
+      const taskBranches = sourceWorkspaces.map(w => w.branch);
+      if (!taskBranches.length) throw new Error('NO_BRANCHES_TO_MERGE');
+      const baseCommit = run.workspaces.find(w => w.baseCommit)?.baseCommit ?? repo.headCommit;
+      const integrated = await integrateBranches({
+        projectRoot: run.projectRoot,
+        runId,
+        baseCommit,
+        branches: [...new Set(taskBranches)],
+        worktreeBaseDir: options.worktreeBaseDir ?? this.worktreeBaseDir,
+      });
+      integrationWs = this.store.recordWorkspace({
+        runId,
+        taskId: null,
+        projectRoot: run.projectRoot,
+        rootPath: integrated.integrationPath,
+        branch: integrated.integrationBranch,
+        baseCommit: integrated.baseCommit,
+        headCommit: integrated.headCommit,
+        status: integrated.ok ? 'INTEGRATED' : 'CONFLICT',
+        diffSummary: integrated.diffSummary,
+        conflicts: integrated.conflicts,
+      });
+      const diffPayload = integrated.diffText || integrated.diffSummary;
+      if (diffPayload) {
+        const anchorTaskId = run.tasks[0]?.taskId ?? null;
+        if (anchorTaskId) {
+          integrationArt = this.store.recordArtifact({
+            runId,
+            taskId: anchorTaskId,
+            kind: integrated.ok ? 'integration_diff' : 'merge_conflict',
+            uri: integrated.integrationPath,
+            content: diffPayload,
+            metadata: {
+              workspaceId: integrationWs.id,
+              integrationBranch: integrated.integrationBranch,
+              branch: integrated.integrationBranch,
+              baseCommit: integrated.baseCommit,
+              headCommit: integrated.headCommit,
+              diffSummary: integrated.diffSummary,
+              changedFiles: integrated.changedFiles ?? [],
+              conflicts: integrated.conflicts,
+              sourceTaskIds,
+              sourceBranches,
+              sourceCommits,
+            },
+          });
+        }
+      }
+    }
+
+    if (integrationWs.status === 'CONFLICT' || integrationWs.conflicts?.length > 0) {
+      const err = new Error(`Integration has unresolved conflicts: ${integrationWs.conflicts.join(', ')}`);
+      err.code = 'MERGE_CONFLICT_UNRESOLVED';
+      err.conflicts = integrationWs.conflicts;
+      throw err;
+    }
+
+    const targetBranch = options.targetBranch || repo.branch;
+    const mergeIndex = run.tasks.filter(t => t.kind === 'merge').length + 1;
+    const mergeTask = this.store.addTaskToRun(runId, {
+      id: `merge-${mergeIndex}`,
+      agentId: 'super-agent',
+      agent: 'Super Agent',
+      kind: 'merge',
+      mode: 'read-only',
+      objective: `合并集成分支 ${integrationWs.branch} 到 ${targetBranch}（不自动推送）`,
+      task: `合并 ${integrationWs.branch} → ${targetBranch}`,
+      acceptance: '获得用户批准且不覆盖未提交修改后完成本地合并。',
+      dependsOn: [],
+      state: 'WAITING_APPROVAL',
+      depth: 1,
+    });
+
+    const approval = this.store.createApproval({
+      runId,
+      taskId: mergeTask.taskId,
+      kind: 'git_merge',
+      title: `批准合并到 ${targetBranch}`,
+      description: `将集成分支 ${integrationWs.branch} (${integrationWs.headCommit?.slice(0, 8)}) 合并到本地分支 ${targetBranch}。不会执行 git push。\n${integrationWs.diffSummary || ''}`,
+      payload: {
+        projectRoot: run.projectRoot,
+        targetBranch,
+        integrationBranch: integrationWs.branch,
+        expectedHeadCommit: integrationWs.headCommit,
+        workspaceId: integrationWs.id,
+        integrationArtifactId: integrationArt?.id ?? null,
+        sourceTaskIds,
+        sourceBranches,
+        sourceCommits,
+      },
+    });
+
+    this.store.setRunStatus(runId, 'WAITING_APPROVAL');
+    return { mergeTask, approval, workspace: integrationWs };
+  }
+
+  /**
+   * Resolve a pending approval. Rejecting blocks execution; approving executes the bound action (T11).
+   */
+  async resolveApproval(approvalId, decision, actionDigest) {
+    const resolved = this.store.resolveApproval(approvalId, decision, actionDigest);
+    if (resolved.kind === 'acp_permission') {
+      const forwarded = resolvePermissionApproval(this.store, resolved);
+      return { approval: resolved, executed: resolved.decision === 'approved', ...forwarded };
+    }
+
+    if (resolved.decision === 'rejected') {
+      if (resolved.taskId) {
+        this.store.transitionTask(resolved.taskId, 'CANCELLED', { waitingReason: '用户拒绝审批' });
+      }
+      this.store.setRunStatus(resolved.runId, 'APPROVAL_REJECTED');
+      try {
+        const run = this.store.getRun(resolved.runId);
+        if (run?.conversationId) {
+          this.store.addMessage({
+            conversationId: run.conversationId,
+            runId: resolved.runId,
+            role: 'assistant',
+            content: `已按你的决定拒绝「${resolved.title}」，分支更改未写入目标分支。`,
+            metadata: { kind: 'approval_rejected', approvalId: resolved.id },
+          });
+        }
+      } catch {}
+      return { approval: resolved, executed: false };
+    }
+
+    if (resolved.kind === 'git_merge') {
+      const result = await applyApprovedMerge({
+        projectRoot: resolved.payload.projectRoot,
+        targetBranch: resolved.payload.targetBranch,
+        integrationBranch: resolved.payload.integrationBranch,
+        expectedHeadCommit: resolved.payload.expectedHeadCommit,
+      });
+      if (resolved.taskId) {
+        this.store.transitionTask(resolved.taskId, 'SUCCEEDED');
+        this.store.db.prepare('UPDATE sa_tasks SET result=? WHERE id=?').run(
+          `已合并 ${result.sourceBranch} → ${result.targetBranch} (commit ${result.mergedCommit.slice(0, 8)}, 未推送)`,
+          resolved.taskId,
+        );
+        this.store.setAcceptanceState(resolved.taskId, 'passed');
+      }
+      this.store.setRunStatus(resolved.runId, 'COMPLETED');
+      try {
+        const run = this.store.getRun(resolved.runId);
+        if (run?.conversationId) {
+          const ev = resolveApprovalEvidence(resolved, run);
+          const diffSummaryText = ev.diff?.summary || ev.matchingWs?.diffSummary || '';
+          const latestTest = ev.testArt;
+          const latestReview = ev.reviewTask?.state === 'SUCCEEDED' ? ev.reviewTask : null;
+          const lines = [
+            `✓ 已完成本地合并：将 \`${result.sourceBranch}\` 合并到 \`${result.targetBranch}\`（提交号 \`${result.mergedCommit.slice(0, 8)}\`，未自动推送）。`,
+          ];
+          if (diffSummaryText) {
+            const oneLineSummary = diffSummaryText.split(/\r?\n/).map(s => s.trim()).filter(Boolean).join(' · ');
+            lines.push(`- **变更摘要**：${oneLineSummary}`);
+          }
+          if (latestTest) {
+            const passed = latestTest.metadata?.ok === true;
+            lines.push(`- **测试结果**：${passed ? '✓ 通过' : '× 未通过'}${latestTest.metadata?.command ? `（\`${latestTest.metadata.command}\`）` : ''}`);
+          }
+          if (latestReview) {
+            const verdict = latestReview.acceptanceState === 'passed' ? '✓ 审查通过' : (latestReview.acceptanceState || '已完成');
+            lines.push(`- **独立审查**：${verdict}（${latestReview.roleName ? `@${latestReview.roleName} · ` : ''}${latestReview.agent || latestReview.agentId}）`);
+          }
+          this.store.addMessage({
+            conversationId: run.conversationId,
+            runId: resolved.runId,
+            role: 'assistant',
+            content: lines.join('\n'),
+            metadata: {
+              kind: 'merge_completed',
+              approvalId: resolved.id,
+              mergedCommit: result.mergedCommit,
+              targetBranch: result.targetBranch,
+              sourceBranch: result.sourceBranch,
+            },
+          });
+        }
+      } catch {}
+      return { approval: resolved, executed: true, mergeResult: result };
+    }
+
+    return { approval: resolved, executed: true };
+  }
+
+  /**
+   * Deterministic pipeline driver:
+   * 1. Executes waves of READY tasks in parallel until all plan/execute tasks settle.
+   * 2. Optionally runs independent Reviewer + bounded Repair loop.
+   * 3. Optionally creates approval-gated merge request (never merges without approval).
+   */
+  async runAutomatedWorkflow(runId, options = {}) {
+    const autoReview = options.autoReview ?? false;
+    const autoRequestMerge = options.autoRequestMerge ?? false;
+
+    while (true) {
+      const dispatched = await this.dispatchAllReady(runId, options);
+      if (!dispatched.length) break;
+      const ids = dispatched.map(d => d.taskId);
+      await this.awaitTasks(ids, { timeoutMs: options.timeoutMs ?? 120000 });
+      const run = this.store.getRun(runId);
+      if (['CANCELLED', 'CANCELLING'].includes(run.status)) return run;
+    }
+
+    if (autoReview) {
+      while (true) {
+        const currentRun = this.store.getRun(runId);
+        const targetIds = currentRun.tasks
+          .filter(t => t.state === 'SUCCEEDED' && ['execute', 'repair'].includes(t.kind))
+          .map(t => t.taskId);
+        if (!targetIds.length) break;
+
+        const { reviewTask } = await this.requestReview(runId, {
+          targetTaskIds: targetIds,
+          reviewerAgentId: options.reviewerAgentId,
+          agents: options.agents,
+        });
+        await this.dispatchTask(reviewTask.taskId, options);
+        await this.awaitTasks([reviewTask.taskId], { timeoutMs: options.timeoutMs ?? 120000 });
+
+        const outcome = this.evaluateReviewOutcome(reviewTask.taskId, { autoCreateRepair: true });
+        if (outcome.passed || !outcome.repairTask) break;
+
+        // Run repair task, then loop to re-review!
+        await this.dispatchTask(outcome.repairTask.taskId, options);
+        await this.awaitTasks([outcome.repairTask.taskId], { timeoutMs: options.timeoutMs ?? 120000 });
+      }
+    }
+
+    if (autoRequestMerge) {
+      const currentRun = this.store.getRun(runId);
+      const allPassed = currentRun.tasks.some(t => t.kind === 'review' && t.acceptanceState === 'passed');
+      const hasBranches = currentRun.workspaces.some(w => w.taskId && w.branch && w.status === 'COMPLETED');
+      if (allPassed && currentRun.projectRoot && hasBranches) {
+        await this.requestMerge(runId, { targetBranch: options.targetBranch });
+      } else if (allPassed) {
+        this.store.setRunStatus(runId, 'COMPLETED');
+      }
+    }
+
+    const finalRun = this.store.getRun(runId);
+    if (finalRun.status === 'ACTIVE' && finalRun.tasks.length > 0 && finalRun.tasks.every(t => t.state === 'SUCCEEDED')) {
+      this.store.setRunStatus(runId, 'COMPLETED');
+      return this.store.getRun(runId);
+    }
+    return finalRun;
+  }
+}

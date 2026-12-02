@@ -1,0 +1,505 @@
+import { fork } from 'node:child_process';
+import { mkdtemp, rm } from 'node:fs/promises';
+import path from 'node:path';
+import { tmpdir } from 'node:os';
+import { fileURLToPath } from 'node:url';
+import { listAgents, defaultProviderRegistry } from '../agents.mjs';
+import { redactText } from './policy.mjs';
+import { createTaskWorktree, commitAndCollectWorktreeDiff } from './workspace.mjs';
+import { resolveUnpackedPath } from './providers/drivers.mjs';
+import { logger } from './logger.mjs';
+
+const workers = new Map();
+const pendingPermissionApprovals = new Map();
+
+export function getActiveWorkerCount() {
+  return workers.size;
+}
+
+export function isWorkerActive(taskId) {
+  return workers.has(taskId);
+}
+
+/**
+ * Gracefully stops and force-kills all active worker process groups on application shutdown.
+ */
+export function shutdownAllWorkers() {
+  let count = 0;
+  for (const [taskId, worker] of workers.entries()) {
+    count += 1;
+    worker.stopping = true;
+    worker.forceKilled = true;
+    clearTimeout(worker.grace);
+    try { worker.child.send({ type: 'cancel' }); } catch {}
+    try { process.kill(-worker.child.pid, 'SIGKILL'); } catch {
+      try { worker.child.kill('SIGKILL'); } catch {}
+    }
+    workers.delete(taskId);
+  }
+  pendingPermissionApprovals.clear();
+  if (count > 0) {
+    logger.info('executor', `Shutdown terminated ${count} active worker(s)`);
+  }
+  return count;
+}
+
+export function resolvePermissionApproval(store, approval) {
+  const bridge = pendingPermissionApprovals.get(approval.id);
+  if (!bridge) return { forwarded: false };
+  pendingPermissionApprovals.delete(approval.id);
+
+  const worker = workers.get(bridge.taskId);
+  if (!worker) return { forwarded: false };
+
+  try {
+    const currentTask = store.get(bridge.taskId);
+    if (currentTask.state === 'WAITING_APPROVAL') {
+      store.transitionTask(bridge.taskId, 'RUNNING', { attemptId: worker.attempt });
+    }
+  } catch {}
+
+  try {
+    worker.child.send({
+      type: 'permission_response',
+      requestId: bridge.requestId,
+      decision: approval.decision,
+      optionId: approval.decision === 'approved' ? bridge.allowOptionId : bridge.rejectOptionId,
+    });
+    return { forwarded: true };
+  } catch {
+    return { forwarded: false };
+  }
+}
+
+function clearPendingPermissionsForTask(taskId) {
+  for (const [approvalId, bridge] of pendingPermissionApprovals.entries()) {
+    if (bridge.taskId !== taskId) continue;
+    pendingPermissionApprovals.delete(approvalId);
+    const worker = workers.get(taskId);
+    if (worker) {
+      try {
+        worker.child.send({
+          type: 'permission_response',
+          requestId: bridge.requestId,
+          decision: 'rejected',
+          optionId: bridge.rejectOptionId,
+        });
+      } catch {}
+    }
+  }
+}
+
+export function cancel(store, id, options = {}) {
+  const graceMs = options.graceMs ?? 5000;
+  const worker = workers.get(id);
+  if (!worker) {
+    const task = store.get(id);
+    if (['CREATED', 'BLOCKED', 'READY', 'WAITING_APPROVAL'].includes(task.state)) {
+      store.transitionTask(id, 'CANCELLED');
+      return { accepted: true, state: 'CANCELLED' };
+    }
+    throw new Error('No active worker');
+  }
+  if (worker.stopping) return { accepted: true, state: 'CANCEL_REQUESTED' };
+  clearPendingPermissionsForTask(id);
+  store.markCancelRequested(id, worker.attempt);
+  worker.stopping = true;
+  try {
+    worker.child.send({ type: 'cancel' });
+  } catch {}
+  worker.grace = setTimeout(() => {
+    worker.forceKilled = true;
+    try { process.kill(-worker.child.pid, 'SIGKILL'); } catch {}
+  }, graceMs);
+  return { accepted: true, state: 'CANCEL_REQUESTED' };
+}
+
+export function cancelRun(store, runId, options = {}) {
+  const pendingCancelled = store.cancelPendingTasksForRun(runId);
+  const runTasks = store.tasks(runId);
+  const activeCancels = [];
+  for (const task of runTasks) {
+    if (workers.has(task.taskId)) {
+      cancel(store, task.taskId, options);
+      activeCancels.push(task.taskId);
+    } else if (['RUNNING', 'WAITING_AGENT'].includes(task.state)) {
+      if (task.attemptId) {
+        store.complete(task.taskId, task.attemptId, 'INTERRUPTED', '未确认子进程停止，已标记为中断待核查。');
+      } else {
+        store.transitionTask(task.taskId, 'INTERRUPTED', { waitingReason: null });
+      }
+    }
+  }
+  store.setRunStatus(runId, activeCancels.length ? 'CANCELLING' : 'CANCELLED');
+  return { accepted: true, cancelledPending: pendingCancelled, cancellingActive: activeCancels };
+}
+
+export async function dispatch(store, id, options = {}) {
+  const task = store.get(id);
+  const allAgents = options.agents ?? await listAgents();
+  const profile = allAgents.find(a => a.id === task.agentId && a.canExecute);
+  if (!profile) {
+    const err = new Error(`Executor unavailable for agent: ${task.agentId}`);
+    err.code = 'EXECUTOR_UNAVAILABLE';
+    throw err;
+  }
+
+  const startInfo = store.startAttempt(id, {
+    idempotencyKey: options.idempotencyKey ?? null,
+    expectedVersion: options.expectedVersion ?? null,
+    maxConcurrency: options.maxConcurrency ?? store.policy.maxConcurrency,
+  });
+  if (startInfo.deduplicated) {
+    return { attemptId: startInfo.attemptId, deduplicated: true };
+  }
+  const attempt = startInfo.attemptId;
+
+  const context = store.buildContextPackage(task);
+  const runRow = store.db.prepare('SELECT project_root FROM sa_runs WHERE id=?').get(task.runId);
+  const projectRoot = options.projectRoot ?? runRow?.project_root ?? null;
+  const isWriteMode = task.mode === 'workspace-write' && Boolean(projectRoot);
+  const effectiveMode = isWriteMode ? 'workspace-write' : 'read-only';
+
+  let cwd;
+  let tempDir = null;
+  let workspaceRecord = null;
+  try {
+    if (isWriteMode) {
+      const wt = await createTaskWorktree({
+        projectRoot,
+        runId: task.runId,
+        planKey: task.planKey || task.id,
+        baseCommit: options.baseCommit ?? null,
+        worktreeBaseDir: options.worktreeBaseDir,
+      });
+      cwd = wt.rootPath;
+      workspaceRecord = store.recordWorkspace({
+        runId: task.runId,
+        taskId: id,
+        projectRoot: wt.projectRoot,
+        rootPath: wt.rootPath,
+        branch: wt.branch,
+        baseCommit: wt.baseCommit,
+        headCommit: wt.headCommit,
+        status: 'ACTIVE',
+      });
+    } else {
+      tempDir = await mkdtemp(path.join(tmpdir(), 'super-agent-task-'));
+      cwd = tempDir;
+    }
+
+    const baseEnv = defaultProviderRegistry.buildLaunchEnv(profile, { mode: effectiveMode, cwd });
+    baseEnv.ELECTRON_RUN_AS_NODE = '1';
+    baseEnv.SUPER_AGENT_TASK_ID = id;
+    baseEnv.SUPER_AGENT_MODE = effectiveMode;
+
+    const workerScript = resolveUnpackedPath(fileURLToPath(new URL('./worker.mjs', import.meta.url)));
+    logger.info('executor', 'Dispatching ACP worker', {
+      runId: task.runId,
+      taskId: id,
+      attemptId: attempt,
+      agentId: profile.id,
+      mode: effectiveMode,
+    });
+    const child = fork(workerScript, {
+      cwd,
+      detached: true,
+      execArgv: [],
+      env: baseEnv,
+      stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+    });
+
+    const startedAtMs = Date.now();
+    const worker = {
+      child,
+      attempt,
+      taskId: id,
+      runId: task.runId,
+      stopping: false,
+      forceKilled: false,
+      startedAtMs,
+      donePromise: null,
+    };
+    workers.set(id, worker);
+
+    let reply;
+    let timedOut = false;
+    const timeoutMs = options.timeoutMs ?? 120000;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { process.kill(-child.pid, 'SIGKILL'); } catch {}
+    }, timeoutMs);
+
+    child.on('message', message => {
+      if (!message || typeof message !== 'object') return;
+      try {
+        if (message.session) {
+          store.db.prepare('UPDATE sa_attempts SET session=? WHERE id=?').run(message.session, attempt);
+        }
+        if (message.type === 'session') {
+          store.event(id, attempt, 'session.opened', { sessionRef: message.session });
+        } else if (message.type === 'activity') {
+          store.event(id, attempt, 'message.delta', { text: redactText(message.text) });
+        } else if (message.type === 'tool') {
+          store.event(id, attempt, message.phase === 'started' ? 'tool.started' : 'tool.finished', {
+            toolName: message.toolName,
+          });
+        } else if (message.type === 'permission_request') {
+          // Bidirectional ACP Permission Bridge (T3 Code pattern):
+          // Pause task in WAITING_APPROVAL, create signed sa_approvals card, await user decision.
+          const opts = Array.isArray(message.options) ? message.options : [];
+          const allowOpt = opts.find(o => /allow_once|allow/i.test(String(o.kind || o.optionId || ''))) || opts[0];
+          const rejectOpt = opts.find(o => /reject|deny|cancel/i.test(String(o.kind || o.optionId || '')));
+          const toolTitle = message.toolCall?.title || message.toolCall?.toolName || message.toolCall?.kind || '外部 Agent 操作';
+
+          try {
+            store.transitionTask(id, 'WAITING_APPROVAL', {
+              attemptId: attempt,
+              waitingReason: `等待审批：${toolTitle}`,
+            });
+            const approval = store.createApproval({
+              runId: task.runId,
+              taskId: id,
+              attemptId: attempt,
+              kind: 'acp_permission',
+              title: `${profile.name} 请求执行权限：${toolTitle}`,
+              description: `任务 [${task.planKey || task.id}] 中的 ${profile.name} 请求执行权限。\n参数摘要：${JSON.stringify(message.toolCall ?? {}).slice(0, 600)}`,
+              payload: {
+                taskId: id,
+                requestId: message.requestId,
+                toolCall: message.toolCall ?? {},
+                allowOptionId: allowOpt?.optionId ?? null,
+              },
+            });
+            pendingPermissionApprovals.set(approval.id, {
+              taskId: id,
+              requestId: message.requestId,
+              allowOptionId: allowOpt?.optionId ?? null,
+              rejectOptionId: rejectOpt?.optionId ?? null,
+            });
+          } catch {
+            try {
+              child.send({ type: 'permission_response', requestId: message.requestId, decision: 'rejected' });
+            } catch {}
+          }
+        } else {
+          reply = message;
+        }
+      } catch {
+        // Task/conversation may have been deleted concurrently while worker was winding down
+        if (!['session', 'activity', 'tool', 'permission_request'].includes(message.type)) {
+          reply = message;
+        }
+      }
+    });
+
+    child.once('error', err => {
+      reply = { type: 'failed', error: redactText(err.message) };
+    });
+
+    worker.donePromise = new Promise(resolve => {
+      child.once('close', async code => {
+        workers.delete(id);
+        clearPendingPermissionsForTask(id);
+        clearTimeout(worker.grace);
+        clearTimeout(timer);
+        const endedAtMs = Date.now();
+        try {
+          let taskExists = true;
+          try {
+            store.get(id);
+          } catch {
+            taskExists = false;
+          }
+          if (!taskExists) {
+            resolve({ taskId: id, attemptId: attempt, state: 'CANCELLED', deleted: true, startedAtMs, endedAtMs });
+            return;
+          }
+
+          if (reply?.session) {
+            store.db.prepare('UPDATE sa_attempts SET session=? WHERE id=?').run(reply.session, attempt);
+          }
+
+          const ok = !timedOut && !worker.stopping && code === 0 && reply?.type === 'result' && typeof reply.text === 'string';
+          let finalState;
+          let finalResult;
+          if (worker.stopping) {
+            const confirmedCancel = !worker.forceKilled && reply?.type === 'cancelled';
+            finalState = confirmedCancel ? 'CANCELLED' : 'INTERRUPTED';
+            finalResult = confirmedCancel
+              ? '任务已确认取消。'
+              : '未收到外部 Agent 取消确认（已强制终止），状态标记为中断待核查。';
+          } else if (ok) {
+            finalState = 'SUCCEEDED';
+            finalResult = reply.text;
+          } else if (timedOut) {
+            finalState = 'INTERRUPTED';
+            finalResult = '执行超时，状态标记为中断待核查。';
+          } else {
+            finalState = 'FAILED';
+            finalResult = reply?.error
+              ? `执行失败：${reply.error}`
+              : '官方 CLI 未能完成任务，请检查认证及可用模型。';
+          }
+
+          const usage = reply?.usage ?? {
+            inputTokens: null, outputTokens: null, totalTokens: null, costUsd: null, source: 'unavailable', isEstimate: false,
+          };
+          store.recordUsage({
+            runId: task.runId,
+            taskId: id,
+            attemptId: attempt,
+            agentId: profile.id,
+            ...usage,
+          });
+
+          if (ok) {
+            store.recordArtifact({
+              runId: task.runId,
+              taskId: id,
+              attemptId: attempt,
+              kind: 'task_output',
+              content: finalResult,
+              metadata: {
+                agentId: profile.id,
+                sessionRef: reply.session ?? null,
+                startedAtMs,
+                endedAtMs,
+              },
+            });
+
+            if (workspaceRecord?.branch && workspaceRecord?.baseCommit) {
+              try {
+                const diff = await commitAndCollectWorktreeDiff({
+                  worktreePath: workspaceRecord.rootPath,
+                  baseCommit: workspaceRecord.baseCommit,
+                  commitMessage: `Super Agent [${task.planKey || task.id}]: ${task.objective.slice(0, 60)}`,
+                });
+                store.updateWorkspace(workspaceRecord.id, {
+                  headCommit: diff.headCommit,
+                  status: 'COMPLETED',
+                  diffSummary: diff.diffSummary,
+                });
+                store.recordArtifact({
+                  runId: task.runId,
+                  taskId: id,
+                  attemptId: attempt,
+                  kind: 'git_diff',
+                  uri: workspaceRecord.rootPath,
+                  content: diff.diffText,
+                  metadata: {
+                    branch: workspaceRecord.branch,
+                    baseCommit: workspaceRecord.baseCommit,
+                    headCommit: diff.headCommit,
+                    changedFiles: diff.changedFiles,
+                    diffSummary: diff.diffSummary,
+                  },
+                });
+              } catch (diffErr) {
+                store.updateWorkspace(workspaceRecord.id, {
+                  status: 'DIFF_ERROR',
+                  diffSummary: String(diffErr.message),
+                });
+              }
+            }
+          } else if (workspaceRecord) {
+            store.updateWorkspace(workspaceRecord.id, { status: finalState });
+          }
+
+          store.complete(id, attempt, finalState, finalResult);
+          logger.info('executor', 'ACP worker finished', {
+            runId: task.runId,
+            taskId: id,
+            attemptId: attempt,
+            agentId: profile.id,
+            state: finalState,
+            durationMs: endedAtMs - startedAtMs,
+          });
+          resolve({ taskId: id, attemptId: attempt, state: finalState, startedAtMs, endedAtMs });
+        } catch (err) {
+          logger.warn('executor', 'Worker close post-processing skipped', {
+            taskId: id,
+            error: err?.message,
+          });
+          resolve({ taskId: id, attemptId: attempt, state: 'INTERRUPTED', startedAtMs, endedAtMs });
+        } finally {
+          if (tempDir) void rm(tempDir, { recursive: true, force: true }).catch(() => {});
+        }
+      });
+    });
+
+    child.send({
+      profile: {
+        id: profile.id,
+        name: profile.name,
+        command: profile.command,
+        args: profile.args,
+        selectedModel: profile.selectedModel || null,
+        selectedConfig: profile.selectedConfig || {},
+      },
+      cwd,
+      context,
+      mode: effectiveMode,
+      enablePermissionBridge: options.enablePermissionBridge === true,
+    });
+
+    return {
+      attemptId: attempt,
+      deduplicated: false,
+      workspaceId: workspaceRecord?.id ?? null,
+      done: worker.donePromise,
+    };
+  } catch (error) {
+    store.complete(id, attempt, 'FAILED', `启动失败：${redactText(error.message)}`);
+    if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+export async function dispatchParallel(store, taskIds, options = {}) {
+  if (!Array.isArray(taskIds) || taskIds.length === 0) throw new Error('EMPTY_TASK_LIST');
+  const uniqueIds = [...new Set(taskIds)];
+  const maxConcurrency = options.maxConcurrency ?? store.policy.maxConcurrency;
+  if (uniqueIds.length + getActiveWorkerCount() > maxConcurrency) {
+    const err = new Error(`Parallel dispatch exceeds concurrency limit (${maxConcurrency})`);
+    err.code = 'CONCURRENCY_LIMIT';
+    throw err;
+  }
+  const results = [];
+  for (const taskId of uniqueIds) {
+    const key = options.idempotencyPrefix ? `${options.idempotencyPrefix}:${taskId}` : null;
+    results.push({
+      taskId,
+      ...(await dispatch(store, taskId, { ...options, idempotencyKey: key })),
+    });
+  }
+  return results;
+}
+
+const TERMINAL_OR_WAITING = new Set(['SUCCEEDED', 'FAILED', 'INTERRUPTED', 'CANCELLED', 'WAITING_APPROVAL']);
+
+export function awaitTasks(store, taskIds, { timeoutMs = 120000 } = {}) {
+  const targets = new Set(taskIds);
+  function allSettled() {
+    return [...targets].every(id => TERMINAL_OR_WAITING.has(store.get(id).state));
+  }
+  if (allSettled()) {
+    return Promise.resolve([...targets].map(id => store.get(id)));
+  }
+  return new Promise((resolve, reject) => {
+    let timer;
+    const unsubscribe = store.subscribe(evt => {
+      if (evt.type === 'task.updated' && targets.has(evt.taskId) && allSettled()) {
+        clearTimeout(timer);
+        unsubscribe();
+        resolve([...targets].map(id => store.get(id)));
+      }
+    });
+    timer = setTimeout(() => {
+      unsubscribe();
+      const err = new Error('Timed out waiting for tasks');
+      err.code = 'AWAIT_TIMEOUT';
+      reject(err);
+    }, timeoutMs);
+  });
+}

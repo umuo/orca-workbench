@@ -1,0 +1,11 @@
+{
+  "name": "super-agent-runtime",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "dependencies": {
+    "@mastra/core": "1.86.0",
+    "@mastra/acp": "0.4.5",
+    "zod": "4.1.13"
+  }
+}

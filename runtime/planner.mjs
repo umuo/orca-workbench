@@ -1,0 +1,555 @@
+import { Agent } from '@mastra/core/agent';
+import { AgentController } from '@mastra/core/agent-controller';
+import { InMemoryStore } from '@mastra/core/storage';
+import { createTool } from '@mastra/core/tools';
+import { z } from 'zod';
+import { listAgents } from '../agents.mjs';
+import { resolveMentions } from './roles.mjs';
+import { runSteerableMastraSession } from './supervisor.mjs';
+import {
+  isAcpSupervisorModel,
+  planWithAcpSupervisor,
+  followUpWithAcpSupervisor,
+} from './acp-supervisor.mjs';
+
+const taskSchema = z.object({
+  id: z.string().regex(/^[a-z][a-z0-9_-]{0,39}$/),
+  agentId: z.string(),
+  roleId: z.string().nullable().optional(),
+  kind: z.enum(['plan', 'execute', 'review', 'repair', 'merge']).optional(),
+  mode: z.enum(['read-only', 'workspace-write']).optional(),
+  objective: z.string().trim().min(1).max(2000),
+  acceptance: z.string().trim().min(1).max(2000),
+  dependsOn: z.array(z.string()).max(11),
+});
+
+const planSchema = z.object({
+  tasks: z.array(taskSchema).min(1).max(12),
+});
+
+export function validatePlan(input, team, options = {}) {
+  const { tasks } = planSchema.parse(input);
+  const byId = new Map(tasks.map(task => [task.id, task]));
+  if (byId.size !== tasks.length) throw new Error('Duplicate task ID');
+  const resolvedMentions = options.resolvedMentions ?? [];
+  const roleById = new Map((options.roles ?? []).map(r => [r.id, r]));
+
+  const completed = new Set();
+  const visiting = new Set();
+  function visit(task) {
+    if (completed.has(task.id)) return;
+    if (visiting.has(task.id)) throw new Error('Cyclic dependencies');
+    visiting.add(task.id);
+    for (const id of task.dependsOn) {
+      if (!byId.has(id)) throw new Error('Unknown dependency');
+      visit(byId.get(id));
+    }
+    visiting.delete(task.id);
+    completed.add(task.id);
+  }
+
+  // Enforce locked mention bindings (T02): if user explicitly mentioned a role,
+  // tasks assigned to that role must use the exact locked agentId.
+  const lockedRoleAgents = new Map();
+  for (const m of resolvedMentions) {
+    if (m.kind === 'role' && m.roleId) lockedRoleAgents.set(m.roleId, m.agentId);
+  }
+
+  const normalized = tasks.map(task => {
+    const owner = team.find(a => a.id === task.agentId);
+    if (!owner) throw new Error('Agent unavailable');
+    if (task.roleId && lockedRoleAgents.has(task.roleId)) {
+      const expectedAgentId = lockedRoleAgents.get(task.roleId);
+      if (task.agentId !== expectedAgentId) {
+        throw new Error(`Role @${task.roleId} is locked to agent ${expectedAgentId}; silent substitution is forbidden`);
+      }
+    }
+    visit(task);
+    const role = task.roleId ? roleById.get(task.roleId) : null;
+    const mode = task.mode || role?.mode || (task.kind === 'plan' || task.kind === 'review' ? 'read-only' : 'read-only');
+    return {
+      ...task,
+      kind: task.kind || 'execute',
+      roleId: task.roleId ?? null,
+      roleName: role?.name ?? null,
+      mode,
+      agent: owner.name,
+      task: task.objective,
+      state: task.dependsOn.length ? 'BLOCKED' : 'READY',
+    };
+  });
+
+  // Verify every explicitly mentioned agent/role appears in the validated plan (no silent drop/swap).
+  for (const m of resolvedMentions) {
+    const matched = normalized.some(t =>
+      m.kind === 'role'
+        ? (t.roleId === m.roleId && t.agentId === m.agentId) || t.agentId === m.agentId
+        : t.agentId === m.agentId
+    );
+    if (!matched) {
+      throw new Error(`Explicit mention ${m.label} must be assigned in the plan without silent substitution`);
+    }
+  }
+
+  return normalized;
+}
+
+export function validateAdditionalTasks(input, existingPlanKeys, team, options = {}) {
+  const { tasks } = planSchema.parse(input);
+  const existingSet = new Set(existingPlanKeys);
+  const byId = new Map();
+  for (const task of tasks) {
+    if (existingSet.has(task.id) || byId.has(task.id)) throw new Error(`Duplicate task ID: ${task.id}`);
+    byId.set(task.id, task);
+  }
+  const resolvedMentions = options.resolvedMentions ?? [];
+  const roleById = new Map((options.roles ?? []).map(r => [r.id, r]));
+  const lockedRoleAgents = new Map();
+  for (const m of resolvedMentions) {
+    if (m.kind === 'role' && m.roleId) lockedRoleAgents.set(m.roleId, m.agentId);
+  }
+
+  const completed = new Set();
+  const visiting = new Set();
+  function visit(task) {
+    if (completed.has(task.id)) return;
+    if (visiting.has(task.id)) throw new Error('Cyclic dependencies');
+    visiting.add(task.id);
+    for (const depId of task.dependsOn) {
+      if (existingSet.has(depId)) continue;
+      if (!byId.has(depId)) throw new Error(`Unknown dependency: ${depId}`);
+      visit(byId.get(depId));
+    }
+    visiting.delete(task.id);
+    completed.add(task.id);
+  }
+
+  const normalized = tasks.map(task => {
+    const owner = team.find(a => a.id === task.agentId);
+    if (!owner) throw new Error('Agent unavailable');
+    if (task.roleId && lockedRoleAgents.has(task.roleId)) {
+      const expected = lockedRoleAgents.get(task.roleId);
+      if (task.agentId !== expected) {
+        throw new Error(`Role @${task.roleId} is locked to agent ${expected}; silent substitution is forbidden`);
+      }
+    }
+    visit(task);
+    const role = task.roleId ? roleById.get(task.roleId) : null;
+    const mode = task.mode || role?.mode || 'read-only';
+    return {
+      ...task,
+      kind: task.kind || 'execute',
+      roleId: task.roleId ?? null,
+      roleName: role?.name ?? null,
+      mode,
+      agent: owner.name,
+      task: task.objective,
+    };
+  });
+
+  for (const m of resolvedMentions) {
+    const matched = normalized.some(t =>
+      m.kind === 'role'
+        ? (t.roleId === m.roleId && t.agentId === m.agentId) || t.agentId === m.agentId
+        : t.agentId === m.agentId
+    );
+    if (!matched) {
+      throw new Error(`Explicit mention ${m.label} must be assigned in added tasks without silent substitution`);
+    }
+  }
+  return normalized;
+}
+
+export function planningTools(team, accept, options = {}) {
+  const roles = options.roles ?? [];
+  const resolvedMentions = options.resolvedMentions ?? [];
+  return {
+    list_agents: createTool({
+      id: 'list_agents',
+      description: 'List the agents, roles, and capabilities authorized for this run.',
+      inputSchema: z.object({}),
+      execute: async () => team.map(({ id, name, vendor, capabilities }) => ({
+        id,
+        name,
+        ...(vendor ? { vendor } : {}),
+        ...(capabilities ? { capabilities } : {}),
+        ...(roles.length ? { roles: roles.filter(r => r.profileId === id).map(r => ({ id: r.id, name: r.name, mode: r.mode })) } : {}),
+      })),
+    }),
+    create_plan: createTool({
+      id: 'create_plan',
+      description: 'Record a validated task plan with owners, roles, dependencies, and acceptance criteria.',
+      inputSchema: planSchema,
+      execute: async input => {
+        const tasks = validatePlan(input, team, { roles, resolvedMentions });
+        accept(tasks);
+        return { accepted: true, taskIds: tasks.map(t => t.id) };
+      },
+    }),
+  };
+}
+
+/**
+ * Full 12-tool TDD §7.2 Mastra orchestration tool suite.
+ * Uses the exact same thin product orchestration layer — no second implementation.
+ */
+export function createOrchestrationTools({ store, orchestrator, team, roles = [], resolvedMentions = [], onPlan }) {
+  const base = planningTools(team, tasks => { if (onPlan) onPlan(tasks); }, { roles, resolvedMentions });
+  return {
+    ...base,
+    dispatch_task: createTool({
+      id: 'dispatch_task',
+      description: 'Submit a single READY task for execution (non-blocking). Returns attemptId.',
+      inputSchema: z.object({
+        taskId: z.string(),
+        idempotencyKey: z.string().optional(),
+      }),
+      execute: async ({ taskId, idempotencyKey }) => orchestrator.dispatchTask(taskId, { idempotencyKey }),
+    }),
+    dispatch_parallel: createTool({
+      id: 'dispatch_parallel',
+      description: 'Validate and submit multiple independent READY tasks concurrently.',
+      inputSchema: z.object({
+        taskIds: z.array(z.string()).min(1).max(8),
+        idempotencyPrefix: z.string().optional(),
+      }),
+      execute: async ({ taskIds, idempotencyPrefix }) => orchestrator.dispatchParallel(taskIds, { idempotencyPrefix }),
+    }),
+    get_task_status: createTool({
+      id: 'get_task_status',
+      description: 'Query task state, acceptanceState, waiting reason, and latest activity.',
+      inputSchema: z.object({ taskId: z.string() }),
+      execute: async ({ taskId }) => {
+        const t = store.get(taskId);
+        return {
+          taskId: t.taskId,
+          planKey: t.planKey,
+          state: t.state,
+          acceptanceState: t.acceptanceState,
+          waitingReason: t.waitingReason,
+          sessionRef: t.sessionRef,
+          activity: t.activity,
+        };
+      },
+    }),
+    get_task_result: createTool({
+      id: 'get_task_result',
+      description: 'Return structured task summary and associated Artifact references.',
+      inputSchema: z.object({ taskId: z.string() }),
+      execute: async ({ taskId }) => {
+        const t = store.get(taskId);
+        const artifacts = store.listArtifacts(t.runId, taskId).map(({ id, kind, uri, sha256, metadata }) => ({
+          id, kind, uri, sha256, metadata,
+        }));
+        return { taskId, state: t.state, acceptanceState: t.acceptanceState, result: t.result, artifacts };
+      },
+    }),
+    await_tasks: createTool({
+      id: 'await_tasks',
+      description: 'Wait via persistent event notification until target tasks finish or require approval (no polling).',
+      inputSchema: z.object({
+        taskIds: z.array(z.string()).min(1).max(12),
+        timeoutMs: z.number().int().min(1000).max(300000).optional(),
+      }),
+      execute: async ({ taskIds, timeoutMs }) => orchestrator.awaitTasks(taskIds, { timeoutMs }),
+    }),
+    send_message: createTool({
+      id: 'send_message',
+      description: 'Steer an active agent if supported, otherwise queue instruction for the next turn.',
+      inputSchema: z.object({ taskId: z.string(), text: z.string().min(1).max(8000) }),
+      execute: async ({ taskId, text }) => orchestrator.sendMessage(taskId, text),
+    }),
+    request_review: createTool({
+      id: 'request_review',
+      description: 'Create an independent Reviewer task receiving real artifacts, diff, and acceptance criteria.',
+      inputSchema: z.object({
+        runId: z.string(),
+        targetTaskIds: z.array(z.string()).min(1),
+        reviewerAgentId: z.string().optional(),
+        objective: z.string().optional(),
+        acceptance: z.string().optional(),
+      }),
+      execute: async input => orchestrator.requestReview(input.runId, input),
+    }),
+    request_merge: createTool({
+      id: 'request_merge',
+      description: 'Generate an integration merge plan and request explicit user approval before merging.',
+      inputSchema: z.object({
+        runId: z.string(),
+        targetBranch: z.string().optional(),
+      }),
+      execute: async ({ runId, targetBranch }) => orchestrator.requestMerge(runId, { targetBranch }),
+    }),
+    cancel_task: createTool({
+      id: 'cancel_task',
+      description: 'Request cancellation of a task and wait for confirmation.',
+      inputSchema: z.object({ taskId: z.string() }),
+      execute: async ({ taskId }) => orchestrator.cancelTask(taskId),
+    }),
+    retry_task: createTool({
+      id: 'retry_task',
+      description: 'Create a new attempt for a FAILED or INTERRUPTED task with optimistic version check.',
+      inputSchema: z.object({
+        taskId: z.string(),
+        expectedVersion: z.number().int().optional(),
+      }),
+      execute: async ({ taskId, expectedVersion }) => orchestrator.retryTask(taskId, { expectedVersion }),
+    }),
+  };
+}
+
+export async function allocate(goal, ids, model, options = {}) {
+  z.string().trim().min(1).max(16000).parse(goal);
+  z.array(z.string()).min(1).max(16).parse(ids);
+  const allAgents = options.agents ?? await listAgents();
+  const roles = options.roles ?? [];
+  const mentions = options.mentions ?? [];
+
+  // Enforce T02 before calling the LLM: any unavailable explicit @Role or @Agent fails immediately.
+  const resolvedMentions = resolveMentions(mentions, roles, allAgents, ids);
+
+  const team = allAgents.filter(a => a.canExecute && ids.includes(a.id));
+  if (!team.length) throw new Error('No eligible agents');
+  if (!model) throw new Error('SUPERVISOR_MODEL_REQUIRED');
+  return planWithSession(goal, team, model, { roles, resolvedMentions, timeoutMs: options.timeoutMs });
+}
+
+export async function planWithSession(goal, team, model, options = {}) {
+  if (isAcpSupervisorModel(model)) {
+    return planWithAcpSupervisor(goal, team, model, {
+      roles: options.roles ?? [],
+      resolvedMentions: options.resolvedMentions ?? [],
+      validatePlan,
+      timeoutMs: options.timeoutMs ?? 120000,
+    });
+  }
+  let plan;
+  const roles = options.roles ?? [];
+  const resolvedMentions = options.resolvedMentions ?? [];
+  const tools = planningTools(team, tasks => { plan = tasks; }, { roles, resolvedMentions });
+
+  const mentionPrompt = resolvedMentions.length
+    ? `\n用户明确指定的角色/执行者（禁止静默替换）：${resolvedMentions.map(m => `${m.label} -> agentId="${m.agentId}"${m.roleId ? ` (roleId="${m.roleId}")` : ''}`).join('；')}。`
+    : '';
+
+  const supervisor = new Agent({
+    id: 'super-agent',
+    name: 'Super Agent',
+    model,
+    instructions:
+      '你是 Super Agent 主协调器，负责拆解目标并制定结构化任务计划。' +
+      '先调用 list_agents 查看本次授权成员与职位，再调用 create_plan 提交结构化任务列表（包含 id、agentId、可选 roleId/kind/mode、具体目标 objective、验收标准 acceptance 与依赖 dependsOn）。' +
+      '独立任务应不互相依赖以便并行执行；需要前置规划/接口契约的任务用 dependsOn 串联；仅分配给本次授权成员。提交计划后结束。' +
+      mentionPrompt,
+  });
+
+  const controller = new AgentController({
+    id: 'super-agent-controller',
+    agent: supervisor,
+    tools,
+    storage: new InMemoryStore({ id: 'planning-session' }),
+    maxSteps: 4,
+    modes: [{ id: 'plan', name: '规划', availableTools: Object.keys(tools) }],
+  });
+
+  try {
+    await controller.init();
+    const session = await controller.createSession({ resourceId: 'local-project' });
+    for (const toolName of Object.keys(tools)) {
+      await session.permissions.setForTool({ toolName, policy: 'allow' });
+    }
+    const timeout = setTimeout(() => session.abort(), options.timeoutMs ?? 120000);
+    try {
+      await session.sendMessage({ content: goal, untilIdle: true });
+    } finally {
+      clearTimeout(timeout);
+    }
+    if (!plan) throw new Error('No validated plan');
+    return plan;
+  } finally {
+    await controller.destroy();
+  }
+}
+
+/**
+ * Multi-turn follow-up conversation inside an existing Run.
+ * Supervisor can reply directly, append validated new tasks, queue task instructions, or request review.
+ */
+export async function followUpWithSession({
+  run,
+  messages = [],
+  followUpText,
+  team,
+  roles = [],
+  resolvedMentions = [],
+  skillContexts = [],
+  goalMode = false,
+  model,
+  store,
+  orchestrator,
+  timeoutMs = 120000,
+  onRegisterLive = null,
+}) {
+  z.string().trim().min(1).max(16000).parse(followUpText);
+  if (!model) throw new Error('SUPERVISOR_MODEL_REQUIRED');
+
+  if (isAcpSupervisorModel(model)) {
+    return followUpWithAcpSupervisor({
+      run,
+      messages,
+      followUpText,
+      team,
+      roles,
+      resolvedMentions,
+      skillContexts,
+      goalMode,
+      model,
+      store,
+      orchestrator,
+      validateAdditionalTasks,
+      timeoutMs,
+      onRegisterLive,
+    });
+  }
+
+  const addedTasks = [];
+  const sentInstructions = [];
+  let reviewCreated = null;
+  let assistantReply = '';
+
+  const existingKeys = run.tasks.map(t => t.planKey || t.id);
+
+  const tools = {
+    list_agents: createTool({
+      id: 'list_agents',
+      description: 'List available agents and role bindings for this run.',
+      inputSchema: z.object({}),
+      execute: async () => team.map(({ id, name, vendor }) => ({
+        id,
+        name,
+        vendor,
+        roles: roles.filter(r => r.profileId === id).map(r => ({ id: r.id, name: r.name, mode: r.mode })),
+      })),
+    }),
+    add_tasks: createTool({
+      id: 'add_tasks',
+      description: 'Append one or more new validated tasks to the current run. May depend on existing planKeys.',
+      inputSchema: planSchema,
+      execute: async input => {
+        const validated = validateAdditionalTasks(input, existingKeys, team, { roles, resolvedMentions });
+        const appended = store.appendTasksToRun(run.runId, validated);
+        for (const t of appended) {
+          existingKeys.push(t.planKey);
+          addedTasks.push(t);
+        }
+        return { added: true, taskIds: appended.map(t => t.planKey) };
+      },
+    }),
+    send_task_instruction: createTool({
+      id: 'send_task_instruction',
+      description: 'Queue a follow-up instruction for an existing task by its planKey.',
+      inputSchema: z.object({
+        planKey: z.string(),
+        instruction: z.string().trim().min(1).max(4000),
+      }),
+      execute: async ({ planKey, instruction }) => {
+        const target = store.tasks(run.runId).find(t => t.planKey === planKey || t.taskId === planKey);
+        if (!target) throw new Error(`Unknown task: ${planKey}`);
+        const res = orchestrator.sendMessage(target.taskId, instruction);
+        sentInstructions.push({ planKey: target.planKey, instruction });
+        return res;
+      },
+    }),
+    request_review: createTool({
+      id: 'request_review',
+      description: 'Create an independent Reviewer task inspecting completed tasks in this run.',
+      inputSchema: z.object({
+        objective: z.string().optional(),
+        acceptance: z.string().optional(),
+      }),
+      execute: async input => {
+        const res = await orchestrator.requestReview(run.runId, input);
+        reviewCreated = res.reviewTask;
+        addedTasks.push(res.reviewTask);
+        return { reviewTaskKey: res.reviewTask.planKey, state: res.reviewTask.state };
+      },
+    }),
+  };
+
+  const taskSummary = run.tasks.map(t =>
+    `- [${t.planKey}] owner=${t.agentId}${t.roleName ? ` (@${t.roleName})` : ''} kind=${t.kind} state=${t.state} acceptance=${t.acceptanceState} objective="${t.objective.slice(0, 120)}"${t.result ? ` result="${String(t.result).slice(0, 160)}"` : ''}`
+  ).join('\n');
+
+  const recentHistory = messages.slice(-8).map(m => `${m.role === 'user' ? '用户' : 'Super Agent'}: ${m.content.slice(0, 300)}`).join('\n');
+  const mentionHint = resolvedMentions.length
+    ? `\n本次用户明确指派（禁止静默替换）：${resolvedMentions.map(m => `${m.label} -> agentId="${m.agentId}"${m.roleId ? ` (roleId="${m.roleId}")` : ''}`).join('；')}。`
+    : '';
+  const skillsHint = skillContexts.length
+    ? `\n【启用技能 Skills】\n${skillContexts.map(s => `### ${s.name}\n${s.instructions.slice(0, 1200)}`).join('\n\n')}`
+    : '';
+  const goalHint = goalMode ? '\n【/goal 持续目标模式】请补充完整可验收的子任务以便持续自治闭环完成目标。' : '';
+
+  const supervisor = new Agent({
+    id: 'super-agent-followup',
+    name: 'Super Agent',
+    model,
+    instructions:
+      '你是用户的私人 AI 管家（Super Agent），正在多轮对话中随时响应用户并帮用户管理手底下的执行 Agent（你自己不亲自写代码干活）：\n' +
+      '1. 日常追问、进度汇报、结果总结、思路讨论：直接用自然简洁的中文答复，不要强行调用写工具。\n' +
+      '2. 需要新增工作或调整方案：调用 add_tasks 追加不重名的新子任务（可用 dependsOn 依赖已有 planKey）。\n' +
+      '3. 需要给手下已有任务传话/补充指令：调用 send_task_instruction。\n' +
+      '4. 需要独立验收审查：调用 request_review。\n' +
+      '最后用自然简洁的中文向用户汇报。' + mentionHint + goalHint + skillsHint,
+  });
+
+  const controller = new AgentController({
+    id: 'super-agent-followup-controller',
+    agent: supervisor,
+    tools,
+    storage: new InMemoryStore({ id: 'followup-session' }),
+    maxSteps: 5,
+    modes: [{ id: 'coordinate', name: '协调', availableTools: Object.keys(tools) }],
+  });
+
+  try {
+    await controller.init();
+    const session = await controller.createSession({ resourceId: 'local-project' });
+    for (const toolName of Object.keys(tools)) {
+      await session.permissions.setForTool({ toolName, policy: 'allow' });
+    }
+
+    const prompt = [
+      '【当前 Run 任务状态】',
+      taskSummary || '(无任务)',
+      recentHistory ? `\n【近期对话】\n${recentHistory}` : '',
+      `\n【用户最新消息】\n${followUpText}`,
+    ].filter(Boolean).join('\n');
+
+    const outcome = await runSteerableMastraSession({
+      session,
+      content: prompt,
+      timeoutMs,
+      onSteerReset: () => { assistantReply = ''; },
+      onRegisterLive,
+    });
+    assistantReply = outcome.text;
+
+    if (!assistantReply.trim()) {
+      const parts = [];
+      if (addedTasks.length) {
+        parts.push(`已追加 ${addedTasks.length} 个子任务：${addedTasks.map(t => `[${t.planKey}] ${t.agent}`).join('、')}`);
+      }
+      if (sentInstructions.length) {
+        parts.push(`已向 ${sentInstructions.map(s => s.planKey).join('、')} 下发补充指令`);
+      }
+      if (reviewCreated) {
+        parts.push(`已创建独立审查任务 [${reviewCreated.planKey}]`);
+      }
+      assistantReply = parts.length ? parts.join('；') + '。' : '已收到指令并更新当前对话状态。';
+    }
+
+    return { reply: assistantReply.trim(), addedTasks, sentInstructions, reviewCreated };
+  } finally {
+    await controller.destroy();
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "manifestVersion": 1,
+  "id": "task-board",
+  "name": "任务看板",
+  "version": "1.0.0",
+  "description": "按待办、执行中、等我处理、已完成分列与按会话分泳道实时追踪任务进度，区分 Agent 审查与人工审批并支持一键定位跳转。",
+  "minHostVersion": "0.1.0",
+  "defaultEnabled": true,
+  "capabilities": [
+    "workspace:view",
+    "conversation:read",
+    "tasks:read",
+    "approvals:read",
+    "events:subscribe"
+  ],
+  "workspaceViews": [
+    {
+      "id": "board",
+      "title": "任务看板",
+      "icon": "▦",
+      "location": "sidebar",
+      "description": "实时查看当前项目或当前会话的委派任务看板",
+      "entry": "./view.mjs",
+      "style": "./view.css"
+    }
+  ]
+}
