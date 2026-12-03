@@ -5,6 +5,7 @@ import { redactText } from './policy.mjs';
 import { resolveApprovalEvidence } from './approval-evidence.mjs';
 import { runWorkspaceTests } from './test-runner.mjs';
 import { AgyCodexWorkflowRunner } from './agy-codex-workflow.mjs';
+import { defaultAcpComplianceGuard } from './acp-compliance.mjs';
 
 const REVIEW_FAIL_RE = /\b(REVIEW_FAILED|REJECTED|REJECT|FAILED_REVIEW)\b|审查未通过|验收不通过/i;
 
@@ -117,7 +118,17 @@ export class Orchestrator {
       .get().n;
     const availableSlots = Math.max(0, (options.maxConcurrency ?? this.store.policy.maxConcurrency) - activeCount);
     if (availableSlots === 0) return [];
-    const batch = ready.slice(0, availableSlots).map(t => t.taskId);
+    const batch = [];
+    const perAgentSelected = new Map();
+    for (const task of ready) {
+      if (batch.length >= availableSlots) break;
+      const agentSlots = defaultAcpComplianceGuard.getAvailableSlots(task.agentId);
+      const picked = perAgentSelected.get(task.agentId) ?? 0;
+      if (picked >= agentSlots) continue;
+      perAgentSelected.set(task.agentId, picked + 1);
+      batch.push(task.taskId);
+    }
+    if (!batch.length) return [];
     return this.dispatchParallel(batch, options);
   }
 
@@ -144,6 +155,8 @@ export class Orchestrator {
   }
 
   retryTask(taskId, options = {}) {
+    const task = this.store.get(taskId);
+    defaultAcpComplianceGuard.assertNotCircuitOpen(task.agentId);
     return this.store.retryTask(taskId, options);
   }
 

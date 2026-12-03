@@ -1,6 +1,7 @@
 import { readFile, writeFile, rename } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { DEFAULT_POLICY } from './policy.mjs';
+import { DEFAULT_ACP_COMPLIANCE_POLICY, sanitizeAcpCompliancePolicy } from './acp-compliance.mjs';
 
 export const DEFAULT_APP_SETTINGS = Object.freeze({
   // General & Appearance
@@ -32,6 +33,9 @@ export const DEFAULT_APP_SETTINGS = Object.freeze({
   // Security & Approvals
   approvalTtlMin: 30,
   cancelGraceSec: 5,
+
+  // ACP Compliance & Anti-Ban Protection
+  ...DEFAULT_ACP_COMPLIANCE_POLICY,
 });
 
 function sanitizeRecentProjects(list) {
@@ -83,6 +87,7 @@ export function sanitizeAppSettings(raw = {}, base = DEFAULT_APP_SETTINGS) {
 
     approvalTtlMin: clampInt(merged.approvalTtlMin, 5, 120, base.approvalTtlMin),
     cancelGraceSec: clampInt(merged.cancelGraceSec, 2, 30, base.cancelGraceSec),
+    ...sanitizeAcpCompliancePolicy(merged, base),
   };
 }
 
@@ -97,6 +102,8 @@ export function toRuntimePolicy(settings) {
     approvalTtlMs: settings.approvalTtlMin * 60 * 1000,
     requireMergeApproval: settings.requireMergeApproval,
     allowAutoPush: false, // Hard security invariant (TDD §10 & §13)
+    ...sanitizeAcpCompliancePolicy(settings, DEFAULT_ACP_COMPLIANCE_POLICY),
+    acpPolicyComplianceMode: true,
   };
 }
 

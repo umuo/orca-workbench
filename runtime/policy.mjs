@@ -2,6 +2,14 @@ import { createHash } from 'node:crypto';
 import { realpathSync, existsSync } from 'node:fs';
 import path from 'node:path';
 
+export const DEFAULT_ACP_COMPLIANCE_POLICY = Object.freeze({
+  acpPolicyComplianceMode: true,
+  acpMaxConcurrencyPerAgent: 1,
+  acpMinIntervalSec: 3,
+  acpMaxRequestsPerHour: 30,
+  acpCooldownOnRateLimitMin: 15,
+});
+
 export const DEFAULT_POLICY = Object.freeze({
   id: 'default-local',
   maxConcurrency: 3,
@@ -12,6 +20,7 @@ export const DEFAULT_POLICY = Object.freeze({
   approvalTtlMs: 30 * 60 * 1000,
   allowAutoPush: false,
   requireMergeApproval: true,
+  ...DEFAULT_ACP_COMPLIANCE_POLICY,
 });
 
 const SECRET_PATTERNS = [

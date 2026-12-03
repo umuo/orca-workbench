@@ -9,7 +9,8 @@ import { TaskStore } from '../runtime/task-store.mjs';
 import { Orchestrator } from '../runtime/orchestrator.mjs';
 import { handleUserTurn, superviseRun } from '../runtime/supervisor.mjs';
 import { followUpWithSession } from '../runtime/planner.mjs';
-import { extractJsonObject } from '../runtime/acp-supervisor.mjs';
+import { extractJsonObject, extractStreamingReplyPreview, handleUserTurnWithAcp } from '../runtime/acp-supervisor.mjs';
+import { defaultAcpComplianceGuard } from '../runtime/acp-compliance.mjs';
 import { extractAcpModels } from '../runtime/providers/acp-runtime.mjs';
 import { DEFAULT_CAPABILITIES } from '../runtime/providers/drivers.mjs';
 
@@ -301,6 +302,132 @@ test('ACP Supervisor drives Direct reply, self-repaired Orchestrate plan, Follow
     assert.match(loopRes.summary, /完成/);
     store.db.close();
   } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('extractStreamingReplyPreview decodes incremental JSON replies, partial escapes, create_plan action, and plain text', () => {
+  assert.deepEqual(extractStreamingReplyPreview('```json\n{"action":"dir'), {
+    isJson: true,
+    action: null,
+    replyText: '',
+    complete: false,
+  });
+
+  // Incomplete trailing backslash or \uXX must pause cleanly without emitting garbage
+  assert.deepEqual(extractStreamingReplyPreview('```json\n{"action":"direct","reply":"你好\\'), {
+    isJson: true,
+    action: 'direct',
+    replyText: '你好',
+    complete: false,
+  });
+  assert.deepEqual(extractStreamingReplyPreview('```json\n{"action":"direct","reply":"\\u4e2'), {
+    isJson: true,
+    action: 'direct',
+    replyText: '',
+    complete: false,
+  });
+
+  // Completed escape sequences & quotes
+  assert.deepEqual(extractStreamingReplyPreview('```json\n{"action":"direct","reply":"第一行\\n\\"引用\\" \\u4e2d\\u6587'), {
+    isJson: true,
+    action: 'direct',
+    replyText: '第一行\n"引用" 中文',
+    complete: false,
+  });
+
+  assert.deepEqual(extractStreamingReplyPreview('{"action":"create_plan","reply":"开始拆解任务","tasks":[]}'), {
+    isJson: true,
+    action: 'create_plan',
+    replyText: '开始拆解任务',
+    complete: true,
+  });
+
+  assert.deepEqual(extractStreamingReplyPreview('普通纯文本回复内容'), {
+    isJson: false,
+    action: 'direct',
+    replyText: '普通纯文本回复内容',
+    complete: false,
+  });
+});
+
+test('handleUserTurnWithAcp streams stage, thought, tool, and incremental reply events via onProgress', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'sa-acp-stream-'));
+  defaultAcpComplianceGuard.resetAll();
+  try {
+    const scriptPath = path.join(dir, 'mock-acp-stream.mjs');
+    await writeFile(scriptPath, `
+import readline from 'node:readline';
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+function send(msg) {
+  process.stdout.write(JSON.stringify(msg) + '\\n');
+}
+function sendUpdate(sessionId, update) {
+  send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update } });
+}
+
+rl.on('line', async line => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, agentInfo: { name: 'stream-mock', version: '1.0' } } });
+  } else if (req.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: req.id, result: { sessionId: 'stream-sess-1' } });
+  } else if (req.method === 'session/set_config_option') {
+    send({ jsonrpc: '2.0', id: req.id, result: { configOptions: [] } });
+  } else if (req.method === 'session/prompt') {
+    const sid = req.params.sessionId;
+    sendUpdate(sid, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '先检查项目结构，' } });
+    sendUpdate(sid, { sessionUpdate: 'tool_call', toolCallId: 'tc-1', title: 'Read package.json', kind: 'read' });
+    sendUpdate(sid, { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '再组织中文回复。' } });
+    sendUpdate(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'tc-1', title: 'Read package.json', status: 'completed' });
+    sendUpdate(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\`\`\`json\\n{"action":"direct","reply":"流式' } });
+    sendUpdate(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '输出测试成功！"}\\n\`\`\`' } });
+    send({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } });
+  }
+});
+`, 'utf8');
+
+    const profile = {
+      id: 'stream-mock-agent',
+      name: 'Stream Mock',
+      vendor: 'Local',
+      driverKind: 'custom-acp',
+      command: process.execPath,
+      args: [scriptPath],
+      environment: {},
+      nativeAcp: true,
+      canExecute: true,
+      enabled: true,
+      capabilities: { ...DEFAULT_CAPABILITIES, sessions: true, cancel: true },
+    };
+
+    const events = [];
+    const outcome = await handleUserTurnWithAcp({
+      goal: '测试流式输出',
+      team: [],
+      roles: [],
+      model: { transport: 'acp', providerId: 'acp', agentProfile: profile },
+      validatePlan: p => p.tasks,
+      timeoutMs: 30000,
+      onProgress: evt => events.push(evt),
+    });
+
+    assert.equal(outcome.mode, 'direct');
+    assert.equal(outcome.reply, '流式输出测试成功！');
+    assert.ok(events.some(e => e.kind === 'stage' && e.stage === 'initialize'));
+    assert.ok(events.some(e => e.kind === 'stage' && e.stage === 'awaiting_prompt_response'));
+    assert.equal(
+      events.filter(e => e.kind === 'thought').map(e => e.delta).join(''),
+      '先检查项目结构，再组织中文回复。',
+    );
+    assert.ok(events.some(e => e.kind === 'tool' && e.phase === 'started' && e.toolName === 'Read package.json'));
+    assert.ok(events.some(e => e.kind === 'tool' && e.phase === 'finished' && e.toolName === 'Read package.json'));
+    const replyPreviews = events.filter(e => e.kind === 'reply').map(e => e.text);
+    assert.deepEqual(replyPreviews, ['流式', '流式输出测试成功！']);
+  } finally {
+    defaultAcpComplianceGuard.resetAll();
     await rm(dir, { recursive: true, force: true });
   }
 });

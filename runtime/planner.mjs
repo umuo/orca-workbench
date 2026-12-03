@@ -389,6 +389,7 @@ export async function followUpWithSession({
   orchestrator,
   timeoutMs = 120000,
   onRegisterLive = null,
+  onProgress = null,
 }) {
   z.string().trim().min(1).max(16000).parse(followUpText);
   if (!model) throw new Error('SUPERVISOR_MODEL_REQUIRED');
@@ -409,6 +410,7 @@ export async function followUpWithSession({
       validateAdditionalTasks,
       timeoutMs,
       onRegisterLive,
+      onProgress,
     });
   }
 
@@ -525,11 +527,16 @@ export async function followUpWithSession({
       `\n【用户最新消息】\n${followUpText}`,
     ].filter(Boolean).join('\n');
 
+    onProgress?.({ kind: 'stage', stage: 'waiting', label: '主 Agent 正在思考…' });
     const outcome = await runSteerableMastraSession({
       session,
       content: prompt,
       timeoutMs,
-      onSteerReset: () => { assistantReply = ''; },
+      onDelta: delta => onProgress?.({ kind: 'reply_delta', delta }),
+      onSteerReset: () => {
+        assistantReply = '';
+        onProgress?.({ kind: 'reset' });
+      },
       onRegisterLive,
     });
     assistantReply = outcome.text;

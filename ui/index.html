@@ -109,6 +109,9 @@
             <!-- Multi-Turn Conversation History -->
             <div id="conversation-turns" class="conversation-turns"></div>
 
+            <!-- Live Streaming Main-Agent Turn (Stages, Thinking, Tools, Incremental Reply) -->
+            <div id="conversation-live-turn" class="conversation-live-turn hidden" aria-live="polite"></div>
+
             <!-- Lightweight Thinking / Error Banner (visible even in pure Direct chat) -->
             <div id="direct-feedback" class="feedback-bar hidden" role="status"></div>
 
@@ -630,6 +633,62 @@
           </div>
 
           <div class="setting-group">
+            <div class="setting-group-label">ACP 账号合规与防封号保护</div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>全局 ACP 政策合规保护</strong>
+                <span>仅通过官方 CLI 协议调用，全局注入合规护栏，严禁绕过限流、配额、鉴权或人机验证。</span>
+              </div>
+              <span class="pill success">强制启用</span>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>单 ACP 账号最大并发数</strong>
+                <span>同一账号同时允许的活动会话数，建议保持为 1 以防并发触发风控（1–2）。</span>
+              </div>
+              <input id="set-acp-max-concurrency" class="setting-control num-control" type="number" min="1" max="2">
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>单 ACP 账号最小请求间隔（秒）</strong>
+                <span>同一账号连续调用间的最小冷却秒数，自动节流防止高频连发（1–30）。</span>
+              </div>
+              <input id="set-acp-min-interval" class="setting-control num-control" type="number" min="1" max="30">
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>单 ACP 账号每小时调用上限</strong>
+                <span>滑动 1 小时窗口内的最大请求次数，达到上限后暂停派发以保护账号配额（5–120）。</span>
+              </div>
+              <input id="set-acp-max-rph" class="setting-control num-control" type="number" min="5" max="120">
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>限流 / 风控熔断冷却（分钟）</strong>
+                <span>检测到 429、配额耗尽、鉴权受限或异常提示后自动熔断，冷却期内禁止重试（5–120）。</span>
+              </div>
+              <input id="set-acp-cooldown-min" class="setting-control num-control" type="number" min="5" max="120">
+            </div>
+
+            <div class="setting-row compact-row">
+              <div class="setting-info">
+                <strong>实时限流与熔断状态</strong>
+                <span>展示各本地 ACP Agent 活跃会话、近 1 小时用量及熔断保护状态。</span>
+              </div>
+              <div class="btn-row">
+                <button type="button" id="refresh-compliance" class="btn-secondary small">↻ 刷新状态</button>
+                <button type="button" id="reset-compliance-circuit" class="btn-secondary small">解除熔断</button>
+              </div>
+            </div>
+            <div id="acp-compliance-status" class="meta-grid"></div>
+          </div>
+
+          <div class="setting-group">
             <div class="setting-group-label">运行时与隔离信息</div>
             <div id="settings-runtime-meta" class="meta-grid"></div>
           </div>
@@ -650,13 +709,26 @@
         <div id="set-sec-agents" class="settings-section hidden">
           <div class="settings-heading">
             <h2>本地 Agent 与 ACP 注册表</h2>
-            <p>参考 T3 Code 的 Driver + Instance 架构，统一管理内置 ACP 执行器与自定义本地 ACP 命令，握手探测结果将自动更新能力矩阵。</p>
+            <p>出于账号安全与合规考虑，Orca 默认不自动添加或探测任何本地 ACP。请在此按需手动添加官方驱动模板或自定义本地 ACP 命令。</p>
           </div>
 
-          <div class="btn-row" style="margin-bottom: 12px;">
-            <button type="button" id="set-toggle-custom-acp" class="btn-primary small">＋ 添加自定义 ACP Agent</button>
-            <button type="button" id="set-rescan-agents" class="btn-secondary small">↻ 重新检测本机 CLI</button>
-            <button type="button" id="set-goto-roles" class="btn-secondary small">管理职位配置（@Role）→</button>
+          <div class="btn-row" style="margin-bottom: 12px; flex-wrap: wrap;">
+            <select id="builtin-acp-select" class="setting-control compact-select" aria-label="选择要添加的 ACP 驱动模板">
+              <option value="">选择 ACP 驱动模板…</option>
+              <option value="antigravity">Antigravity (agy acp)</option>
+              <option value="codex">Codex (codex-acp)</option>
+              <option value="claude">Claude Code</option>
+              <option value="opencode">OpenCode</option>
+            </select>
+            <input id="builtin-acp-name" class="setting-control" maxlength="64" placeholder="实例名（如 Antigravity · 工作号，可选）" style="min-width:190px;">
+            <select id="builtin-acp-isolation" class="setting-control compact-select" aria-label="选择登录环境隔离方式">
+              <option value="isolated">独立登录目录（可分别登录）</option>
+              <option value="default">复用本机默认登录</option>
+            </select>
+            <button type="button" id="btn-add-builtin-acp" class="btn-primary small">＋ 添加 ACP 实例</button>
+            <button type="button" id="set-toggle-custom-acp" class="btn-secondary small">＋ 自定义命令</button>
+            <button type="button" id="set-rescan-agents" class="btn-secondary small">↻ 刷新状态</button>
+            <button type="button" id="set-goto-roles" class="btn-secondary small">职位配置（@Role）→</button>
           </div>
 
           <div id="custom-acp-box" class="setting-group hidden">
@@ -713,6 +785,8 @@
               </div>
             </form>
           </div>
+
+          <div id="agy-cli-banner" class="setting-group hidden"></div>
 
           <div id="settings-agents-list" class="team-matrix"></div>
           <p id="settings-agent-probe" class="status-note" role="status"></p>

@@ -89,6 +89,7 @@ test('ProviderInstanceRegistry persists selectedConfigs & availableCommands, and
   const dir = await mkdtemp(path.join(tmpdir(), 'sa-acp-knobs-'));
   try {
     const reg = new ProviderInstanceRegistry(path.join(dir, 'providers.json'));
+    await reg.addBuiltInInstance('codex');
     const updated = await reg.setSelectedConfig('codex', 'reasoning_effort', 'high');
     assert.equal(updated.selectedConfig.reasoning_effort, 'high');
     await reg.setSelectedConfig('codex', 'fast-mode', 'on');
@@ -201,6 +202,56 @@ test('ModelSettings.listConfiguredModels returns linked ACP/vendor groups, hides
     assert.equal(resolved.acpAgentId, 'codex');
     assert.equal(resolved.acpModel, 'gpt-6.2-astra');
     assert.deepEqual(resolved.acpConfig, { reasoning_effort: 'high' });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('ModelSettings.listConfiguredModels probes cold ACP agents with generous timeout and returns discovered models', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'sa-acp-probe-timeout-'));
+  try {
+    let seenProbeOpts = null;
+    const settings = new ModelSettings(path.join(dir, 'supervisor.json'), {
+      listAgents: async () => [
+        {
+          id: 'codex',
+          name: 'Codex',
+          vendor: 'OpenAI',
+          command: process.execPath,
+          args: [],
+          nativeAcp: true,
+          canExecute: true,
+          availableModels: [],
+          defaultModel: null,
+          selectedModel: null,
+          configOptions: [],
+          selectedConfig: {},
+          availableCommands: [],
+          capabilities: { ...DEFAULT_CAPABILITIES, sessions: true },
+        },
+      ],
+      probeAgent: async (id, opts) => {
+        seenProbeOpts = { id, opts };
+        return {
+          models: [
+            { id: 'gpt-6.2-sol', name: '6.2 Sol' },
+            { id: 'gpt-6.2-astra', name: '6.2 Astra' },
+          ],
+          defaultModel: 'gpt-6.2-sol',
+          configOptions: [],
+          availableCommands: [],
+        };
+      },
+    });
+
+    const catalog = await settings.listConfiguredModels();
+    assert.equal(seenProbeOpts?.id, 'codex');
+    assert.ok(seenProbeOpts?.opts?.timeoutMs >= 30000, 'Expected ACP catalog probe timeout >= 30000ms');
+    assert.equal(seenProbeOpts?.opts?.timeoutMs, 45000);
+    assert.deepEqual(
+      catalog.groups[0].models.map(m => m.id),
+      ['codex/gpt-6.2-sol', 'codex/gpt-6.2-astra'],
+    );
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

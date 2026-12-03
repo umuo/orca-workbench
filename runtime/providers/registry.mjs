@@ -4,10 +4,14 @@ import { randomUUID } from 'node:crypto';
 import {
   BUILT_IN_DRIVERS,
   CUSTOM_ACP_DRIVER,
+  buildAgentLoginSpec,
   customAcpConfigSchema,
   getDriverByKind,
+  resolveProfileDir,
 } from './drivers.mjs';
 import { extractAcpModels } from './acp-runtime.mjs';
+
+const INSTANCE_ID_RE = /^[a-z][a-z0-9_-]{1,39}$/;
 
 /**
  * T3 Code–inspired ProviderInstanceRegistry:
@@ -18,10 +22,13 @@ export class ProviderInstanceRegistry {
   constructor(storageFile = null) {
     this.storageFile = storageFile;
     this.memoryCustom = new Map();
+    this.driverInstances = new Map();
+    this.addedBuiltIns = new Set();
     this.builtInOverrides = new Map();
     this.selectedModels = new Map();
     this.selectedConfigs = new Map();
     this.probedCache = new Map();
+    this.accountLabels = new Map();
     this.loaded = false;
   }
 
@@ -41,9 +48,58 @@ export class ProviderInstanceRegistry {
           if (item?.id) this.memoryCustom.set(item.id, item);
         }
       }
+      if (Array.isArray(raw.driverInstances)) {
+        for (const item of raw.driverInstances) {
+          if (!item?.id) continue;
+          const driver = BUILT_IN_DRIVERS.find(d => d.id === item.driverId || d.driverKind === item.driverKind);
+          if (!driver) continue;
+          const isolation = item.profileIsolation === 'isolated' ? 'isolated' : 'default';
+          const needsMigration = driver.driverKind === 'antigravity-acp'
+            && isolation === 'isolated'
+            && (!item.profileDir || !String(item.profileDir).startsWith('/'));
+          const profileDir = needsMigration
+            ? resolveProfileDir(driver.driverKind, item.id, 'isolated')
+            : (item.profileDir || resolveProfileDir(driver.driverKind, item.id, isolation));
+          this.driverInstances.set(item.id, {
+            id: item.id,
+            driverId: driver.id,
+            driverKind: driver.driverKind,
+            name: typeof item.name === 'string' && item.name.trim() ? item.name.trim() : driver.name,
+            profileIsolation: isolation,
+            profileDir,
+            enabled: typeof item.enabled === 'boolean' ? item.enabled : true,
+          });
+        }
+      }
+      if (Array.isArray(raw.addedBuiltIns)) {
+        for (const id of raw.addedBuiltIns) {
+          if (typeof id === 'string' && id.trim()) {
+            const cleanId = id.trim();
+            this.addedBuiltIns.add(cleanId);
+            const driver = BUILT_IN_DRIVERS.find(d => d.id === cleanId);
+            if (driver && !this.driverInstances.has(cleanId)) {
+              this.driverInstances.set(cleanId, {
+                id: cleanId,
+                driverId: driver.id,
+                driverKind: driver.driverKind,
+                name: driver.name,
+                profileIsolation: 'default',
+                profileDir: null,
+                enabled: true,
+              });
+            }
+          }
+        }
+      }
       if (raw.builtInOverrides && typeof raw.builtInOverrides === 'object') {
         for (const [id, ov] of Object.entries(raw.builtInOverrides)) {
-          if (ov && typeof ov === 'object') this.builtInOverrides.set(id, ov);
+          if (ov && typeof ov === 'object') {
+            this.builtInOverrides.set(id, ov);
+            const inst = this.driverInstances.get(id);
+            if (inst && typeof ov.enabled === 'boolean') {
+              inst.enabled = ov.enabled;
+            }
+          }
         }
       }
       if (raw.selectedModels && typeof raw.selectedModels === 'object') {
@@ -65,6 +121,13 @@ export class ProviderInstanceRegistry {
           this.probedCache.set(id, info);
         }
       }
+      if (raw.accountLabels && typeof raw.accountLabels === 'object') {
+        for (const [id, label] of Object.entries(raw.accountLabels)) {
+          if (typeof label === 'string' && label.trim()) {
+            this.accountLabels.set(id, label.trim());
+          }
+        }
+      }
     } catch (err) {
       if (err.code !== 'ENOENT') throw err;
     }
@@ -75,10 +138,13 @@ export class ProviderInstanceRegistry {
     await mkdir(path.dirname(this.storageFile), { recursive: true });
     const payload = {
       customInstances: [...this.memoryCustom.values()],
+      driverInstances: [...this.driverInstances.values()],
+      addedBuiltIns: [...this.addedBuiltIns],
       builtInOverrides: Object.fromEntries(this.builtInOverrides.entries()),
       selectedModels: Object.fromEntries(this.selectedModels.entries()),
       selectedConfigs: Object.fromEntries(this.selectedConfigs.entries()),
       probed: Object.fromEntries(this.probedCache.entries()),
+      accountLabels: Object.fromEntries(this.accountLabels.entries()),
     };
     const temp = `${this.storageFile}.${randomUUID()}`;
     await writeFile(temp, JSON.stringify(payload, null, 2), { mode: 0o600 });
@@ -100,23 +166,116 @@ export class ProviderInstanceRegistry {
     };
   }
 
+  async listBuiltInCatalog() {
+    await this.#ensureLoaded();
+    return BUILT_IN_DRIVERS.map(d => {
+      const count = [...this.driverInstances.values()].filter(i => i.driverId === d.id).length;
+      return {
+        id: d.id,
+        name: d.name,
+        vendor: d.vendor,
+        driverKind: d.driverKind,
+        added: count > 0,
+        count,
+      };
+    });
+  }
+
+  async addDriverInstance({ driverId = null, driverKind = null, id = null, name = null, profileIsolation = 'isolated' } = {}) {
+    await this.#ensureLoaded();
+    const driver = BUILT_IN_DRIVERS.find(d => d.id === driverId || d.driverKind === driverKind);
+    if (!driver) {
+      throw new Error(`Provider driver not found: ${driverId || driverKind || 'unknown'}`);
+    }
+    const isolation = profileIsolation === 'default' ? 'default' : 'isolated';
+
+    let finalId = typeof id === 'string' && id.trim() ? id.trim() : '';
+    if (finalId) {
+      if (!INSTANCE_ID_RE.test(finalId)) {
+        throw new Error('实例 ID 需以小写字母开头，仅含小写字母、数字、-、_');
+      }
+      if (this.driverInstances.has(finalId) || this.memoryCustom.has(finalId)) {
+        const err = new Error(`实例 ID "${finalId}" 已存在，请更换其他 ID。`);
+        err.code = 'INSTANCE_ID_EXISTS';
+        throw err;
+      }
+    } else if (isolation === 'default' && !this.driverInstances.has(driver.id) && !this.memoryCustom.has(driver.id)) {
+      finalId = driver.id;
+    } else {
+      let n = 1;
+      while (this.driverInstances.has(`${driver.id}-${n}`) || this.memoryCustom.has(`${driver.id}-${n}`)) {
+        n += 1;
+      }
+      finalId = `${driver.id}-${n}`;
+    }
+
+    const sameDriverCount = [...this.driverInstances.values()].filter(i => i.driverId === driver.id).length;
+    const cleanName = typeof name === 'string' && name.trim()
+      ? name.trim().slice(0, 64)
+      : (sameDriverCount === 0 ? driver.name : `${driver.name} #${sameDriverCount + 1}`);
+
+    const profileDir = resolveProfileDir(driver.driverKind, finalId, isolation);
+    this.driverInstances.set(finalId, {
+      id: finalId,
+      driverId: driver.id,
+      driverKind: driver.driverKind,
+      name: cleanName,
+      profileIsolation: isolation,
+      profileDir,
+      enabled: true,
+    });
+    if (finalId === driver.id) {
+      this.addedBuiltIns.add(finalId);
+    }
+    this.builtInOverrides.set(finalId, { enabled: true });
+    await this.#persist();
+    return this.getInstance(finalId);
+  }
+
+  async addBuiltInInstance(id) {
+    await this.#ensureLoaded();
+    const driver = BUILT_IN_DRIVERS.find(d => d.id === id);
+    if (!driver) {
+      throw new Error(`Provider not found: ${id}`);
+    }
+    const existing = this.driverInstances.get(id);
+    if (existing) {
+      existing.enabled = true;
+      this.addedBuiltIns.add(id);
+      this.builtInOverrides.set(id, { enabled: true });
+      await this.#persist();
+      return this.getInstance(id);
+    }
+    return this.addDriverInstance({ driverId: id, id, name: driver.name, profileIsolation: 'default' });
+  }
+
   async listInstances() {
     await this.#ensureLoaded();
     const builtIns = await Promise.all(
-      BUILT_IN_DRIVERS.map(async driver => {
-        const detected = await driver.detect();
-        const probed = this.probedCache.get(driver.id);
-        const override = this.builtInOverrides.get(driver.id);
+      [...this.driverInstances.values()].map(async inst => {
+        const driver = BUILT_IN_DRIVERS.find(d => d.id === inst.driverId || d.driverKind === inst.driverKind);
+        if (!driver) return null;
+        const detected = await driver.detect({
+          instanceId: inst.id,
+          profileDir: inst.profileDir,
+          profileIsolation: inst.profileIsolation,
+        });
+        const probed = this.probedCache.get(inst.id);
+        const override = this.builtInOverrides.get(inst.id);
         const hasCommand = Boolean(detected.command);
-        const enabled = typeof override?.enabled === 'boolean'
-          ? override.enabled && hasCommand
-          : detected.enabled;
-        const canExecute = typeof override?.enabled === 'boolean'
-          ? override.enabled && hasCommand && detected.nativeAcp
-          : detected.canExecute;
-        return {
-          id: driver.id,
-          name: driver.name,
+        const authReady = (inst.profileIsolation || 'default') !== 'isolated' || detected.authStatus === 'signed_in';
+        const enabledFlag = typeof override?.enabled === 'boolean' ? override.enabled : inst.enabled;
+        const enabled = typeof enabledFlag === 'boolean' ? enabledFlag && hasCommand : detected.enabled;
+        const canExecute = typeof enabledFlag === 'boolean'
+          ? enabledFlag && hasCommand && detected.nativeAcp && authReady
+          : Boolean(detected.canExecute && authReady);
+        const storedLabel = detected.authStatus === 'signed_out'
+          ? null
+          : (this.accountLabels.get(inst.id) || detected.detectedAccountLabel || null);
+        const baseObj = {
+          id: inst.id,
+          driverId: driver.id,
+          name: inst.name || driver.name,
           vendor: driver.vendor,
           driverKind: driver.driverKind,
           kind: 'external',
@@ -124,8 +283,11 @@ export class ProviderInstanceRegistry {
           harness: 'external',
           protocol: 'acp',
           isCustom: false,
+          profileIsolation: inst.profileIsolation || 'default',
+          profileDir: inst.profileDir || null,
           defaultMode: 'read-only',
           ...detected,
+          accountLabel: storedLabel,
           enabled,
           canExecute,
           capabilities: probed?.capabilities
@@ -136,19 +298,29 @@ export class ProviderInstanceRegistry {
           agentInfo: probed?.agentInfo ?? null,
           configOptions: probed?.configOptions ?? [],
           modes: probed?.modes ?? [],
-          ...this.#resolveModelMetadata(driver.id, probed),
+          ...this.#resolveModelMetadata(inst.id, probed),
+        };
+        const loginSpec = buildAgentLoginSpec(baseObj);
+        return {
+          ...baseObj,
+          supportsLogin: Boolean(loginSpec),
+          loginMode: loginSpec?.mode || null,
+          binarySource: detected.binarySource ?? null,
+          managedVersion: detected.managedVersion ?? null,
         };
       }),
     );
 
-    const merged = new Map(builtIns.map(p => [p.id, p]));
+    const merged = new Map(builtIns.filter(Boolean).map(p => [p.id, p]));
 
     for (const rawCfg of this.memoryCustom.values()) {
       try {
         const resolved = await CUSTOM_ACP_DRIVER.resolveInstance(rawCfg);
         const probed = this.probedCache.get(resolved.id);
-        merged.set(resolved.id, {
+        const baseObj = {
           ...resolved,
+          profileIsolation: 'default',
+          profileDir: null,
           capabilities: probed?.capabilities
             ? { ...resolved.capabilities, ...probed.capabilities }
             : resolved.capabilities,
@@ -158,6 +330,15 @@ export class ProviderInstanceRegistry {
           configOptions: probed?.configOptions ?? [],
           modes: probed?.modes ?? [],
           ...this.#resolveModelMetadata(resolved.id, probed),
+        };
+        const loginSpec = buildAgentLoginSpec(baseObj);
+        merged.set(resolved.id, {
+          ...baseObj,
+          accountLabel: this.accountLabels.get(resolved.id) || null,
+          supportsLogin: Boolean(loginSpec),
+          loginMode: loginSpec?.mode || null,
+          binarySource: resolved.binarySource ?? null,
+          managedVersion: resolved.managedVersion ?? null,
         });
       } catch {
         // Ignore malformed legacy entry
@@ -175,8 +356,8 @@ export class ProviderInstanceRegistry {
   async saveCustomInstance(rawConfig) {
     await this.#ensureLoaded();
     const parsed = customAcpConfigSchema.parse(rawConfig);
-    if (BUILT_IN_DRIVERS.some(d => d.id === parsed.id)) {
-      const err = new Error(`ID "${parsed.id}" 为内置 Driver 保留，请使用其他自定义 ID。`);
+    if (BUILT_IN_DRIVERS.some(d => d.id === parsed.id) || this.driverInstances.has(parsed.id)) {
+      const err = new Error(`ID "${parsed.id}" 为内置 Driver 保留或已被实例占用，请使用其他自定义 ID。`);
       err.code = 'RESERVED_DRIVER_ID';
       throw err;
     }
@@ -187,31 +368,55 @@ export class ProviderInstanceRegistry {
 
   async deleteCustomInstance(id) {
     await this.#ensureLoaded();
-    if (BUILT_IN_DRIVERS.some(d => d.id === id)) {
-      throw new Error('Cannot delete built-in driver');
-    }
-    const existed = this.memoryCustom.delete(id);
+    const existedDriver = this.driverInstances.delete(id);
+    const existedCustom = this.memoryCustom.delete(id);
+    const existedBuiltIn = this.addedBuiltIns.delete(id);
+    this.builtInOverrides.delete(id);
+    this.selectedModels.delete(id);
+    this.selectedConfigs.delete(id);
     this.probedCache.delete(id);
-    await this.#persist();
-    return { deleted: existed, id };
+    this.accountLabels.delete(id);
+    const deleted = Boolean(existedDriver || existedCustom || existedBuiltIn);
+    if (deleted) await this.#persist();
+    return { deleted, id };
   }
 
   async setBuiltInEnabled(id, enabled) {
     await this.#ensureLoaded();
-    const driver = BUILT_IN_DRIVERS.find(d => d.id === id);
-    if (!driver) {
-      const custom = this.memoryCustom.get(id);
-      if (!custom) throw new Error(`Provider not found: ${id}`);
-      custom.enabled = Boolean(enabled);
-      this.memoryCustom.set(id, custom);
+    const inst = this.driverInstances.get(id);
+    if (inst) {
+      const driver = BUILT_IN_DRIVERS.find(d => d.id === inst.driverId || d.driverKind === inst.driverKind);
+      if (!driver) throw new Error(`Provider not found: ${id}`);
+      const detected = await driver.detect({
+        instanceId: inst.id,
+        profileDir: inst.profileDir,
+        profileIsolation: inst.profileIsolation,
+      });
+      if (enabled && !detected.command) {
+        throw new Error(`未检测到 ${inst.name || driver.name} 可执行文件，无法启用。`);
+      }
+      inst.enabled = Boolean(enabled);
+      this.builtInOverrides.set(id, { enabled: Boolean(enabled) });
       await this.#persist();
       return this.getInstance(id);
     }
-    const detected = await driver.detect();
-    if (enabled && !detected.command) {
-      throw new Error(`未检测到 ${driver.name} 可执行文件，无法启用。`);
+
+    const driver = BUILT_IN_DRIVERS.find(d => d.id === id);
+    if (driver) {
+      const detected = await driver.detect();
+      if (enabled && !detected.command) {
+        throw new Error(`未检测到 ${driver.name} 可执行文件，无法启用。`);
+      }
+      if (enabled) {
+        return this.addBuiltInInstance(id);
+      }
+      return null;
     }
-    this.builtInOverrides.set(id, { enabled: Boolean(enabled) });
+
+    const custom = this.memoryCustom.get(id);
+    if (!custom) throw new Error(`Provider not found: ${id}`);
+    custom.enabled = Boolean(enabled);
+    this.memoryCustom.set(id, custom);
     await this.#persist();
     return this.getInstance(id);
   }
@@ -258,6 +463,29 @@ export class ProviderInstanceRegistry {
       probedAt: result.probedAt ?? new Date().toISOString(),
     });
     await this.#persist();
+  }
+
+  async setAccountLabel(id, label) {
+    await this.#ensureLoaded();
+    const clean = typeof label === 'string' ? label.trim().slice(0, 160) : '';
+    if (!clean) {
+      this.accountLabels.delete(id);
+    } else {
+      this.accountLabels.set(id, clean);
+    }
+    await this.#persist();
+    return this.getInstance(id);
+  }
+
+  async clearProbeCache(id) {
+    await this.#ensureLoaded();
+    const hadProbe = this.probedCache.delete(id);
+    const hadModel = this.selectedModels.delete(id);
+    const hadLabel = this.accountLabels.delete(id);
+    if (hadProbe || hadModel || hadLabel) {
+      await this.#persist();
+    }
+    return this.getInstance(id);
   }
 
   registerMemoryProfile(profile) {

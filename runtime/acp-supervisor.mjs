@@ -9,6 +9,7 @@ import { applyAcpSessionConfig } from './providers/acp-runtime.mjs';
 import { redactText } from './policy.mjs';
 import { runWorkspaceTests } from './test-runner.mjs';
 import { logger } from './logger.mjs';
+import { defaultAcpComplianceGuard, ACP_COMPLIANCE_SYSTEM_NOTICE } from './acp-compliance.mjs';
 
 export function isAcpSupervisorModel(model) {
   return Boolean(model && typeof model === 'object' && model.transport === 'acp' && model.agentProfile);
@@ -77,28 +78,105 @@ export function extractJsonObject(rawText) {
 }
 
 /**
+ * Incrementally extract the human-facing `reply` text (and optional `action`) from
+ * a streaming ACP supervisor response (handles partial ```json wrappers and escapes).
+ */
+export function extractStreamingReplyPreview(rawText) {
+  const raw = String(rawText ?? '');
+  const trimmedStart = raw.trimStart();
+  if (!trimmedStart) {
+    return { isJson: true, action: null, replyText: '', complete: false };
+  }
+
+  const looksLikeJson = trimmedStart.startsWith('{') || trimmedStart.startsWith('`');
+  if (!looksLikeJson) {
+    if (trimmedStart.length < 4) {
+      return { isJson: true, action: null, replyText: '', complete: false };
+    }
+    return { isJson: false, action: 'direct', replyText: trimmedStart, complete: false };
+  }
+
+  const actionMatch = trimmedStart.match(/"action"\s*:\s*"([a-zA-Z0-9_-]+)"/);
+  const action = actionMatch ? actionMatch[1] : null;
+
+  const replyKeyMatch = trimmedStart.match(/"reply"\s*:\s*"/);
+  if (!replyKeyMatch) {
+    return { isJson: true, action, replyText: '', complete: false };
+  }
+
+  let idx = replyKeyMatch.index + replyKeyMatch[0].length;
+  let out = '';
+  let complete = false;
+
+  while (idx < trimmedStart.length) {
+    const ch = trimmedStart[idx];
+    if (ch === '"') {
+      complete = true;
+      break;
+    }
+    if (ch !== '\\') {
+      out += ch;
+      idx += 1;
+      continue;
+    }
+    if (idx + 1 >= trimmedStart.length) {
+      break; // Incomplete trailing backslash
+    }
+    const next = trimmedStart[idx + 1];
+    if (next === 'u') {
+      if (idx + 5 >= trimmedStart.length) {
+        break; // Incomplete \uXXXX sequence
+      }
+      const hex = trimmedStart.slice(idx + 2, idx + 6);
+      if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+        out += String.fromCharCode(parseInt(hex, 16));
+        idx += 6;
+      } else {
+        out += next;
+        idx += 2;
+      }
+      continue;
+    }
+    const simpleEscapes = {
+      n: '\n',
+      r: '\r',
+      t: '\t',
+      b: '\b',
+      f: '\f',
+      '"': '"',
+      '\\': '\\',
+      '/': '/',
+    };
+    out += Object.hasOwn(simpleEscapes, next) ? simpleEscapes[next] : next;
+    idx += 2;
+  }
+
+  return { isJson: true, action, replyText: out, complete };
+}
+
+/**
  * Open a short-lived, strictly read-only ACP Supervisor session in an isolated temp workspace.
  * Permission requests are always rejected so the Supervisor ACP agent never directly mutates files.
  */
-export async function withAcpSupervisorSession(profile, callback, { timeoutMs = 120000, modelId = null, configValues = null, onRegisterLive = null } = {}) {
+export async function withAcpSupervisorSession(
+  profile,
+  callback,
+  { timeoutMs = 120000, modelId = null, configValues = null, onRegisterLive = null, onProgress = null } = {},
+) {
   if (!profile?.command || !profile.canExecute) {
     const err = new Error(`ACP 主 Agent 不可用：${profile?.name || profile?.id || '未选择'}`);
     err.code = 'ACP_SUPERVISOR_UNAVAILABLE';
     throw err;
   }
 
+  const complianceLease = await defaultAcpComplianceGuard.acquire(profile.id, { operation: 'supervisor' });
   const cwd = await mkdtemp(path.join(tmpdir(), 'super-agent-sup-acp-'));
   const launchEnv = defaultProviderRegistry.buildLaunchEnv(profile, { mode: 'read-only', cwd });
   if (profile.command === process.execPath || profile.environment?.ELECTRON_RUN_AS_NODE) {
     launchEnv.ELECTRON_RUN_AS_NODE = '1';
   }
 
-  const child = spawn(profile.command, profile.args ?? [], {
-    env: launchEnv,
-    cwd,
-    stdio: ['pipe', 'pipe', 'pipe'],
-  });
-
+  let child = null;
   let activeChunkSink = null;
   let stderrBuf = '';
   let sessionId = null;
@@ -109,6 +187,14 @@ export async function withAcpSupervisorSession(profile, callback, { timeoutMs = 
   let connection = null;
   let abortReject = null;
   let unregisterLive = null;
+  let sessionErrMsg = '';
+
+  try {
+    child = spawn(profile.command, profile.args ?? [], {
+      env: launchEnv,
+      cwd,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
 
   const abortedPromise = new Promise((_, reject) => {
     abortReject = reject;
@@ -120,8 +206,8 @@ export async function withAcpSupervisorSession(profile, callback, { timeoutMs = 
     if (sessionId && connection) {
       void connection.cancel({ sessionId }).catch(() => {});
     }
-    try { child.kill('SIGTERM'); } catch {}
-    setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 400).unref();
+    try { child?.kill('SIGTERM'); } catch {}
+    setTimeout(() => { try { child?.kill('SIGKILL'); } catch {} }, 400).unref();
     const err = new Error('用户手动停止当前任务');
     err.code = 'TURN_CANCELLED';
     abortReject?.(err);
@@ -138,7 +224,6 @@ export async function withAcpSupervisorSession(profile, callback, { timeoutMs = 
     });
   }
 
-  try {
     const exited = new Promise((_, reject) => {
       child.stderr.setEncoding('utf8');
       child.stderr.on('data', chunk => {
@@ -158,13 +243,75 @@ export async function withAcpSupervisorSession(profile, callback, { timeoutMs = 
     });
 
     const stream = ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout));
+    const toolNames = new Map();
+    const emitProgress = payload => {
+      if (typeof onProgress !== 'function') return;
+      try {
+        onProgress(payload);
+      } catch {}
+    };
+
     connection = new ClientSideConnection(
       () => ({
         sessionUpdate: async notification => {
           const update = notification?.update;
-          if (update?.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
+          if (!update || typeof update !== 'object') return;
+
+          if (update.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
             receivedChunks++;
             if (activeChunkSink) activeChunkSink(update.content.text);
+            return;
+          }
+
+          if (update.sessionUpdate === 'agent_thought_chunk') {
+            const thoughtText = typeof update.content?.text === 'string'
+              ? update.content.text
+              : (typeof update.text === 'string' ? update.text : '');
+            if (thoughtText) {
+              emitProgress({ kind: 'thought', delta: redactText(thoughtText) });
+            }
+            return;
+          }
+
+          if (update.sessionUpdate === 'tool_call') {
+            const toolCallId = typeof update.toolCallId === 'string' ? update.toolCallId : '';
+            const toolName = redactText(String(update.title || update.kind || 'tool').slice(0, 160));
+            if (toolCallId) toolNames.set(toolCallId, toolName);
+            emitProgress({ kind: 'tool', phase: 'started', toolCallId, toolName });
+            return;
+          }
+
+          if (update.sessionUpdate === 'tool_call_update') {
+            const status = String(update.status || '');
+            if (status === 'completed' || status === 'failed') {
+              const toolCallId = typeof update.toolCallId === 'string' ? update.toolCallId : '';
+              const toolName = redactText(String(
+                update.title ||
+                (toolCallId ? toolNames.get(toolCallId) : null) ||
+                update.kind ||
+                'tool',
+              ).slice(0, 160));
+              emitProgress({
+                kind: 'tool',
+                phase: status === 'failed' ? 'failed' : 'finished',
+                toolCallId,
+                toolName,
+              });
+            }
+            return;
+          }
+
+          if (update.sessionUpdate === 'plan' && Array.isArray(update.entries)) {
+            const entries = update.entries
+              .slice(0, 8)
+              .map(e => ({
+                content: redactText(String(e?.content || '').slice(0, 160)),
+                status: String(e?.status || 'pending'),
+              }))
+              .filter(e => e.content);
+            if (entries.length) {
+              emitProgress({ kind: 'plan', entries });
+            }
           }
         },
         requestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
@@ -174,12 +321,14 @@ export async function withAcpSupervisorSession(profile, callback, { timeoutMs = 
 
     const runWork = async () => {
       stage = 'initialize';
+      emitProgress({ kind: 'stage', stage, label: `正在连接 ${profile.name}…` });
       await connection.initialize({
         protocolVersion: PROTOCOL_VERSION,
         clientCapabilities: {},
         clientInfo: { name: 'super-agent-supervisor', version: '0.1.0' },
       });
       stage = 'new_session';
+      emitProgress({ kind: 'stage', stage, label: '正在建立会话…' });
       const sess = await connection.newSession({ cwd, mcpServers: [] });
       sessionId = sess?.sessionId;
       if (!sessionId) throw new Error('ACP 主 Agent 未返回有效 sessionId');
@@ -191,6 +340,7 @@ export async function withAcpSupervisorSession(profile, callback, { timeoutMs = 
       });
       const mergedConfig = { ...(profile.selectedConfig || {}), ...(configValues || {}) };
       stage = 'configure_session';
+      emitProgress({ kind: 'stage', stage, label: '正在配置模型…' });
       await applyAcpSessionConfig(connection, sessionId, {
         modelId: targetModel,
         configValues: mergedConfig,
@@ -198,13 +348,28 @@ export async function withAcpSupervisorSession(profile, callback, { timeoutMs = 
 
       const prompt = async text => {
         let out = '';
+        let lastPreviewText = '';
+        let lastPreviewAction = null;
         receivedChunks = 0;
         stage = 'awaiting_prompt_response';
-        activeChunkSink = chunk => { out += chunk; };
+        emitProgress({ kind: 'stage', stage, label: `${profile.name} 正在思考…` });
+        activeChunkSink = chunk => {
+          out += chunk;
+          const preview = extractStreamingReplyPreview(out);
+          if (preview.replyText !== lastPreviewText || preview.action !== lastPreviewAction) {
+            lastPreviewText = preview.replyText;
+            lastPreviewAction = preview.action;
+            emitProgress({
+              kind: 'reply',
+              text: redactText(preview.replyText),
+              action: preview.action,
+            });
+          }
+        };
         try {
           await connection.prompt({
             sessionId,
-            prompt: [{ type: 'text', text }],
+            prompt: [{ type: 'text', text: `${ACP_COMPLIANCE_SYSTEM_NOTICE}\n\n${text}` }],
           });
           stage = 'prompt_completed';
           logger.info('acp-supervisor', 'ACP supervisor prompt completed', {
@@ -237,6 +402,7 @@ export async function withAcpSupervisorSession(profile, callback, { timeoutMs = 
 
     return await Promise.race([runWork(), exited, timeoutPromise, abortedPromise]);
   } catch (err) {
+    sessionErrMsg = err?.message || String(err);
     logger.error('acp-supervisor', 'ACP supervisor session failed', {
       agentId: profile.id,
       error: err?.message,
@@ -245,12 +411,16 @@ export async function withAcpSupervisorSession(profile, callback, { timeoutMs = 
     throw err;
   } finally {
     clearTimeout(timer);
+    complianceLease.release({
+      ok: !sessionErrMsg,
+      errorMessage: [sessionErrMsg, stderrBuf].filter(Boolean).join('\n'),
+    });
     if (typeof unregisterLive === 'function') {
       try { unregisterLive(); } catch {}
     }
-    try { child.stdin.end(); } catch {}
-    try { child.kill('SIGTERM'); } catch {}
-    setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 1500).unref();
+    try { child?.stdin?.end(); } catch {}
+    try { child?.kill('SIGTERM'); } catch {}
+    setTimeout(() => { try { child?.kill('SIGKILL'); } catch {} }, 1500).unref();
     await rm(cwd, { recursive: true, force: true }).catch(() => {});
   }
 }
@@ -349,6 +519,7 @@ export async function handleUserTurnWithAcp({
   validatePlan,
   timeoutMs = 120000,
   onRegisterLive = null,
+  onProgress = null,
 }) {
   const mustDelegate = resolvedMentions.length > 0 || (goalMode && team.length > 0);
   const mentionHint = resolvedMentions.length
@@ -398,6 +569,7 @@ export async function handleUserTurnWithAcp({
           return { mode: 'direct', plan: null, resolvedMentions, reply: raw.trim(), sessionId };
         }
         if (attempt === 1) throw new Error('ACP 主 Agent 未返回合法 JSON 计划');
+        onProgress?.({ kind: 'reset' });
         raw = await prompt('请仅输出一个包含 action 和 tasks 的合法 ```json 代码块。');
         continue;
       }
@@ -424,6 +596,7 @@ export async function handleUserTurnWithAcp({
             wrapped.code = 'ACP_SUPERVISOR_INVALID_RESPONSE';
             throw wrapped;
           }
+          onProgress?.({ kind: 'reset' });
           raw = await prompt(`计划校验失败：${err.message}。\n请修正并仅重新输出合法的 \`\`\`json 代码块。`);
           continue;
         }
@@ -433,10 +606,11 @@ export async function handleUserTurnWithAcp({
         return { mode: 'direct', plan: null, resolvedMentions, reply: parsed.reply.trim(), sessionId };
       }
       if (attempt === 1) throw new Error('No validated plan created for explicit @mention delegation');
+      onProgress?.({ kind: 'reset' });
       raw = await prompt('本次需要委派执行，请输出合法的 {"action":"create_plan","tasks":[...]} JSON 代码块。');
     }
     throw new Error('Empty supervisor response');
-  }, { timeoutMs, modelId: model.acpModel ?? null, configValues, onRegisterLive });
+  }, { timeoutMs, modelId: model.acpModel ?? null, configValues, onRegisterLive, onProgress });
 }
 
 /**
@@ -457,6 +631,7 @@ export async function followUpWithAcpSupervisor({
   validateAdditionalTasks,
   timeoutMs = 120000,
   onRegisterLive = null,
+  onProgress = null,
 }) {
   const existingKeys = run.tasks.map(t => t.planKey || t.id);
   const taskSummary = run.tasks.map(t =>
@@ -548,11 +723,12 @@ export async function followUpWithAcpSupervisor({
         };
       } catch (err) {
         if (attempt === 1) throw err;
+        onProgress?.({ kind: 'reset' });
         raw = await prompt(`动作校验失败：${err.message}。请修正并重新输出合法的 \`\`\`json 代码块。`);
       }
     }
     return { reply: '已收到指令。', addedTasks, sentInstructions, reviewCreated };
-  }, { timeoutMs, modelId: model.acpModel ?? null, onRegisterLive });
+  }, { timeoutMs, modelId: model.acpModel ?? null, onRegisterLive, onProgress });
 }
 
 /**

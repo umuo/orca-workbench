@@ -8,6 +8,7 @@ import { redactText } from './policy.mjs';
 import { createTaskWorktree, commitAndCollectWorktreeDiff } from './workspace.mjs';
 import { resolveUnpackedPath } from './providers/drivers.mjs';
 import { logger } from './logger.mjs';
+import { defaultAcpComplianceGuard, ACP_COMPLIANCE_SYSTEM_NOTICE } from './acp-compliance.mjs';
 
 const workers = new Map();
 const pendingPermissionApprovals = new Map();
@@ -144,17 +145,36 @@ export async function dispatch(store, id, options = {}) {
     throw err;
   }
 
-  const startInfo = store.startAttempt(id, {
-    idempotencyKey: options.idempotencyKey ?? null,
-    expectedVersion: options.expectedVersion ?? null,
-    maxConcurrency: options.maxConcurrency ?? store.policy.maxConcurrency,
-  });
+  if (options.idempotencyKey) {
+    const existing = store.db.prepare('SELECT id, task FROM sa_attempts WHERE idempotency_key=?').get(options.idempotencyKey);
+    if (existing) {
+      if (existing.task !== id) throw new Error('Idempotency key belongs to another task');
+      return { attemptId: existing.id, deduplicated: true };
+    }
+  }
+
+  const complianceLease = await defaultAcpComplianceGuard.acquire(profile.id, { operation: 'worker' });
+  let startInfo;
+  try {
+    startInfo = store.startAttempt(id, {
+      idempotencyKey: options.idempotencyKey ?? null,
+      expectedVersion: options.expectedVersion ?? null,
+      maxConcurrency: options.maxConcurrency ?? store.policy.maxConcurrency,
+    });
+  } catch (startErr) {
+    complianceLease.release({ ok: true, skipped: true });
+    throw startErr;
+  }
   if (startInfo.deduplicated) {
+    complianceLease.release({ ok: true, skipped: true });
     return { attemptId: startInfo.attemptId, deduplicated: true };
   }
   const attempt = startInfo.attemptId;
 
-  const context = store.buildContextPackage(task);
+  const context = {
+    ...store.buildContextPackage(task),
+    compliancePolicy: ACP_COMPLIANCE_SYSTEM_NOTICE,
+  };
   const runRow = store.db.prepare('SELECT project_root FROM sa_runs WHERE id=?').get(task.runId);
   const projectRoot = options.projectRoot ?? runRow?.project_root ?? null;
   const isWriteMode = task.mode === 'workspace-write' && Boolean(projectRoot);
@@ -431,6 +451,10 @@ export async function dispatch(store, id, options = {}) {
           }
 
           store.complete(id, attempt, finalState, finalResult);
+          complianceLease.release({
+            ok: finalState === 'SUCCEEDED',
+            errorMessage: finalState === 'SUCCEEDED' ? '' : finalResult,
+          });
           logger.info('executor', 'ACP worker finished', {
             runId: task.runId,
             taskId: id,
@@ -441,6 +465,10 @@ export async function dispatch(store, id, options = {}) {
           });
           resolve({ taskId: id, attemptId: attempt, state: finalState, startedAtMs, endedAtMs });
         } catch (err) {
+          complianceLease.release({
+            ok: false,
+            errorMessage: err?.message || '',
+          });
           logger.warn('executor', 'Worker close post-processing skipped', {
             taskId: id,
             error: err?.message,
@@ -465,7 +493,9 @@ export async function dispatch(store, id, options = {}) {
       context,
       mode: effectiveMode,
       enablePermissionBridge: options.enablePermissionBridge === true,
-      promptText: typeof options.promptText === 'string' ? options.promptText : null,
+      promptText: typeof options.promptText === 'string' && options.promptText.trim()
+        ? `${ACP_COMPLIANCE_SYSTEM_NOTICE}\n\n${options.promptText}`
+        : null,
       sessionMode: typeof options.sessionMode === 'string' ? options.sessionMode : null,
       autoApprovePermissions: options.autoApprovePermissions === true,
     });
@@ -477,6 +507,7 @@ export async function dispatch(store, id, options = {}) {
       done: worker.donePromise,
     };
   } catch (error) {
+    complianceLease.release({ ok: false, errorMessage: error?.message || '' });
     store.complete(id, attempt, 'FAILED', `启动失败：${redactText(error.message)}`);
     if (tempDir) await rm(tempDir, { recursive: true, force: true }).catch(() => {});
     throw error;

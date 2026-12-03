@@ -4,6 +4,19 @@ contextBridge.exposeInMainWorld('desktop', {
   // Agents, Custom ACP Providers & Roles
   listAgents: () => ipcRenderer.invoke('agents:list'),
   probe: id => ipcRenderer.invoke('agents:probe', id),
+  listBuiltInAgentCatalog: () => ipcRenderer.invoke('providers:builtin_catalog'),
+  addBuiltInAgent: id => ipcRenderer.invoke('providers:add_builtin', id),
+  addDriverAgent: spec => ipcRenderer.invoke('providers:add_driver_instance', spec),
+  loginAgent: id => ipcRenderer.invoke('providers:login', id),
+  startAgentLogin: id => ipcRenderer.invoke('providers:auth_start', id),
+  submitAgentLoginCode: (id, code) => ipcRenderer.invoke('providers:auth_submit', id, code),
+  cancelAgentLogin: id => ipcRenderer.invoke('providers:auth_cancel', id),
+  getAgentLoginFlows: () => ipcRenderer.invoke('providers:auth_status'),
+  openExternalAuthUrl: url => ipcRenderer.invoke('providers:open_url', url),
+  installProviderCli: driverId => ipcRenderer.invoke('providers:install_cli', driverId),
+  cancelProviderCliInstall: () => ipcRenderer.invoke('providers:install_cli_cancel'),
+  getProviderCliStatus: () => ipcRenderer.invoke('providers:install_cli_status'),
+  logoutAgent: id => ipcRenderer.invoke('providers:logout', id),
   saveCustomAgent: config => ipcRenderer.invoke('providers:save_custom', config),
   deleteCustomAgent: id => ipcRenderer.invoke('providers:delete_custom', id),
   setProviderEnabled: (id, enabled) => ipcRenderer.invoke('providers:set_enabled', id, enabled),
@@ -62,6 +75,8 @@ contextBridge.exposeInMainWorld('desktop', {
   resetSettings: () => ipcRenderer.invoke('settings:reset'),
   pickWorktreeDir: () => ipcRenderer.invoke('settings:pick_worktree_dir'),
   runtimeMeta: () => ipcRenderer.invoke('settings:meta'),
+  getComplianceStatus: () => ipcRenderer.invoke('compliance:status'),
+  resetComplianceCircuit: agentId => ipcRenderer.invoke('compliance:reset_circuit', agentId),
 
   // Conversations, Runs, Multi-Turn & Orchestration
   history: () => ipcRenderer.invoke('runs:history'),

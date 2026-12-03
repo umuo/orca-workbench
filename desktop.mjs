@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, protocol, screen } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, protocol, screen, shell } from 'electron';
 import { existsSync, statSync, watch } from 'node:fs';
 import { mkdir, readFile, writeFile, rename } from 'node:fs/promises';
 import path from 'node:path';
@@ -25,7 +25,21 @@ import { PluginRegistry } from './runtime/plugins/registry.mjs';
 import { logger } from './runtime/logger.mjs';
 import { formatUserError } from './runtime/errors.mjs';
 import { listAgents, publicAgentSummary, defaultProviderRegistry } from './agents.mjs';
-import { hydrateMacGuiPath, hydrateMacGuiProxy, resolveUnpackedPath } from './runtime/providers/drivers.mjs';
+import {
+  hydrateMacGuiPath,
+  hydrateMacGuiProxy,
+  resolveUnpackedPath,
+  findBinaryInPath,
+  buildAgentLoginSpec,
+  signOutAgentProfile,
+} from './runtime/providers/drivers.mjs';
+import {
+  AntigravityAuthManager,
+  AntigravityCliInstaller,
+  resolveAntigravityAccountLabel,
+  resolveManagedAntigravityBinary,
+} from './runtime/providers/antigravity-setup.mjs';
+import { defaultAcpComplianceGuard } from './runtime/acp-compliance.mjs';
 import { probe } from './probe.mjs';
 
 const local = name => fileURLToPath(new URL(name, import.meta.url));
@@ -292,6 +306,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     defaultProviderRegistry.setStorageFile(path.join(userDataDir, 'providers.json'));
     const appSettings = new AppSettings(path.join(userDataDir, 'app-settings.json'));
     let currentSettings = await appSettings.load();
+    defaultAcpComplianceGuard.configure(currentSettings);
 
     if (!process.env.SUPER_AGENT_PROJECT_ROOT && isExistingDir(currentSettings.lastProjectRoot)) {
       activeProjectRoot = currentSettings.lastProjectRoot;
@@ -359,6 +374,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     function applyLiveSettings(next) {
       currentSettings = next;
       store.policy = toRuntimePolicy(next);
+      defaultAcpComplianceGuard.configure(next);
       orchestrator.worktreeBaseDir = next.worktreeRootMode === 'custom' && next.customWorktreeDir
         ? next.customWorktreeDir
         : undefined;
@@ -376,6 +392,19 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
         conversationId,
         runId,
         replying: Boolean(replying),
+        timestamp: new Date().toISOString(),
+      });
+    }
+
+    function emitConversationStream(conversationId, payload, runId = null) {
+      if (!conversationId || !payload || !mainWin || mainWin.isDestroyed()) return;
+      mainWin.webContents.send('runtime:event', {
+        schemaVersion: 1,
+        eventId: randomUUID(),
+        type: 'conversation.stream',
+        conversationId,
+        runId,
+        ...payload,
         timestamp: new Date().toISOString(),
       });
     }
@@ -551,10 +580,210 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       pathHydrated: pathHydration.addedDirs.length > 0,
       proxyHydrated: proxyHydration.proxyHydrated,
     }));
+    handle('compliance:status', () => defaultAcpComplianceGuard.getStatus());
+    handle('compliance:reset_circuit', agentId => {
+      defaultAcpComplianceGuard.resetCircuit(typeof agentId === 'string' && agentId.trim() ? agentId.trim() : null);
+      return defaultAcpComplianceGuard.getStatus();
+    });
 
     // Agents, Custom ACP Providers & Roles
-    handle('agents:list', async () => (await listAgents()).map(publicAgentSummary));
+    const antigravityAuthManager = new AntigravityAuthManager();
+    const antigravityInstaller = new AntigravityCliInstaller();
+    const refreshingAccountLabels = new Set();
+
+    function scheduleAntigravityLabelSync(list) {
+      for (const item of list) {
+        if (
+          item?.driverKind === 'antigravity-acp' &&
+          item.authStatus === 'signed_in' &&
+          !item.accountLabel &&
+          item.profileDir &&
+          !refreshingAccountLabels.has(item.id)
+        ) {
+          refreshingAccountLabels.add(item.id);
+          void resolveAntigravityAccountLabel(item.profileDir)
+            .then(async label => {
+              if (label) {
+                await defaultProviderRegistry.setAccountLabel(item.id, label);
+                emitRuntimeEvent({
+                  schemaVersion: 1,
+                  eventId: randomUUID(),
+                  type: 'provider.updated',
+                  instanceId: item.id,
+                  accountLabel: label,
+                  timestamp: new Date().toISOString(),
+                });
+              }
+            })
+            .catch(() => {})
+            .finally(() => {
+              refreshingAccountLabels.delete(item.id);
+            });
+        }
+      }
+    }
+
+    handle('agents:list', async () => {
+      const all = await listAgents();
+      scheduleAntigravityLabelSync(all);
+      return all.map(publicAgentSummary);
+    });
     handle('agents:probe', probe);
+    handle('providers:builtin_catalog', async () => defaultProviderRegistry.listBuiltInCatalog());
+    handle('providers:add_builtin', async id => {
+      if (typeof id !== 'string' || !id.trim()) throw new Error('Invalid provider id');
+      const added = await defaultProviderRegistry.addBuiltInInstance(id.trim());
+      return publicAgentSummary(added);
+    });
+    handle('providers:add_driver_instance', async spec => {
+      const added = await defaultProviderRegistry.addDriverInstance(spec && typeof spec === 'object' ? spec : {});
+      return publicAgentSummary(added);
+    });
+    handle('providers:auth_start', async id => {
+      if (typeof id !== 'string' || !id.trim()) throw new Error('Invalid provider id');
+      const instance = await defaultProviderRegistry.getInstance(id.trim());
+      if (!instance) throw new Error(`未找到 ACP 实例：${id}`);
+      if (!instance.binary) {
+        throw new Error('未检测到 agy CLI 可执行文件，请先点击「一键安装 agy CLI」。');
+      }
+      return antigravityAuthManager.startLogin(instance, {
+        onUpdate: async flowState => {
+          if (flowState.phase === 'awaiting_code' && flowState.urlJustCaptured && flowState.authorizationUrl) {
+            shell.openExternal(flowState.authorizationUrl).catch(() => {});
+          }
+          if (flowState.phase === 'succeeded') {
+            if (flowState.accountLabel) {
+              try {
+                await defaultProviderRegistry.setAccountLabel(instance.id, flowState.accountLabel);
+              } catch {}
+            }
+            emitRuntimeEvent({
+              schemaVersion: 1,
+              eventId: randomUUID(),
+              type: 'provider.auth_flow',
+              payload: flowState,
+              timestamp: new Date().toISOString(),
+            });
+            void probe(instance.id)
+              .then(() => {
+                emitRuntimeEvent({
+                  schemaVersion: 1,
+                  eventId: randomUUID(),
+                  type: 'provider.updated',
+                  instanceId: instance.id,
+                  probed: true,
+                  accountLabel: flowState.accountLabel ?? null,
+                  timestamp: new Date().toISOString(),
+                });
+              })
+              .catch(() => {
+                emitRuntimeEvent({
+                  schemaVersion: 1,
+                  eventId: randomUUID(),
+                  type: 'provider.updated',
+                  instanceId: instance.id,
+                  probed: false,
+                  accountLabel: flowState.accountLabel ?? null,
+                  timestamp: new Date().toISOString(),
+                });
+              });
+            return;
+          }
+          emitRuntimeEvent({
+            schemaVersion: 1,
+            eventId: randomUUID(),
+            type: 'provider.auth_flow',
+            payload: flowState,
+            timestamp: new Date().toISOString(),
+          });
+        },
+      });
+    });
+    handle('providers:auth_submit', (id, code) => {
+      if (typeof id !== 'string' || !id.trim()) throw new Error('Invalid provider id');
+      return antigravityAuthManager.submitCode(id.trim(), code);
+    });
+    handle('providers:auth_cancel', id => {
+      if (typeof id !== 'string' || !id.trim()) throw new Error('Invalid provider id');
+      return antigravityAuthManager.cancelLogin(id.trim());
+    });
+    handle('providers:auth_status', () => antigravityAuthManager.listFlows());
+    handle('providers:open_url', async url => {
+      let parsed;
+      try {
+        parsed = new URL(String(url || '').trim());
+      } catch {
+        throw new Error('无效的登录链接');
+      }
+      if (parsed.protocol !== 'https:' || parsed.hostname !== 'accounts.google.com') {
+        throw new Error('出于安全限制，仅允许打开 accounts.google.com 官方授权页面。');
+      }
+      await shell.openExternal(parsed.toString());
+      return { ok: true };
+    });
+    handle('providers:install_cli', async driverId => {
+      const target = typeof driverId === 'string' && driverId.trim() ? driverId.trim() : 'antigravity';
+      if (target !== 'antigravity' && target !== 'antigravity-acp') {
+        throw new Error(`暂不支持自动安装 ${target} CLI`);
+      }
+      const res = await antigravityInstaller.install({
+        onUpdate: installState => {
+          emitRuntimeEvent({
+            schemaVersion: 1,
+            eventId: randomUUID(),
+            type: 'provider.install',
+            payload: installState,
+            timestamp: new Date().toISOString(),
+          });
+        },
+      });
+      if (res.phase === 'installed') {
+        emitRuntimeEvent({
+          schemaVersion: 1,
+          eventId: randomUUID(),
+          type: 'provider.updated',
+          instanceId: null,
+          timestamp: new Date().toISOString(),
+        });
+      }
+      return res;
+    });
+    handle('providers:install_cli_cancel', () => antigravityInstaller.cancel());
+    handle('providers:install_cli_status', async () => ({
+      ...antigravityInstaller.getState(),
+      managed: resolveManagedAntigravityBinary(),
+      systemBinary: await findBinaryInPath('agy'),
+    }));
+    handle('providers:login', async id => {
+      if (typeof id !== 'string' || !id.trim()) throw new Error('Invalid provider id');
+      const instance = await defaultProviderRegistry.getInstance(id.trim());
+      if (!instance) throw new Error(`未找到 ACP 实例：${id}`);
+      const loginSpec = buildAgentLoginSpec(instance);
+      if (!loginSpec) {
+        throw new Error(`${instance.name} 暂不支持一键登录，请使用独立命令行完成认证。`);
+      }
+      for (const dir of loginSpec.ensureDirs || []) {
+        await mkdir(dir, { recursive: true, mode: 0o700 });
+      }
+      return {
+        ok: true,
+        launched: false,
+        id: instance.id,
+        name: instance.name,
+        displayCommand: loginSpec.displayCommand,
+        profileDir: instance.profileDir || null,
+      };
+    });
+    handle('providers:logout', async id => {
+      if (typeof id !== 'string' || !id.trim()) throw new Error('Invalid provider id');
+      const cleanId = id.trim();
+      antigravityAuthManager.cancelLogin(cleanId);
+      const instance = await defaultProviderRegistry.getInstance(cleanId);
+      if (!instance) throw new Error(`未找到 ACP 实例：${id}`);
+      await signOutAgentProfile(instance);
+      const updated = await defaultProviderRegistry.clearProbeCache(instance.id);
+      return updated ? publicAgentSummary(updated) : null;
+    });
     handle('providers:save_custom', async config => {
       const saved = await defaultProviderRegistry.saveCustomInstance(config);
       return publicAgentSummary(saved);
@@ -1020,6 +1249,9 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
           orchestrator,
           timeoutMs: currentSettings.planningTimeoutSec * 1000,
           onRegisterLive: live => (turnHandle ? turnHandle.registerLiveSession(live) : () => {}),
+          onProgress: evt => {
+            if (run.conversationId) emitConversationStream(run.conversationId, evt, runId);
+          },
         });
 
         if (run.conversationId) {
@@ -1174,6 +1406,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
           acpCommand: directives.acpCommand,
           timeoutMs: currentSettings.planningTimeoutSec * 1000,
           onRegisterLive: live => turnHandle.registerLiveSession(live),
+          onProgress: evt => emitConversationStream(conversation, evt, emittedRunId),
         });
 
         if (outcome.mode === 'direct') {
@@ -1361,6 +1594,8 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
         try { fsWatcher.close(); } catch {}
         fsWatcher = null;
       }
+      antigravityAuthManager.cancelAll();
+      antigravityInstaller.cancel();
       shutdownAllWorkers();
       pluginRegistry.shutdownAll();
       turnQueue.destroy();

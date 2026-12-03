@@ -6,6 +6,7 @@ import path from 'node:path';
 import { ClientSideConnection, ndJsonStream, PROTOCOL_VERSION } from '@agentclientprotocol/sdk';
 import { allowlistedEnv } from '../policy.mjs';
 import { DEFAULT_CAPABILITIES, getDriverByKind } from './drivers.mjs';
+import { defaultAcpComplianceGuard } from '../acp-compliance.mjs';
 
 /**
  * Extract normalized model options and default model ID from ACP session/new response
@@ -171,6 +172,7 @@ export async function inspectAcpAgent(profile, options = {}) {
   if (!profile?.command || !profile.nativeAcp) {
     throw new Error('Unsupported agent');
   }
+  defaultAcpComplianceGuard.assertNotCircuitOpen(profile.id);
   const timeoutMs = options.timeoutMs ?? 45000;
   const probeSession = options.probeSession ?? false;
   const cwd = await mkdtemp(path.join(tmpdir(), 'super-agent-acp-probe-'));
@@ -183,11 +185,16 @@ export async function inspectAcpAgent(profile, options = {}) {
   let timer;
   let initialized = false;
   let timedOut = false;
+  let stderrBuf = '';
   try {
     const exited = new Promise((_, reject) => {
       child.stderr.setEncoding('utf8');
       child.stderr.on('data', message => {
-        if (message.includes('IneligibleTierError')) reject(new Error('ACP_AUTH_UNAVAILABLE'));
+        stderrBuf = (stderrBuf + message).slice(-2000);
+        if (message.includes('IneligibleTierError')) {
+          defaultAcpComplianceGuard.recordFailure(profile.id, message);
+          reject(new Error('ACP_AUTH_UNAVAILABLE'));
+        }
       });
       child.once('error', reject);
       child.once('exit', () => reject(new Error('CLI exited')));
@@ -305,6 +312,9 @@ export async function inspectAcpAgent(profile, options = {}) {
         }, timeoutMs);
       }),
     ]);
+  } catch (err) {
+    defaultAcpComplianceGuard.recordFailure(profile.id, [err?.message, stderrBuf].filter(Boolean).join('\n'));
+    throw err;
   } finally {
     clearTimeout(timer);
     try { child.stdin.end(); } catch {}

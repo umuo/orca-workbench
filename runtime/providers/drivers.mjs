@@ -1,12 +1,17 @@
-import { access, readdir, stat } from 'node:fs/promises';
+import { access, readdir, rm, stat } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
-import { constants } from 'node:fs';
+import { constants, existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { z } from 'zod';
 import { allowlistedEnv } from '../policy.mjs';
+import {
+  hasAntigravityCredentials,
+  readCodexAccountLabel,
+  resolveManagedAntigravityBinary,
+} from './antigravity-setup.mjs';
 
 const execFileAsync = promisify(execFile);
 let cachedLoginShellDirs = null;
@@ -276,13 +281,151 @@ async function resolveCodexAdapterEntry() {
  * T3 Code–inspired Provider Drivers:
  * Each driver declares its driverKind, metadata, detection logic, and RuntimeMode → launch config mapping.
  */
+function shellQuoteArg(value) {
+  return `'${String(value ?? '').replace(/'/g, `'\\''`)}'`;
+}
+
+export function resolveProfileDir(driverKind, instanceId, profileIsolation = 'isolated') {
+  if (profileIsolation !== 'isolated') return null;
+  const safeId = String(instanceId || 'default').replace(/[^a-zA-Z0-9_-]/g, '-');
+  if (driverKind === 'antigravity-acp') {
+    return path.join(homedir(), '.orca-acp-profiles', 'antigravity', safeId);
+  }
+  if (driverKind === 'codex-acp') {
+    return path.join(homedir(), '.codex-profiles', safeId);
+  }
+  if (driverKind === 'claude-acp') {
+    return path.join(homedir(), '.claude-profiles', safeId);
+  }
+  if (driverKind === 'opencode-acp') {
+    return path.join(homedir(), '.opencode-profiles', safeId);
+  }
+  return null;
+}
+
+export function buildAgentLoginSpec(profile) {
+  if (!profile) return null;
+  const driverKind = profile.driverKind || 'custom-acp';
+  const profileDir = profile.profileDir || null;
+  let command = null;
+  let args = [];
+  let env = {};
+  const ensureDirs = [];
+
+  if (driverKind === 'antigravity-acp') {
+    command = profile.binary || 'agy';
+    if (profileDir) {
+      args = ['acp', '--gemini-dir', profileDir, '--app-data-dir', 'antigravity-acp', '--login'];
+      env = {
+        GEMINI_HOME: profileDir,
+        AGY_ACP_FORCE_FILE_STORAGE: '1',
+        SSH_CONNECTION: process.env.SSH_CONNECTION || '127.0.0.1 0 127.0.0.1 0',
+        AGY_CLI_DISABLE_AUTO_UPDATE: '1',
+      };
+      ensureDirs.push(profileDir, path.join(profileDir, 'antigravity-acp'));
+    } else {
+      args = ['acp', '--login'];
+    }
+  } else if (driverKind === 'codex-acp') {
+    command = profile.binary || 'codex';
+    args = ['login'];
+    if (profileDir) {
+      env = { CODEX_HOME: profileDir };
+      ensureDirs.push(profileDir);
+    }
+  } else if (driverKind === 'claude-acp') {
+    command = profile.binary || 'claude';
+    args = ['login'];
+    if (profileDir) {
+      env = { CLAUDE_CONFIG_DIR: profileDir };
+      ensureDirs.push(profileDir);
+    }
+  } else if (driverKind === 'opencode-acp') {
+    command = profile.binary || 'opencode';
+    args = ['auth', 'login'];
+    if (profileDir) {
+      const cfgDir = path.join(profileDir, 'config');
+      const dataDir = path.join(profileDir, 'data');
+      env = { XDG_CONFIG_HOME: cfgDir, XDG_DATA_HOME: dataDir };
+      ensureDirs.push(cfgDir, dataDir);
+    }
+  } else if (
+    driverKind === 'custom-acp' &&
+    profile.binary &&
+    Array.isArray(profile.args) &&
+    profile.args.includes('acp') &&
+    /(?:^|\/)agy$/.test(String(profile.binary))
+  ) {
+    command = profile.binary;
+    args = [...profile.args, '--login'];
+  } else {
+    return null;
+  }
+
+  const isInAppOAuth =
+    driverKind === 'antigravity-acp' ||
+    (driverKind === 'custom-acp' && /(?:^|\/)(?:agy|antigravity)$/.test(String(command)));
+  const envPrefix = Object.entries(env)
+    .map(([k, v]) => `${k}=${shellQuoteArg(v)}`)
+    .join(' ');
+  const cmdStr = [shellQuoteArg(command), ...args.map(shellQuoteArg)].join(' ');
+  const displayCommand = envPrefix ? `${envPrefix} ${cmdStr}` : cmdStr;
+  return {
+    mode: isInAppOAuth ? 'in_app_oauth' : 'cli_command',
+    command,
+    args,
+    env,
+    ensureDirs,
+    displayCommand,
+    shellCommand: displayCommand,
+  };
+}
+
+export async function signOutAgentProfile(profile) {
+  if (!profile || profile.profileIsolation !== 'isolated' || !profile.profileDir) {
+    throw new Error('仅独立登录目录模式支持自动退出登录，避免误删本机默认 CLI 凭据。');
+  }
+  const driverKind = profile.driverKind || 'custom-acp';
+  const profileDir = profile.profileDir;
+  const targets = [];
+
+  if (driverKind === 'antigravity-acp') {
+    targets.push(
+      path.join(profileDir, 'antigravity-acp', 'acp_token.json'),
+      path.join(profileDir, 'antigravity-acp', 'antigravity-oauth-token'),
+      path.join(profileDir, 'antigravity-acp', 'cache', 'acp-auth-state.json'),
+    );
+  } else if (driverKind === 'codex-acp') {
+    targets.push(path.join(profileDir, 'auth.json'));
+  } else if (driverKind === 'claude-acp') {
+    targets.push(
+      path.join(profileDir, '.credentials.json'),
+      path.join(profileDir, 'credentials.json'),
+    );
+  } else if (driverKind === 'opencode-acp') {
+    targets.push(path.join(profileDir, 'data', 'opencode', 'auth.json'));
+  } else {
+    throw new Error('当前驱动暂不支持自动清理登录凭据。');
+  }
+
+  await Promise.all(targets.map(file => rm(file, { force: true })));
+  return { signedOut: true, clearedPaths: targets };
+}
+
 export const BUILT_IN_DRIVERS = Object.freeze([
   {
     driverKind: 'codex-acp',
     id: 'codex',
     name: 'Codex',
     vendor: 'OpenAI',
-    async detect() {
+    async detect(instanceOpts = {}) {
+      const profileDir = instanceOpts?.profileDir || null;
+      const authStatus = profileDir
+        ? (existsSync(path.join(profileDir, 'auth.json')) ? 'signed_in' : 'signed_out')
+        : 'unknown';
+      const detectedAccountLabel = profileDir && authStatus === 'signed_in'
+        ? readCodexAccountLabel(profileDir)
+        : null;
       const binary = await findBinaryInPath('codex');
       const adapterBin = await resolveCodexAdapterEntry();
       const hasAdapter = binary && Boolean(adapterBin);
@@ -291,7 +434,9 @@ export const BUILT_IN_DRIVERS = Object.freeze([
           binary,
           command: null,
           args: [],
-          environment: {},
+          environment: profileDir ? { CODEX_HOME: profileDir } : {},
+          authStatus,
+          detectedAccountLabel,
           nativeAcp: false,
           canExecute: false,
           enabled: false,
@@ -299,6 +444,7 @@ export const BUILT_IN_DRIVERS = Object.freeze([
         };
       }
       const isJsEntry = adapterBin.endsWith('.js');
+      const authReady = !profileDir || authStatus === 'signed_in';
       return {
         binary,
         command: isJsEntry ? process.execPath : adapterBin,
@@ -308,10 +454,13 @@ export const BUILT_IN_DRIVERS = Object.freeze([
           INITIAL_AGENT_MODE: 'read-only',
           MODEL_PROVIDER: 'openai',
           NO_BROWSER: '1',
+          ...(profileDir ? { CODEX_HOME: profileDir } : {}),
           ...(isJsEntry ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
         }),
+        authStatus,
+        detectedAccountLabel,
         nativeAcp: true,
-        canExecute: true,
+        canExecute: authReady,
         enabled: true,
         capabilities: {
           ...DEFAULT_CAPABILITIES,
@@ -323,11 +472,13 @@ export const BUILT_IN_DRIVERS = Object.freeze([
       };
     },
     buildLaunchEnv(profile, { mode }) {
+      const profileDir = profile.profileDir || profile.environment?.CODEX_HOME || null;
       return allowlistedEnv(profile.environment ?? process.env, {
         CODEX_PATH: profile.environment?.CODEX_PATH ?? profile.binary ?? '',
         INITIAL_AGENT_MODE: mode === 'workspace-write' ? 'workspace-write' : 'read-only',
         MODEL_PROVIDER: profile.environment?.MODEL_PROVIDER ?? 'openai',
         NO_BROWSER: '1',
+        ...(profileDir ? { CODEX_HOME: profileDir } : {}),
         ...(profile.command === process.execPath ? { ELECTRON_RUN_AS_NODE: '1' } : {}),
       });
     },
@@ -337,7 +488,13 @@ export const BUILT_IN_DRIVERS = Object.freeze([
     id: 'claude',
     name: 'Claude Code',
     vendor: 'Anthropic',
-    async detect() {
+    async detect(instanceOpts = {}) {
+      const profileDir = instanceOpts?.profileDir || null;
+      const authStatus = profileDir
+        ? ((existsSync(path.join(profileDir, '.credentials.json')) || existsSync(path.join(profileDir, 'credentials.json')))
+            ? 'signed_in'
+            : 'signed_out')
+        : 'unknown';
       const binary = await findBinaryInPath('claude');
       const localAdapter = path.join(repoRoot, 'node_modules', '.bin', 'claude-code-acp');
       const globalAdapter = await findBinaryInPath('claude-code-acp');
@@ -347,20 +504,26 @@ export const BUILT_IN_DRIVERS = Object.freeze([
           binary,
           command: null,
           args: [],
-          environment: {},
+          environment: profileDir ? { CLAUDE_CONFIG_DIR: profileDir } : {},
+          authStatus,
           nativeAcp: false,
           canExecute: false,
           enabled: false,
           capabilities: { ...DEFAULT_CAPABILITIES },
         };
       }
+      const authReady = !profileDir || authStatus === 'signed_in';
       return {
         binary,
         command: adapterBin,
         args: [],
-        environment: allowlistedEnv(process.env, { NO_BROWSER: '1' }),
+        environment: allowlistedEnv(process.env, {
+          NO_BROWSER: '1',
+          ...(profileDir ? { CLAUDE_CONFIG_DIR: profileDir } : {}),
+        }),
+        authStatus,
         nativeAcp: true,
-        canExecute: true,
+        canExecute: authReady,
         enabled: true,
         capabilities: {
           ...DEFAULT_CAPABILITIES,
@@ -372,7 +535,11 @@ export const BUILT_IN_DRIVERS = Object.freeze([
       };
     },
     buildLaunchEnv(profile) {
-      return allowlistedEnv(profile.environment ?? process.env, { NO_BROWSER: '1' });
+      const profileDir = profile.profileDir || profile.environment?.CLAUDE_CONFIG_DIR || null;
+      return allowlistedEnv(profile.environment ?? process.env, {
+        NO_BROWSER: '1',
+        ...(profileDir ? { CLAUDE_CONFIG_DIR: profileDir } : {}),
+      });
     },
   },
   {
@@ -380,17 +547,47 @@ export const BUILT_IN_DRIVERS = Object.freeze([
     id: 'antigravity',
     name: 'Antigravity',
     vendor: 'Google',
-    async detect() {
+    async detect(instanceOpts = {}) {
+      const profileDir = instanceOpts?.profileDir || null;
+      const authStatus = profileDir
+        ? (hasAntigravityCredentials(profileDir) ? 'signed_in' : 'signed_out')
+        : 'unknown';
+      const args = profileDir
+        ? ['acp', '--gemini-dir', profileDir, '--app-data-dir', 'antigravity-acp']
+        : ['acp'];
+      const isolatedEnv = profileDir
+        ? {
+            GEMINI_HOME: profileDir,
+            AGY_ACP_FORCE_FILE_STORAGE: '1',
+            SSH_CONNECTION: process.env.SSH_CONNECTION || '127.0.0.1 0 127.0.0.1 0',
+          }
+        : {};
       const override = process.env.SUPER_AGENT_AGY_PATH || process.env.AGY_PATH || '';
-      const binary = (override && (await isExecutableFile(override)))
-        ? override
-        : await findBinaryInPath('agy');
+      const managed = resolveManagedAntigravityBinary();
+      const pathBinary = await findBinaryInPath('agy');
+      let binary = null;
+      let binarySource = null;
+      let managedVersion = null;
+      if (override && (await isExecutableFile(override))) {
+        binary = override;
+        binarySource = 'env';
+      } else if (managed?.binaryPath) {
+        binary = managed.binaryPath;
+        binarySource = 'managed';
+        managedVersion = managed.version || null;
+      } else if (pathBinary) {
+        binary = pathBinary;
+        binarySource = 'path';
+      }
       if (!binary) {
         return {
           binary: null,
+          binarySource: null,
+          managedVersion: null,
           command: null,
-          args: [],
-          environment: {},
+          args: profileDir ? args : [],
+          environment: isolatedEnv,
+          authStatus,
           nativeAcp: false,
           canExecute: false,
           enabled: false,
@@ -398,16 +595,21 @@ export const BUILT_IN_DRIVERS = Object.freeze([
         };
       }
       const mergedPath = mergeDirIntoPath(process.env.PATH ?? '', path.dirname(binary));
+      const authReady = !profileDir || authStatus === 'signed_in';
       return {
         binary,
+        binarySource,
+        managedVersion,
         command: binary,
-        args: ['acp'],
+        args,
         environment: allowlistedEnv(process.env, {
           PATH: mergedPath,
           AGY_CLI_DISABLE_AUTO_UPDATE: '1',
+          ...isolatedEnv,
         }),
+        authStatus,
         nativeAcp: true,
-        canExecute: true,
+        canExecute: authReady,
         enabled: true,
         capabilities: {
           ...DEFAULT_CAPABILITIES,
@@ -423,8 +625,16 @@ export const BUILT_IN_DRIVERS = Object.freeze([
       const mergedSource = { ...process.env, ...(profile.environment ?? {}) };
       const basePath = mergedSource.PATH || '';
       const binDir = profile.binary ? path.dirname(profile.binary) : '';
+      const profileDir = profile.profileDir || profile.environment?.GEMINI_HOME || null;
       return allowlistedEnv(mergedSource, {
         ...(binDir ? { PATH: mergeDirIntoPath(basePath, binDir) } : {}),
+        ...(profileDir
+          ? {
+              GEMINI_HOME: profileDir,
+              AGY_ACP_FORCE_FILE_STORAGE: '1',
+              SSH_CONNECTION: mergedSource.SSH_CONNECTION || '127.0.0.1 0 127.0.0.1 0',
+            }
+          : {}),
         AGY_CLI_DISABLE_AUTO_UPDATE: '1',
       });
     },
@@ -434,27 +644,40 @@ export const BUILT_IN_DRIVERS = Object.freeze([
     id: 'opencode',
     name: 'OpenCode',
     vendor: 'OpenCode',
-    async detect() {
+    async detect(instanceOpts = {}) {
+      const profileDir = instanceOpts?.profileDir || null;
+      const authStatus = profileDir
+        ? (existsSync(path.join(profileDir, 'data', 'opencode', 'auth.json')) ? 'signed_in' : 'signed_out')
+        : 'unknown';
+      const xdgEnv = profileDir
+        ? {
+            XDG_CONFIG_HOME: path.join(profileDir, 'config'),
+            XDG_DATA_HOME: path.join(profileDir, 'data'),
+          }
+        : {};
       const binary = await findBinaryInPath('opencode');
       if (!binary) {
         return {
           binary: null,
           command: null,
           args: [],
-          environment: {},
+          environment: xdgEnv,
+          authStatus,
           nativeAcp: false,
           canExecute: false,
           enabled: false,
           capabilities: { ...DEFAULT_CAPABILITIES },
         };
       }
+      const authReady = !profileDir || authStatus === 'signed_in';
       return {
         binary,
         command: binary,
         args: ['acp'],
-        environment: allowlistedEnv(process.env),
+        environment: allowlistedEnv(process.env, xdgEnv),
+        authStatus,
         nativeAcp: true,
-        canExecute: true,
+        canExecute: authReady,
         enabled: true,
         capabilities: {
           ...DEFAULT_CAPABILITIES,
@@ -465,7 +688,14 @@ export const BUILT_IN_DRIVERS = Object.freeze([
       };
     },
     buildLaunchEnv(profile) {
-      return allowlistedEnv(profile.environment ?? process.env);
+      const profileDir = profile.profileDir || null;
+      const xdgEnv = profileDir
+        ? {
+            XDG_CONFIG_HOME: path.join(profileDir, 'config'),
+            XDG_DATA_HOME: path.join(profileDir, 'data'),
+          }
+        : {};
+      return allowlistedEnv(profile.environment ?? process.env, xdgEnv);
     },
   },
 ]);

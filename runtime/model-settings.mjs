@@ -303,7 +303,7 @@ export class ModelSettings {
     }
     const job = (async () => {
       try {
-        const probed = await this.#probeAcp(agent.id, { timeoutMs: 12000 });
+        const probed = await this.#probeAcp(agent.id, { timeoutMs: 45000 });
         const models = Array.isArray(probed?.models) ? probed.models : [];
         const defaultModel = probed?.defaultModel || models[0]?.id || null;
         const configOptions = Array.isArray(probed?.configOptions) ? probed.configOptions : [];

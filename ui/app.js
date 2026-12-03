@@ -44,6 +44,8 @@ let executionMode = localStorage.getItem('super-agent.executionMode') || 'step';
 let agentFilter = 'all';
 const seenEventIds = new Set();
 const liveStreamByTask = new Map();
+const liveTurnByConv = new Map();
+let liveTurnRenderTimer = null;
 
 const STATE_LABELS = {
   CREATED: '已创建',
@@ -1551,13 +1553,21 @@ window.desktop.onWorkspaceChanged(() => {
 
 // ===== Team & Capability Matrix =====
 function displayTeam() {
+  if (!agents.length) {
+    const empty = document.createElement('div');
+    empty.className = 'muted';
+    empty.style.fontSize = '12px';
+    empty.textContent = '尚未添加 ACP Agent（请在 ⚙ 设置 → Agent 手动添加）';
+    el('agents').replaceChildren(empty);
+    return;
+  }
   el('agents').replaceChildren(...agents.map(agent => {
     const row = document.createElement('div');
     row.className = 'member ' + agent.id;
 
     const badge = document.createElement('span');
     badge.className = 'badge';
-    badge.textContent = { codex: '›_', antigravity: '✦', claude: '✳', opencode: '[]' }[agent.id] || '●';
+    badge.textContent = { codex: '›_', antigravity: '✦', claude: '✳', opencode: '[]' }[agent.driverId || agent.id] || '●';
 
     const label = document.createElement('label');
     label.textContent = agent.name;
@@ -1659,12 +1669,18 @@ async function scan() {
   try {
     agents = await window.desktop.listAgents();
     roles = await window.desktop.listRoles();
+    if (currentView === 'settings' && typeof window.desktop.getProviderCliStatus === 'function') {
+      try {
+        agyCliAvailability = await window.desktop.getProviderCliStatus();
+      } catch {}
+    }
   } catch {
     agents = [];
     el('connection').textContent = '检测失败，请重试。';
   } finally {
     displayTeam();
     renderRolesView();
+    renderSettingsAgents();
     displayDrafts();
     void refreshComposerModels();
     el('scan').disabled = false;
@@ -5954,6 +5970,7 @@ function displayPlan(draft, opts = {}) {
     editingMessageId = null;
     inlineEditDrafts.clear();
   }
+  renderLiveConversationTurn(draft);
 
   // Show the unified progress bar when tasks exist, viewing history, or actively running
   const showProgressBar = hasTasks || viewingHistorical || isBusy || isDraftReplying(draft);
@@ -8246,6 +8263,195 @@ function ingestEvent(evt) {
   }
 }
 
+function ensureLiveTurnState(conversationId) {
+  let state = liveTurnByConv.get(conversationId);
+  if (!state) {
+    state = {
+      startedAt: replyingStartedAt.get(conversationId) || Date.now(),
+      stageLabel: '正在连接主 Agent…',
+      action: null,
+      steps: [],
+      thought: '',
+      replyText: '',
+      thoughtOpen: true,
+    };
+    liveTurnByConv.set(conversationId, state);
+  }
+  return state;
+}
+
+function applyLiveStreamEvent(evt) {
+  const state = ensureLiveTurnState(evt.conversationId);
+  if (evt.kind === 'reset') {
+    state.thought = '';
+    state.replyText = '';
+    state.action = null;
+    state.steps = [];
+    state.stageLabel = '正在重新整理响应…';
+    return;
+  }
+  if (evt.kind === 'stage' && typeof evt.label === 'string' && evt.label.trim()) {
+    state.stageLabel = evt.label.trim();
+    return;
+  }
+  if (evt.kind === 'thought' && typeof evt.delta === 'string') {
+    state.thought = (state.thought + evt.delta).slice(-20000);
+    return;
+  }
+  if (evt.kind === 'tool') {
+    const label = String(evt.toolName || 'tool');
+    const stepId = evt.toolCallId || label;
+    const status = evt.phase === 'started' ? 'active' : evt.phase === 'failed' ? 'failed' : 'done';
+    const existing = state.steps.find(s => s.id === stepId);
+    if (existing) {
+      existing.status = status;
+      existing.label = label;
+    } else {
+      state.steps.push({ id: stepId, label, status });
+      if (state.steps.length > 8) state.steps = state.steps.slice(-8);
+    }
+    return;
+  }
+  if (evt.kind === 'plan' && Array.isArray(evt.entries)) {
+    state.steps = evt.entries.slice(0, 8).map((entry, idx) => ({
+      id: `plan-${idx}`,
+      label: String(entry.content || ''),
+      status: entry.status === 'completed' ? 'done' : entry.status === 'in_progress' ? 'active' : 'pending',
+    }));
+    return;
+  }
+  if (evt.kind === 'reply') {
+    if (typeof evt.text === 'string') state.replyText = evt.text;
+    if (evt.action) state.action = evt.action;
+    return;
+  }
+  if (evt.kind === 'reply_delta' && typeof evt.delta === 'string') {
+    state.replyText = (state.replyText + evt.delta).slice(-60000);
+  }
+}
+
+function scheduleLiveTurnRender() {
+  if (liveTurnRenderTimer) return;
+  liveTurnRenderTimer = setTimeout(() => {
+    liveTurnRenderTimer = null;
+    const cur = currentDraft();
+    if (cur) renderLiveConversationTurn(cur);
+  }, 50);
+}
+
+function renderLiveConversationTurn(draft) {
+  const box = el('conversation-live-turn');
+  if (!box) return;
+  if (!draft) {
+    box.classList.add('hidden');
+    box.replaceChildren();
+    return;
+  }
+
+  const state = liveTurnByConv.get(draft.id);
+  const replying = isDraftReplying(draft);
+  if (!state && !replying) {
+    box.classList.add('hidden');
+    box.replaceChildren();
+    return;
+  }
+
+  const effective = state || ensureLiveTurnState(draft.id);
+  const scroller = el('timeline-scroll');
+  const wasNearBottom = Boolean(
+    scroller && (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120),
+  );
+
+  const prevThought = box.querySelector('.live-thought-box');
+  if (prevThought) {
+    effective.thoughtOpen = prevThought.open;
+  }
+
+  const nodes = [];
+  const head = document.createElement('div');
+  head.className = 'live-turn-head';
+  const dot = document.createElement('span');
+  dot.className = 'live-turn-dot';
+  dot.setAttribute('aria-hidden', 'true');
+  const stage = document.createElement('span');
+  stage.className = 'live-turn-stage';
+  stage.textContent = effective.stageLabel || '正在思考…';
+  const elapsed = document.createElement('span');
+  elapsed.className = 'live-turn-elapsed';
+  const startedIso = new Date(effective.startedAt || Date.now()).toISOString();
+  elapsed.dataset.elapsedStart = startedIso;
+  elapsed.textContent = formatElapsed(startedIso, null);
+  head.append(dot, stage, elapsed);
+  nodes.push(head);
+
+  if (effective.steps.length > 0) {
+    const stepsRow = document.createElement('div');
+    stepsRow.className = 'live-turn-steps';
+    for (const s of effective.steps) {
+      const chip = document.createElement('span');
+      chip.className = `live-step-chip ${s.status || ''}`.trim();
+      const icon = s.status === 'done' ? '✓ ' : s.status === 'failed' ? '× ' : s.status === 'active' ? '⋯ ' : '';
+      chip.textContent = `${icon}${s.label}`;
+      stepsRow.append(chip);
+    }
+    nodes.push(stepsRow);
+  }
+
+  if (effective.thought) {
+    const details = document.createElement('details');
+    details.className = 'live-thought-box';
+    details.open = effective.thoughtOpen !== false;
+    details.ontoggle = () => { effective.thoughtOpen = details.open; };
+    const summary = document.createElement('summary');
+    summary.textContent = '思考过程';
+    const pre = document.createElement('pre');
+    pre.className = 'live-thought-body';
+    pre.textContent = effective.thought;
+    details.append(summary, pre);
+    nodes.push(details);
+  }
+
+  const body = document.createElement('div');
+  body.className = 'live-turn-body assistant-body markdown-body';
+  if (effective.replyText) {
+    if (typeof window.renderSafeMarkdown === 'function') {
+      body.append(window.renderSafeMarkdown(effective.replyText));
+    } else {
+      body.textContent = effective.replyText;
+    }
+    const cursor = document.createElement('span');
+    cursor.className = 'live-stream-cursor';
+    cursor.setAttribute('aria-hidden', 'true');
+    body.append(cursor);
+  } else if (effective.action === 'create_plan' || effective.action === 'add_tasks') {
+    const ph = document.createElement('span');
+    ph.className = 'live-turn-placeholder';
+    ph.textContent = '正在生成子任务执行计划…';
+    const cursor = document.createElement('span');
+    cursor.className = 'live-stream-cursor';
+    cursor.setAttribute('aria-hidden', 'true');
+    body.append(ph, cursor);
+  }
+  if (body.childNodes.length) {
+    nodes.push(body);
+  }
+
+  box.replaceChildren(...nodes);
+  box.classList.remove('hidden');
+
+  if (effective.thought) {
+    const pre = box.querySelector('.live-thought-body');
+    if (pre) pre.scrollTop = pre.scrollHeight;
+  }
+  if (wasNearBottom && scroller) {
+    requestAnimationFrame(() => {
+      if (currentView === 'workspace' && active === draft.id) {
+        scroller.scrollTop = scroller.scrollHeight;
+      }
+    });
+  }
+}
+
 // Smooth 1-second live elapsed timer tick for all running agents & busy supervisor banner
 setInterval(() => {
   for (const node of document.querySelectorAll('[data-elapsed-start]')) {
@@ -8552,13 +8758,73 @@ window.desktop.onRuntimeEvent(evt => {
     return;
   }
 
+  if (evt.type === 'conversation.stream' && evt.conversationId) {
+    applyLiveStreamEvent(evt);
+    if (currentDraft()?.id === evt.conversationId) {
+      scheduleLiveTurnRender();
+    }
+    return;
+  }
+
+  if (evt.type === 'provider.auth_flow' && evt.payload?.instanceId) {
+    const flow = evt.payload;
+    if (flow.phase === 'cancelled') {
+      agentAuthFlows.delete(flow.instanceId);
+      agentAuthDraftCodes.delete(flow.instanceId);
+    } else if (flow.phase === 'succeeded') {
+      agentAuthFlows.delete(flow.instanceId);
+      agentAuthDraftCodes.delete(flow.instanceId);
+      const labelNote = flow.accountLabel ? `（${flow.accountLabel}）` : '';
+      showSettingsToast(`✓ ${flow.name || flow.instanceId} 登录成功${labelNote}`);
+      if (el('settings-agent-probe')) {
+        el('settings-agent-probe').textContent = `✓ ${flow.name || flow.instanceId} 已登录${labelNote}，正在刷新模型列表…`;
+      }
+      void scan();
+    } else {
+      agentAuthFlows.set(flow.instanceId, flow);
+    }
+    renderSettingsAgents();
+    return;
+  }
+
+  if (evt.type === 'provider.install' && evt.payload) {
+    agyCliInstallState = evt.payload;
+    renderAgyCliBanner();
+    if (evt.payload.phase === 'installed') {
+      showSettingsToast(`✓ agy CLI v${evt.payload.installedVersion || ''} 安装完成`);
+      if (el('settings-agent-probe')) {
+        el('settings-agent-probe').textContent = evt.payload.message || '✓ agy CLI 安装完成';
+      }
+      void refreshAgyCliStatus().then(() => scan());
+    } else if (evt.payload.phase === 'failed') {
+      if (el('settings-agent-probe')) {
+        el('settings-agent-probe').textContent = evt.payload.message || 'agy CLI 安装失败';
+      }
+      renderSettingsAgents();
+    }
+    return;
+  }
+
+  if (evt.type === 'provider.updated') {
+    void scan().then(() => {
+      const noteEl = el('settings-agent-probe');
+      if (evt.probed && noteEl && noteEl.textContent.includes('正在刷新模型列表')) {
+        const labelNote = evt.accountLabel ? `（${evt.accountLabel}）` : '';
+        noteEl.textContent = `✓ 已登录${labelNote}，模型列表与 ACP 握手已就绪`;
+      }
+    });
+    return;
+  }
+
   if (evt.type === 'conversation.replying' && evt.conversationId) {
     if (evt.replying) {
       replyingConversations.add(evt.conversationId);
       if (!replyingStartedAt.has(evt.conversationId)) replyingStartedAt.set(evt.conversationId, Date.now());
+      ensureLiveTurnState(evt.conversationId);
     } else {
       replyingConversations.delete(evt.conversationId);
       replyingStartedAt.delete(evt.conversationId);
+      liveTurnByConv.delete(evt.conversationId);
     }
     const targetDraft = drafts.find(d => d.id === evt.conversationId);
     if (targetDraft) {
@@ -8798,6 +9064,13 @@ function renderComposerModelSelect(catalog) {
     const chosenModel = activeGroup.models.some(m => m.id === catalog?.activeModel)
       ? catalog.activeModel
       : (activeGroup.rememberedModel || activeGroup.models[0]?.id || '');
+    if (
+      activeGroup.provider === 'acp'
+      && !activeGroup.models.some(m => m.id === catalog?.activeModel)
+      && chosenModel.includes('/')
+    ) {
+      needsAutoPersist = true;
+    }
     renderLinkedModelsForGroup(activeGroup, chosenModel);
     renderLinkedAcpOptions(activeGroup);
     if (needsAutoPersist && chosenModel) {
@@ -8957,13 +9230,17 @@ function switchSettingsSection(section) {
   }
   if (targetSec) runSubtleFadeIn(targetSec, 100);
   if (section === 'models') void loadProviderModels();
-  if (section === 'agents') renderSettingsAgents();
+  if (section === 'agents') {
+    void refreshAgyCliStatus();
+    renderSettingsAgents();
+  }
   if (section === 'plugins') {
     renderSettingsPlugins();
     void refreshPlugins();
   }
   if (section === 'security') {
     void loadRuntimeMeta();
+    void loadComplianceStatus();
     void loadDiagnosticLogs();
   }
 }
@@ -8988,6 +9265,7 @@ function renderInspectorPolicySummary() {
     ['自动重试 / 修复', `最多 ${appSettings.maxRetriesPerTask} 次 / ${appSettings.maxRepairRounds} 轮`],
     ['默认执行模式', appSettings.defaultTaskMode === 'workspace-write' ? '隔离 Worktree' : '只读'],
     ['Git 自动推送', '禁止（需人工合并审批）'],
+    ['ACP 合规保护', `单账号并发 ${appSettings.acpMaxConcurrencyPerAgent ?? 1} · ≤${appSettings.acpMaxRequestsPerHour ?? 30}次/时 · 熔断 ${appSettings.acpCooldownOnRateLimitMin ?? 15}m`],
   ];
   kv.replaceChildren();
   for (const [k, v] of rows) {
@@ -9031,6 +9309,10 @@ function renderSettingsPanel() {
 
   el('set-approval-ttl').value = String(appSettings.approvalTtlMin);
   el('set-cancel-grace').value = String(appSettings.cancelGraceSec);
+  if (el('set-acp-max-concurrency')) el('set-acp-max-concurrency').value = String(appSettings.acpMaxConcurrencyPerAgent ?? 1);
+  if (el('set-acp-min-interval')) el('set-acp-min-interval').value = String(appSettings.acpMinIntervalSec ?? 3);
+  if (el('set-acp-max-rph')) el('set-acp-max-rph').value = String(appSettings.acpMaxRequestsPerHour ?? 30);
+  if (el('set-acp-cooldown-min')) el('set-acp-cooldown-min').value = String(appSettings.acpCooldownOnRateLimitMin ?? 15);
   renderInspectorPolicySummary();
   renderRecentProjects();
 }
@@ -9077,6 +9359,18 @@ el('set-require-merge-approval').onchange = e => void updateAppSettings({ requir
 el('set-preserve-failed').onchange = e => void updateAppSettings({ preserveFailedWorktree: e.target.checked });
 el('set-approval-ttl').onchange = e => void updateAppSettings({ approvalTtlMin: Number(e.target.value) });
 el('set-cancel-grace').onchange = e => void updateAppSettings({ cancelGraceSec: Number(e.target.value) });
+if (el('set-acp-max-concurrency')) {
+  el('set-acp-max-concurrency').onchange = e => void updateAppSettings({ acpMaxConcurrencyPerAgent: Number(e.target.value) });
+}
+if (el('set-acp-min-interval')) {
+  el('set-acp-min-interval').onchange = e => void updateAppSettings({ acpMinIntervalSec: Number(e.target.value) });
+}
+if (el('set-acp-max-rph')) {
+  el('set-acp-max-rph').onchange = e => void updateAppSettings({ acpMaxRequestsPerHour: Number(e.target.value) });
+}
+if (el('set-acp-cooldown-min')) {
+  el('set-acp-cooldown-min').onchange = e => void updateAppSettings({ acpCooldownOnRateLimitMin: Number(e.target.value) });
+}
 
 el('settings-reset').onclick = async () => {
   try {
@@ -9228,7 +9522,7 @@ function syncSettingsModelForm(settings, statusText) {
       ? '✓ Keychain 已存'
       : info.source === 'env'
       ? '✓ 环境变量'
-      : (id === 'acp' ? '未检测到 CLI' : '未配置 Key');
+      : (id === 'acp' ? '未手动添加' : '未配置 Key');
     opt.textContent = `${meta.label}（${badge}）`;
     if (isReadyProvider) readyGroup.append(opt);
     else unconfiguredGroup.append(opt);
@@ -9342,6 +9636,62 @@ async function loadRuntimeMeta() {
   } catch {}
 }
 
+function renderComplianceStatus(snapshot) {
+  const wrap = el('acp-compliance-status');
+  if (!wrap) return;
+  const list = Array.isArray(snapshot?.agents) ? snapshot.agents : [];
+  if (!list.length) {
+    const empty = document.createElement('dl');
+    empty.className = 'meta-cell';
+    const dt = document.createElement('dt');
+    dt.textContent = 'ACP 合规监控';
+    const dd = document.createElement('dd');
+    dd.textContent = '尚无本轮 ACP 调用记录（所有入口均已受全球合规护栏保护）';
+    empty.append(dt, dd);
+    wrap.replaceChildren(empty);
+    return;
+  }
+  wrap.replaceChildren(...list.map(item => {
+    const dl = document.createElement('dl');
+    dl.className = 'meta-cell';
+    const dt = document.createElement('dt');
+    dt.textContent = item.agentId;
+    const dd = document.createElement('dd');
+    if (item.circuitOpen) {
+      const mins = Math.ceil((item.circuitRemainingSec || 0) / 60);
+      dd.textContent = `已熔断（剩 ${mins} 分钟 / ${item.circuitRemainingSec}s）：${item.circuitReason || '风控保护'}`;
+    } else {
+      dd.textContent = `活跃 ${item.active} · 近 1 小时 ${item.requestsLastHour}/${item.hourlyLimit} 次 · 正常`;
+    }
+    dl.append(dt, dd);
+    return dl;
+  }));
+}
+
+async function loadComplianceStatus() {
+  if (typeof window.desktop.getComplianceStatus !== 'function') return;
+  try {
+    const snapshot = await window.desktop.getComplianceStatus();
+    renderComplianceStatus(snapshot);
+  } catch {}
+}
+
+if (el('refresh-compliance')) {
+  el('refresh-compliance').onclick = () => void loadComplianceStatus();
+}
+if (el('reset-compliance-circuit')) {
+  el('reset-compliance-circuit').onclick = async () => {
+    if (typeof window.desktop.resetComplianceCircuit !== 'function') return;
+    try {
+      const snapshot = await window.desktop.resetComplianceCircuit(null);
+      renderComplianceStatus(snapshot);
+      showSettingsToast('✓ 已解除熔断状态');
+    } catch {
+      showSettingsToast('解除熔断失败');
+    }
+  };
+}
+
 async function loadDiagnosticLogs() {
   const viewer = el('logs-viewer');
   if (!viewer) return;
@@ -9382,9 +9732,368 @@ if (acpPresetSelect) {
   };
 }
 
+function syncBuiltInAcpSelect() {
+  const sel = el('builtin-acp-select');
+  if (!sel) return;
+  const countsByDriver = new Map();
+  for (const a of agents) {
+    const key = a.driverKind || a.id;
+    countsByDriver.set(key, (countsByDriver.get(key) || 0) + 1);
+  }
+  const baseMeta = {
+    antigravity: { driverKind: 'antigravity-acp', label: 'Antigravity (agy acp)' },
+    codex: { driverKind: 'codex-acp', label: 'Codex (codex-acp)' },
+    claude: { driverKind: 'claude-acp', label: 'Claude Code' },
+    opencode: { driverKind: 'opencode-acp', label: 'OpenCode' },
+  };
+  for (const opt of sel.options) {
+    if (!opt.value) continue;
+    const meta = baseMeta[opt.value] || { driverKind: opt.value, label: opt.value };
+    const count = countsByDriver.get(meta.driverKind) || 0;
+    opt.disabled = false;
+    opt.textContent = count > 0 ? `${meta.label} · 已添 ${count} 个` : meta.label;
+  }
+}
+
+const agentAuthFlows = new Map();
+const agentAuthDraftCodes = new Map();
+const cliCommandHintByAgent = new Map();
+let agyCliInstallState = null;
+let agyCliAvailability = null;
+
+async function refreshAgyCliStatus() {
+  if (typeof window.desktop.getProviderCliStatus !== 'function') return;
+  try {
+    agyCliAvailability = await window.desktop.getProviderCliStatus();
+    if (agyCliAvailability?.phase && agyCliAvailability.phase !== 'idle') {
+      agyCliInstallState = agyCliAvailability;
+    }
+  } catch {
+    agyCliAvailability = null;
+  }
+  renderAgyCliBanner();
+  renderSettingsAgents();
+}
+
+async function triggerInstallAgyCli() {
+  if (typeof window.desktop.installProviderCli !== 'function') return;
+  agyCliInstallState = {
+    phase: 'fetching_manifest',
+    percent: 0,
+    message: '正在启动 agy CLI 一键安装…',
+  };
+  renderAgyCliBanner();
+  renderSettingsAgents();
+  if (el('settings-agent-probe')) {
+    el('settings-agent-probe').textContent = '正在准备下载 Google 官方 agy CLI…';
+  }
+  try {
+    const res = await window.desktop.installProviderCli('antigravity');
+    agyCliInstallState = res;
+    if (res?.phase === 'installed') {
+      showSettingsToast(`✓ agy CLI v${res.installedVersion || ''} 安装完成`);
+      await refreshAgyCliStatus();
+      await scan();
+    } else if (res?.phase === 'failed') {
+      el('settings-agent-probe').textContent = res.message || '安装失败';
+    }
+  } catch (err) {
+    agyCliInstallState = {
+      phase: 'failed',
+      message: `安装失败：${err?.message || '未知错误'}`,
+      error: err?.message || '未知错误',
+    };
+    if (el('settings-agent-probe')) {
+      el('settings-agent-probe').textContent = agyCliInstallState.message;
+    }
+  } finally {
+    renderAgyCliBanner();
+    renderSettingsAgents();
+  }
+}
+
+function renderAgyCliBanner() {
+  const banner = el('agy-cli-banner');
+  if (!banner) return;
+  const st = agyCliInstallState;
+  const isRunning = st && ['fetching_manifest', 'downloading', 'verifying', 'extracting'].includes(st.phase);
+  const hasAgyBinary = Boolean(
+    agyCliAvailability?.systemBinary ||
+    agyCliAvailability?.managed?.binaryPath ||
+    agents.some(a => a.driverKind === 'antigravity-acp' && a.binary),
+  );
+  const missingCli = (agyCliAvailability && !hasAgyBinary) || agents.some(a => a.driverKind === 'antigravity-acp' && !a.binary);
+
+  if (!isRunning && !missingCli && st?.phase !== 'failed') {
+    banner.classList.add('hidden');
+    banner.replaceChildren();
+    return;
+  }
+
+  banner.classList.remove('hidden');
+  const top = document.createElement('div');
+  top.className = 'cli-install-banner-top';
+
+  const info = document.createElement('div');
+  const title = document.createElement('strong');
+  title.textContent = isRunning
+    ? '正在安装 Google Antigravity CLI (agy)'
+    : st?.phase === 'failed'
+      ? 'agy CLI 安装未完成'
+      : '本机尚未安装 agy CLI';
+  const desc = document.createElement('div');
+  desc.className = 'muted';
+  desc.style.marginTop = '3px';
+  desc.textContent = isRunning
+    ? (st.message || '正在下载并校验官方安装包…')
+    : st?.phase === 'failed'
+      ? (st.message || st.error || '下载或校验失败，请重试。')
+      : '使用 agy acp 需先安装 Google 官方 CLI；点击右侧即可直接下载、校验 SHA-512 并安装，无需手动操作终端。';
+  info.append(title, desc);
+
+  const actions = document.createElement('div');
+  actions.className = 'btn-row';
+  if (isRunning) {
+    const pill = document.createElement('span');
+    pill.className = 'pill info';
+    pill.textContent = typeof st.percent === 'number' && st.percent > 0 ? `${st.percent}%` : '安装中…';
+    actions.append(pill);
+    if (typeof window.desktop.cancelProviderCliInstall === 'function') {
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'btn-secondary small';
+      cancelBtn.textContent = '取消安装';
+      cancelBtn.onclick = async () => {
+        cancelBtn.disabled = true;
+        try { await window.desktop.cancelProviderCliInstall(); } catch {}
+      };
+      actions.append(cancelBtn);
+    }
+  } else if (typeof window.desktop.installProviderCli === 'function') {
+    const installBtn = document.createElement('button');
+    installBtn.type = 'button';
+    installBtn.className = 'btn-primary small';
+    installBtn.textContent = st?.phase === 'failed' ? '重试安装 agy CLI' : '一键安装 agy CLI';
+    installBtn.onclick = () => void triggerInstallAgyCli();
+    actions.append(installBtn);
+  }
+
+  top.append(info, actions);
+  const children = [top];
+
+  if (isRunning) {
+    const bar = document.createElement('div');
+    bar.className = 'cli-install-bar';
+    const fill = document.createElement('div');
+    fill.className = 'cli-install-progress';
+    fill.style.width = `${Math.max(4, Math.min(100, Number(st.percent) || 8))}%`;
+    bar.append(fill);
+    children.push(bar);
+  }
+
+  banner.replaceChildren(...children);
+}
+
+function buildAgentAuthPanel(agent, flow) {
+  const panel = document.createElement('div');
+  panel.className = 'agent-auth-panel' + (flow.phase === 'failed' ? ' is-error' : '');
+
+  const status = document.createElement('div');
+  status.className = 'agent-auth-status';
+  status.textContent = flow.phase === 'failed'
+    ? (flow.error || flow.message || '登录失败，请重试。')
+    : (flow.message || '正在处理 Google 授权…');
+  panel.append(status);
+
+  if (flow.phase === 'awaiting_code' && flow.authorizationUrl) {
+    const urlRow = document.createElement('div');
+    urlRow.className = 'agent-auth-url-row';
+
+    if (typeof window.desktop.openExternalAuthUrl === 'function') {
+      const openBtn = document.createElement('button');
+      openBtn.type = 'button';
+      openBtn.className = 'btn-secondary small';
+      openBtn.textContent = '打开 Google 登录页';
+      openBtn.onclick = async () => {
+        try {
+          await window.desktop.openExternalAuthUrl(flow.authorizationUrl);
+        } catch (err) {
+          el('settings-agent-probe').textContent = `无法打开登录链接：${err?.message || '未知错误'}`;
+        }
+      };
+      urlRow.append(openBtn);
+    }
+
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'btn-secondary small';
+    copyBtn.textContent = '复制登录链接';
+    copyBtn.onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(flow.authorizationUrl);
+        copyBtn.textContent = '✓ 已复制';
+        setTimeout(() => { copyBtn.textContent = '复制登录链接'; }, 1400);
+      } catch {}
+    };
+    urlRow.append(copyBtn);
+
+    const urlText = document.createElement('span');
+    urlText.className = 'agent-auth-url-text';
+    urlText.title = flow.authorizationUrl;
+    urlText.textContent = flow.authorizationUrl;
+    urlRow.append(urlText);
+    panel.append(urlRow);
+
+    const codeRow = document.createElement('div');
+    codeRow.className = 'agent-auth-code-row';
+
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'setting-control agent-auth-code-input';
+    input.dataset.authCodeInstance = agent.id;
+    input.placeholder = '粘贴授权码或完整回调链接（https://antigravity.google/oauth-callback?...）';
+    input.value = agentAuthDraftCodes.get(agent.id) || '';
+    input.oninput = () => {
+      agentAuthDraftCodes.set(agent.id, input.value);
+    };
+
+    const submitBtn = document.createElement('button');
+    submitBtn.type = 'button';
+    submitBtn.className = 'btn-primary small';
+    submitBtn.textContent = '提交授权码';
+
+    const submitAction = async () => {
+      const code = input.value.trim();
+      if (!code) {
+        el('settings-agent-probe').textContent = '请先粘贴 Google 页面显示的授权码或完整回调链接。';
+        input.focus();
+        return;
+      }
+      submitBtn.disabled = true;
+      input.disabled = true;
+      try {
+        const nextFlow = await window.desktop.submitAgentLoginCode(agent.id, code);
+        agentAuthFlows.set(agent.id, nextFlow);
+        renderSettingsAgents();
+      } catch (err) {
+        submitBtn.disabled = false;
+        input.disabled = false;
+        el('settings-agent-probe').textContent = `提交失败：${err?.message || '未知错误'}`;
+      }
+    };
+
+    submitBtn.onclick = () => void submitAction();
+    input.onkeydown = e => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        void submitAction();
+      }
+    };
+
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'btn-secondary small';
+    cancelBtn.textContent = '取消';
+    cancelBtn.onclick = async () => {
+      try { await window.desktop.cancelAgentLogin(agent.id); } catch {}
+      agentAuthFlows.delete(agent.id);
+      agentAuthDraftCodes.delete(agent.id);
+      renderSettingsAgents();
+    };
+
+    codeRow.append(input, submitBtn, cancelBtn);
+    panel.append(codeRow);
+  } else if (flow.phase === 'starting' || flow.phase === 'verifying') {
+    const row = document.createElement('div');
+    row.className = 'btn-row';
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'btn-secondary small';
+    cancelBtn.textContent = '取消登录';
+    cancelBtn.onclick = async () => {
+      try { await window.desktop.cancelAgentLogin(agent.id); } catch {}
+      agentAuthFlows.delete(agent.id);
+      agentAuthDraftCodes.delete(agent.id);
+      renderSettingsAgents();
+    };
+    row.append(cancelBtn);
+    panel.append(row);
+  } else if (flow.phase === 'failed') {
+    const row = document.createElement('div');
+    row.className = 'btn-row';
+    const retryBtn = document.createElement('button');
+    retryBtn.type = 'button';
+    retryBtn.className = 'btn-primary small';
+    retryBtn.textContent = '重新登录';
+    retryBtn.onclick = () => void beginInAppAgentLogin(agent);
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'btn-secondary small';
+    closeBtn.textContent = '关闭';
+    closeBtn.onclick = () => {
+      agentAuthFlows.delete(agent.id);
+      agentAuthDraftCodes.delete(agent.id);
+      renderSettingsAgents();
+    };
+    row.append(retryBtn, closeBtn);
+    panel.append(row);
+  }
+
+  return panel;
+}
+
+async function beginInAppAgentLogin(agent) {
+  if (typeof window.desktop.startAgentLogin !== 'function') return;
+  agentAuthDraftCodes.delete(agent.id);
+  agentAuthFlows.set(agent.id, {
+    instanceId: agent.id,
+    name: agent.name,
+    phase: 'starting',
+    authorizationUrl: null,
+    message: '正在启动 Google 登录流程并获取授权链接…',
+    error: null,
+  });
+  renderSettingsAgents();
+  try {
+    const flow = await window.desktop.startAgentLogin(agent.id);
+    if (flow) agentAuthFlows.set(agent.id, flow);
+    renderSettingsAgents();
+  } catch (err) {
+    agentAuthFlows.set(agent.id, {
+      instanceId: agent.id,
+      name: agent.name,
+      phase: 'failed',
+      message: err?.message || '启动登录失败',
+      error: err?.message || '启动登录失败',
+    });
+    renderSettingsAgents();
+  }
+}
+
 function renderSettingsAgents() {
+  syncBuiltInAcpSelect();
+  renderAgyCliBanner();
   const list = el('settings-agents-list');
   if (!list) return;
+
+  const focusedEl = document.activeElement;
+  const focusedAuthId = focusedEl?.dataset?.authCodeInstance || null;
+  const focusedSelStart = focusedAuthId ? focusedEl.selectionStart : null;
+  const focusedSelEnd = focusedAuthId ? focusedEl.selectionEnd : null;
+
+  if (!agents.length) {
+    const emptyCard = document.createElement('div');
+    emptyCard.className = 'matrix-card';
+    const title = document.createElement('strong');
+    title.textContent = '尚未添加任何 ACP Agent';
+    const desc = document.createElement('div');
+    desc.className = 'muted';
+    desc.style.marginTop = '4px';
+    desc.textContent = '默认不自动启用或探测本地 ACP。请在上方选择驱动模板（如 Antigravity）并可多次添加多个独立登录实例，或点击「＋ 自定义命令」注册。';
+    emptyCard.append(title, desc);
+    list.replaceChildren(emptyCard);
+    return;
+  }
   list.replaceChildren(...agents.map(agent => {
     const card = document.createElement('div');
     card.className = 'matrix-card';
@@ -9397,22 +10106,35 @@ function renderSettingsAgents() {
     driverBadge.className = 'mono-tag';
     driverBadge.style.marginLeft = '6px';
     driverBadge.textContent = agent.driverKind || 'acp';
+    const idBadge = document.createElement('span');
+    idBadge.className = 'mono-tag';
+    idBadge.style.marginLeft = '4px';
+    idBadge.textContent = agent.id;
     const headRow = document.createElement('div');
-    headRow.append(strong, driverBadge);
+    headRow.append(strong, driverBadge, idBadge);
 
     const sub = document.createElement('div');
     sub.className = 'muted';
     const cmdInfo = agent.binary
-      ? `${agent.binary}${agent.args?.length ? ' ' + agent.args.join(' ') : ''}`
-      : (agent.isCustom ? `命令不可执行：${agent.command}` : '未检测到本机 CLI');
+      ? `${agent.binary}${agent.binarySource === 'managed' && agent.managedVersion ? ` (托管 v${agent.managedVersion})` : ''}${agent.args?.length ? ' ' + agent.args.join(' ') : ''}`
+      : (agent.isCustom ? `命令不可执行：${agent.command}` : '未安装 CLI');
+    const profileNote = agent.profileIsolation === 'isolated' && agent.profileDir
+      ? ` · 独立目录 (${agent.profileDir})`
+      : ' · 默认目录';
+    const accountNote = agent.authStatus === 'signed_in' && agent.accountLabel
+      ? ` · 账号：${agent.accountLabel}`
+      : '';
     const probeNote = agent.protocolVersion
       ? ` · 已握手 ACP v${agent.protocolVersion}${agent.agentInfo?.name ? ` (${agent.agentInfo.name})` : ''}`
       : '';
-    sub.textContent = cmdInfo + probeNote;
+    sub.textContent = cmdInfo + profileNote + accountNote + probeNote;
     info.append(headRow, sub);
 
     const right = document.createElement('div');
     right.className = 'btn-row';
+    const isIsolated = agent.profileIsolation === 'isolated';
+    const needsAuthFirst = isIsolated && agent.authStatus !== 'signed_in';
+
     if (agent.canExecute && Array.isArray(agent.availableModels) && agent.availableModels.length > 0) {
       const modelSel = document.createElement('select');
       modelSel.className = 'setting-control compact-select';
@@ -9439,7 +10161,19 @@ function renderSettingsAgents() {
       };
       right.append(modelSel);
     }
-    if (agent.nativeAcp && agent.binary) {
+
+    if (!agent.binary && agent.driverKind === 'antigravity-acp' && typeof window.desktop.installProviderCli === 'function') {
+      const installRunning = agyCliInstallState && ['fetching_manifest', 'downloading', 'verifying', 'extracting'].includes(agyCliInstallState.phase);
+      const installBtn = document.createElement('button');
+      installBtn.type = 'button';
+      installBtn.className = 'btn-primary small';
+      installBtn.disabled = Boolean(installRunning);
+      installBtn.textContent = installRunning ? '正在安装 agy CLI…' : '一键安装 agy CLI';
+      installBtn.onclick = () => void triggerInstallAgyCli();
+      right.append(installBtn);
+    }
+
+    if (agent.nativeAcp && agent.binary && !needsAuthFirst) {
       const toggleLabel = document.createElement('label');
       toggleLabel.className = 'switch';
       toggleLabel.title = agent.canExecute ? '点击禁用此 Agent 参与编排' : '点击启用此 Agent 参与编排';
@@ -9463,7 +10197,37 @@ function renderSettingsAgents() {
       toggleLabel.append(toggleInput, slider);
       right.append(toggleLabel);
     }
-    if (agent.nativeAcp) {
+
+    if (agent.supportsLogin && agent.binary) {
+      const activeFlow = agentAuthFlows.get(agent.id);
+      const inFlight = activeFlow && ['starting', 'awaiting_code', 'verifying'].includes(activeFlow.phase);
+      if (agent.authStatus !== 'signed_in') {
+        const loginBtn = document.createElement('button');
+        loginBtn.type = 'button';
+        loginBtn.className = 'btn-primary small';
+        loginBtn.disabled = Boolean(inFlight);
+        loginBtn.textContent = inFlight ? '登录中…' : '登录账号';
+        loginBtn.onclick = async () => {
+          if (agent.loginMode === 'in_app_oauth') {
+            await beginInAppAgentLogin(agent);
+            return;
+          }
+          loginBtn.disabled = true;
+          try {
+            const res = await window.desktop.loginAgent(agent.id);
+            cliCommandHintByAgent.set(agent.id, res?.displayCommand || '');
+            renderSettingsAgents();
+          } catch (err) {
+            el('settings-agent-probe').textContent = `获取登录命令失败：${err?.message || '未知错误'}`;
+          } finally {
+            loginBtn.disabled = false;
+          }
+        };
+        right.append(loginBtn);
+      }
+    }
+
+    if (agent.nativeAcp && agent.binary && !needsAuthFirst) {
       const probeBtn = document.createElement('button');
       probeBtn.type = 'button';
       probeBtn.className = 'btn-secondary small';
@@ -9485,27 +10249,72 @@ function renderSettingsAgents() {
       };
       right.append(probeBtn);
     }
-    if (agent.isCustom) {
+
+    if (isIsolated && agent.authStatus === 'signed_in' && typeof window.desktop.logoutAgent === 'function') {
+      const logoutBtn = document.createElement('button');
+      logoutBtn.type = 'button';
+      logoutBtn.className = 'btn-secondary small';
+      logoutBtn.textContent = '退出登录';
+      logoutBtn.title = '仅清除当前独立实例的登录凭据，不影响其他账号';
+      logoutBtn.onclick = async () => {
+        logoutBtn.disabled = true;
+        try {
+          await window.desktop.logoutAgent(agent.id);
+          agentAuthFlows.delete(agent.id);
+          agentAuthDraftCodes.delete(agent.id);
+          el('settings-agent-probe').textContent = `✓ 已退出 ${agent.name} 的独立账号登录，其他实例不受影响`;
+          showSettingsToast(`✓ 已退出 ${agent.name}`);
+          await scan();
+        } catch (err) {
+          el('settings-agent-probe').textContent = `退出登录失败：${err?.message || '未知错误'}`;
+        } finally {
+          logoutBtn.disabled = false;
+        }
+      };
+      right.append(logoutBtn);
+    }
+    {
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
       delBtn.className = 'btn-danger-ghost small';
-      delBtn.textContent = '删除';
+      delBtn.textContent = '移除';
       delBtn.onclick = async () => {
         delBtn.disabled = true;
         try {
           await window.desktop.deleteCustomAgent(agent.id);
-          showSettingsToast('✓ 已删除自定义 Agent');
+          agentAuthFlows.delete(agent.id);
+          agentAuthDraftCodes.delete(agent.id);
+          cliCommandHintByAgent.delete(agent.id);
+          showSettingsToast(`✓ 已移除 ${agent.name}`);
           await scan();
         } catch {
-          el('settings-agent-probe').textContent = '删除失败';
+          el('settings-agent-probe').textContent = '移除失败';
         }
       };
       right.append(delBtn);
     }
-    const pill = document.createElement('span');
-    pill.className = 'pill ' + (agent.canExecute ? 'success' : agent.nativeAcp ? 'info' : '');
-    pill.textContent = agent.canExecute ? '可执行' : agent.nativeAcp ? '仅握手' : '未启用';
-    right.append(pill);
+
+    if (!agent.binary) {
+      const cliPill = document.createElement('span');
+      cliPill.className = 'pill warn';
+      cliPill.textContent = '未安装 CLI';
+      right.append(cliPill);
+    } else if (isIsolated) {
+      const authPill = document.createElement('span');
+      const signedIn = agent.authStatus === 'signed_in';
+      authPill.className = 'pill ' + (signedIn ? 'success' : '');
+      authPill.textContent = signedIn
+        ? (agent.accountLabel ? `✓ 已登录 · ${agent.accountLabel}` : '✓ 已登录')
+        : '未登录';
+      right.append(authPill);
+    }
+
+    if (agent.binary && !needsAuthFirst) {
+      const pill = document.createElement('span');
+      pill.className = 'pill ' + (agent.canExecute ? 'success' : agent.nativeAcp ? 'info' : '');
+      pill.textContent = agent.canExecute ? '可执行' : agent.nativeAcp ? '仅握手' : '未启用';
+      right.append(pill);
+    }
     top.append(info, right);
 
     const capsRow = document.createElement('div');
@@ -9519,9 +10328,94 @@ function renderSettingsAgents() {
     }
 
     card.append(top);
+    const activeFlow = agentAuthFlows.get(agent.id);
+    if (activeFlow && activeFlow.phase !== 'succeeded' && activeFlow.phase !== 'cancelled') {
+      card.append(buildAgentAuthPanel(agent, activeFlow));
+    }
+    const cliCmd = cliCommandHintByAgent.get(agent.id);
+    if (cliCmd && agent.authStatus !== 'signed_in') {
+      const hintBox = document.createElement('div');
+      hintBox.className = 'agent-auth-panel';
+      const hintText = document.createElement('div');
+      hintText.className = 'agent-auth-status';
+      hintText.textContent = `请在外部终端或环境中运行以下命令完成 ${agent.name} 登录（完成后点击刷新状态）：`;
+      const cmdRow = document.createElement('div');
+      cmdRow.className = 'agent-auth-url-row';
+      const codeEl = document.createElement('code');
+      codeEl.className = 'agent-auth-url-text';
+      codeEl.textContent = cliCmd;
+      const copyCmdBtn = document.createElement('button');
+      copyCmdBtn.type = 'button';
+      copyCmdBtn.className = 'btn-secondary small';
+      copyCmdBtn.textContent = '复制命令';
+      copyCmdBtn.onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(cliCmd);
+          copyCmdBtn.textContent = '✓ 已复制';
+        } catch {}
+      };
+      const doneBtn = document.createElement('button');
+      doneBtn.type = 'button';
+      doneBtn.className = 'btn-primary small';
+      doneBtn.textContent = '刷新登录状态';
+      doneBtn.onclick = async () => {
+        await scan();
+      };
+      cmdRow.append(codeEl, copyCmdBtn, doneBtn);
+      hintBox.append(hintText, cmdRow);
+      card.append(hintBox);
+    }
     if (capsRow.childNodes.length) card.append(capsRow);
     return card;
   }));
+
+  if (focusedAuthId) {
+    const nextInput = list.querySelector(`input[data-auth-code-instance="${focusedAuthId}"]`);
+    if (nextInput) {
+      nextInput.focus();
+      if (typeof focusedSelStart === 'number' && typeof focusedSelEnd === 'number') {
+        try { nextInput.setSelectionRange(focusedSelStart, focusedSelEnd); } catch {}
+      }
+    }
+  }
+}
+
+if (el('btn-add-builtin-acp')) {
+  el('btn-add-builtin-acp').onclick = async () => {
+    const sel = el('builtin-acp-select');
+    const nameInput = el('builtin-acp-name');
+    const isoSel = el('builtin-acp-isolation');
+    const driverId = sel?.value;
+    if (!driverId) {
+      el('settings-agent-probe').textContent = '请先从下拉框选择一个 ACP 驱动模板。';
+      return;
+    }
+    const name = nameInput?.value?.trim() || '';
+    const profileIsolation = isoSel?.value === 'default' ? 'default' : 'isolated';
+    el('btn-add-builtin-acp').disabled = true;
+    el('settings-agent-probe').textContent = `正在添加 ${name || driverId}…`;
+    try {
+      const added = typeof window.desktop.addDriverAgent === 'function'
+        ? await window.desktop.addDriverAgent({ driverId, name, profileIsolation })
+        : await window.desktop.addBuiltInAgent(driverId);
+      if (nameInput) nameInput.value = '';
+      if (!added?.binary) {
+        el('settings-agent-probe').textContent = added?.driverKind === 'antigravity-acp'
+          ? `已添加 ${added.name}，尚未安装 agy CLI，可直接点击「一键安装 agy CLI」。`
+          : `⚠ 已添加 ${added?.name || driverId}，但未检测到本机 CLI`;
+      } else if (added?.profileIsolation === 'isolated' && added?.authStatus === 'signed_out') {
+        el('settings-agent-probe').textContent = `✓ 已添加 ${added.name}（默认未登录），请点击卡片中的「登录账号」在页面内完成登录。`;
+      } else {
+        el('settings-agent-probe').textContent = `✓ 已添加 ${added.name} (${added.id})（可执行）`;
+      }
+      showSettingsToast(`✓ 已添加 ${added?.name || driverId}`);
+      await scan();
+    } catch (err) {
+      el('settings-agent-probe').textContent = `添加失败：${err?.message || '未知错误'}`;
+    } finally {
+      el('btn-add-builtin-acp').disabled = false;
+    }
+  };
 }
 
 el('set-toggle-custom-acp').onclick = () => {

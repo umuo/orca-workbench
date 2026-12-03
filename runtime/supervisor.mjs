@@ -289,6 +289,7 @@ export async function handleUserTurn({
   acpCommand = null,
   timeoutMs = 120000,
   onRegisterLive = null,
+  onProgress = null,
 }) {
   z.string().trim().min(1).max(16000).parse(goal);
   z.array(z.string()).max(16).parse(teamIds);
@@ -312,6 +313,7 @@ export async function handleUserTurn({
       validatePlan,
       timeoutMs,
       onRegisterLive,
+      onProgress,
     });
   }
 
@@ -390,11 +392,16 @@ export async function handleUserTurn({
     }
 
     const content = historyText ? `【近期对话】\n${historyText}\n\n【用户消息】\n${goal}` : goal;
+    onProgress?.({ kind: 'stage', stage: 'waiting', label: '主 Agent 正在思考…' });
     const outcome = await runSteerableMastraSession({
       session,
       content,
       timeoutMs,
-      onSteerReset: () => { directReply = ''; },
+      onDelta: delta => onProgress?.({ kind: 'reply_delta', delta }),
+      onSteerReset: () => {
+        directReply = '';
+        onProgress?.({ kind: 'reset' });
+      },
       onRegisterLive,
     });
     directReply = outcome.text;
