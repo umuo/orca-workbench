@@ -93,7 +93,13 @@ lines.on('line', async line => {
     return;
   }
   if (method === 'session/prompt') {
-    const task = JSON.parse(params.prompt[0].text);
+    const rawPromptText = String(params?.prompt?.[0]?.text ?? '');
+    let task;
+    try {
+      task = JSON.parse(rawPromptText);
+    } catch {
+      task = { objective: rawPromptText, rawText: rawPromptText };
+    }
     const finish = async () => {
       activePrompt = null;
       let permNote = '';

@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
-const appBinary = path.join(repoRoot, 'dist', 'mac-arm64', 'Super Agent.app', 'Contents', 'MacOS', 'Super Agent');
+const appBinary = path.join(repoRoot, 'dist', 'mac-arm64', 'Orca.app', 'Contents', 'MacOS', 'Orca');
 
 function getFreePort() {
   return new Promise((resolve, reject) => {
@@ -34,7 +34,7 @@ async function waitForPage(port, timeoutMs = 30000) {
     } catch {}
     await new Promise(r => setTimeout(r, 200));
   }
-  throw new Error('Timed out waiting for packaged Super Agent.app');
+  throw new Error('Timed out waiting for packaged Orca.app');
 }
 
 async function main() {
@@ -93,6 +93,9 @@ async function main() {
               if (document.readyState === 'complete' && window.desktop && window.renderSafeMarkdown) break;
               await new Promise(r => setTimeout(r, 100));
             }
+            const icon = new Image();
+            icon.src = '../resources/icon.png';
+            await icon.decode();
             const agents = await window.desktop.listAgents();
             const settings = await window.desktop.readSettings();
             const meta = await window.desktop.runtimeMeta();
@@ -105,6 +108,8 @@ async function main() {
             }
             return {
               title: document.title,
+              brand: document.querySelector('.brand-name').textContent,
+              iconWidth: icon.naturalWidth,
               sandboxed: typeof window.require === 'undefined' && typeof window.process === 'undefined',
               agentCount: agents.length,
               codexDetected: agents.some(a => a.id === 'codex' && a.canExecute),
@@ -126,7 +131,9 @@ async function main() {
       }
     }
     const val = res.result?.value;
-    assert.equal(val.title, 'Super Agent');
+    assert.equal(val.title, 'Orca');
+    assert.equal(val.brand, 'Orca');
+    assert.equal(val.iconWidth, 1024);
     assert.equal(val.sandboxed, true);
     assert.ok(val.agentCount >= 4);
     assert.equal(val.codexDetected, true, 'Packaged app must resolve unpacked codex-acp binary cleanly!');
@@ -134,7 +141,7 @@ async function main() {
     assert.ok(val.treeEntries > 0);
     assert.ok(val.logCount > 0);
     assert.deepEqual(errors, [], `Packaged app runtime errors: ${errors.join('; ')}`);
-    console.log('Packaged Super Agent.app smoke test PASSED:', JSON.stringify(val));
+    console.log('Packaged Orca.app smoke test PASSED:', JSON.stringify(val));
   } catch (err) {
     console.error('Packaged smoke test failed:', err.message, stderr.slice(0, 1000));
     process.exitCode = 1;

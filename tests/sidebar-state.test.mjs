@@ -6,10 +6,12 @@ import { TaskStore } from '../runtime/task-store.mjs';
 
 const {
   SIDEBAR_GROUPS,
+  isBlankUnsentDraft,
   deriveThreadTitle,
   deriveTaskActionLabel,
   deriveTaskActionVerb,
   deriveThreadState,
+  deriveLiveRunProgress,
   partitionSubtasks,
   groupAndSortThreads,
   getConversationDeleteInfo,
@@ -295,4 +297,85 @@ test('TaskStore.listConversationRunIds and transactional deleteConversation roll
   } finally {
     store.db.close();
   }
+});
+
+test('sidebar filters untouched blank drafts unless active, adds workflow/queue subtitles, and derives unified live progress', () => {
+  const blankOther = { id: 'draft-blank-other', body: '', messages: [], plan: [] };
+  const blankActive = { id: 'draft-blank-active', body: '', messages: [], plan: [] };
+  const activeWfDraft = {
+    id: 'conv-wf',
+    title: '边界检查修复',
+    orderTs: 200,
+    runId: 'run-r2',
+    workflowSession: {
+      workId: 'work-1',
+      mode: 'agy_codex_accept',
+      phase: 'verifying',
+      currentRoundNo: 2,
+      priorFailedCount: 2,
+      ownerRole: 'verifier',
+      ownerLabel: 'Codex',
+      nextStep: 'Codex 正在第 2 轮独立验收（优先复验 2 个失败用例）',
+      paused: false,
+    },
+    queue: { items: [{ id: 'q1', content: '补日志' }, { id: 'q2', content: '补单测' }], paused: false },
+    plan: [{ taskId: 'tv2', runId: 'run-r2', kind: 'verify', state: 'RUNNING', agent: 'codex', roleName: 'Codex', latestTool: 'npm test' }],
+  };
+
+  assert.equal(isBlankUnsentDraft(blankOther), true);
+  assert.equal(isBlankUnsentDraft(activeWfDraft), false);
+
+  const grouped = groupAndSortThreads([blankOther, blankActive, activeWfDraft], { activeId: blankActive.id });
+  const allGroupedIds = grouped.flatMap(g => g.items.map(it => it.draft.id));
+  assert.ok(!allGroupedIds.includes('draft-blank-other'), 'Untouched background blank draft must be hidden');
+  assert.ok(allGroupedIds.includes('draft-blank-active'), 'Active blank draft remains visible while selected');
+  assert.ok(allGroupedIds.includes('conv-wf'));
+
+  const wfState = deriveThreadState(activeWfDraft);
+  assert.equal(wfState.group, 'active');
+  assert.equal(wfState.subtitle, 'Codex 复验中 · 2 条排队');
+
+  const wfCodingState = deriveThreadState({
+    id: 'conv-coding',
+    workflowSession: { workId: 'w2', mode: 'agy_codex_accept', phase: 'developing', currentRoundNo: 1, paused: false },
+    queue: { items: [{ id: 'q1', content: 'x' }, { id: 'q2', content: 'y' }], paused: false },
+    plan: [{ taskId: 'te1', state: 'RUNNING', roleName: '反重力' }],
+  });
+  assert.equal(wfCodingState.subtitle, '反重力开发中 · 2 条排队');
+
+  const mergeApprovalState = deriveThreadState({
+    id: 'conv-merge',
+    approvals: [{ id: 'ap1', kind: 'git_merge', decision: 'pending' }],
+    workflowSession: { workId: 'w3', mode: 'agy_codex_accept', phase: 'waiting_user_confirmation', currentRoundNo: 2, paused: false },
+    plan: [{ taskId: 'tm1', state: 'WAITING_APPROVAL' }],
+  });
+  assert.equal(mergeApprovalState.group, 'attention');
+  assert.equal(mergeApprovalState.subtitle, '等你批准合并到 main');
+
+  const singleTaskProgress = deriveLiveRunProgress(
+    { id: 'c-single', runId: 'r-single', plan: [{ taskId: 't1', state: 'RUNNING', roleName: '后端工程师', latestTool: 'bash: pytest' }] },
+    null,
+    { replying: true },
+  );
+  assert.ok(!singleTaskProgress.headline.includes('1 个任务 · 1 个运行中'));
+  assert.match(singleTaskProgress.headline, /后端工程师/);
+  assert.equal(singleTaskProgress.stopLabel, '停止后端工程师');
+
+  const multiTasks = [
+    { taskId: 't1', state: 'SUCCEEDED', roleName: '后端' },
+    { taskId: 't2', state: 'RUNNING', roleName: '前端', latestTool: 'edit ui.js' },
+    { taskId: 't3', state: 'WAITING_APPROVAL', roleName: '合并' },
+  ];
+  const multiTaskProgress = deriveLiveRunProgress(
+    { id: 'c-multi', runId: 'r-multi', plan: multiTasks },
+    { runId: 'r-multi', approvals: [{ id: 'ap-m', kind: 'git_merge', decision: 'pending', targetBranch: 'main' }], tasks: multiTasks },
+    { replying: true },
+  );
+  assert.ok(multiTaskProgress.headline.includes('3 个任务'), 'Multi-task progress preserves task count context');
+  assert.equal(multiTaskProgress.cta?.kind, 'approve_merge');
+  assert.equal(multiTaskProgress.cta?.label, '审批合并');
+
+  const wfVerifyProgress = deriveLiveRunProgress(activeWfDraft, { runId: 'run-r2', workId: 'work-1', workflowSession: activeWfDraft.workflowSession, tasks: activeWfDraft.plan }, { replying: true });
+  assert.match(wfVerifyProgress.headline, /Codex 正在复验 2 个失败用例.*第 2 轮/);
+  assert.equal(wfVerifyProgress.stopLabel, '停止Codex');
 });

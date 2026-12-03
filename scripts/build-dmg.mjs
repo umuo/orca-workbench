@@ -10,8 +10,8 @@ const execFileAsync = promisify(execFile);
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 const pkg = JSON.parse(await (await import('node:fs/promises')).readFile(path.join(repoRoot, 'package.json'), 'utf8'));
 
-const appPath = path.join(repoRoot, 'dist', 'mac-arm64', 'Super Agent.app');
-const outDmg = path.join(repoRoot, 'dist', `Super Agent-${pkg.version}-arm64.dmg`);
+const appPath = path.join(repoRoot, 'dist', 'mac-arm64', 'Orca.app');
+const outDmg = path.join(repoRoot, 'dist', `Orca-${pkg.version}-arm64.dmg`);
 
 async function main() {
   if (!existsSync(appPath)) {
@@ -20,11 +20,11 @@ async function main() {
   const stageDir = await mkdtemp(path.join(tmpdir(), 'sa-dmg-stage-'));
   const localDmg = path.join(tmpdir(), `super-agent-${pkg.version}-arm64-${Date.now()}.dmg`);
   try {
-    await cp(appPath, path.join(stageDir, 'Super Agent.app'), { recursive: true, verbatimSymlinks: true });
+    await cp(appPath, path.join(stageDir, 'Orca.app'), { recursive: true, verbatimSymlinks: true });
     await symlink('/Applications', path.join(stageDir, 'Applications'));
     await execFileAsync('hdiutil', [
       'create',
-      '-volname', 'Super Agent',
+      '-volname', 'Orca',
       '-srcfolder', stageDir,
       '-ov',
       '-format', 'UDZO',

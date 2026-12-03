@@ -10,6 +10,7 @@ import { PluginRegistry } from '../runtime/plugins/registry.mjs';
 import {
   BOARD_COLUMNS,
   classifyTaskCard,
+  classifyWorkCard,
   buildBoardViewModel,
 } from '../plugins/task-board/board-model.mjs';
 
@@ -341,4 +342,96 @@ test('TaskStore.getTaskSnapshot attributes tasks by owning run, preserves multi-
     store.db.close();
     await rm(workDir, { recursive: true, force: true });
   }
+});
+
+test('board-model drops duplicate 执行中 badge/generic actions and attaches concrete attention CTAs', () => {
+  const plainRunningTask = classifyTaskCard({
+    taskId: 't-plain-run',
+    runId: 'r-plain',
+    conversationId: 'c1',
+    conversationTitle: '实现接口鉴权',
+    kind: 'execute',
+    state: 'RUNNING',
+    roleName: '后端工程师',
+    objective: '重构用户账单导出模块并清理历史冗余字段与注释以提升整体性能',
+  });
+  assert.equal(plainRunningTask.column, 'running');
+  assert.equal(plainRunningTask.badgeText, '', 'Plain running task omits redundant 执行中 badge');
+  assert.equal(plainRunningTask.actionText, '', 'Generic fallback omits 正在执行任务 filler');
+
+  const wfVerifyWork = classifyWorkCard({
+    workId: 'w-verify',
+    latestRunId: 'r2',
+    conversationId: 'c-wf',
+    conversationTitle: '折扣计算边界修复',
+    goal: '折扣计算边界修复',
+    roundCount: 2,
+    latestRoundNo: 2,
+    rounds: [{
+      roundNo: 2,
+      runId: 'r2',
+      status: 'ACTIVE',
+      tasks: [{ taskId: 'tv2', runId: 'r2', kind: 'verify', state: 'RUNNING', agent: 'codex', roleName: 'Codex', latestTool: 'npm test' }],
+    }],
+    workflowSession: {
+      workId: 'w-verify',
+      mode: 'agy_codex_accept',
+      phase: 'verifying',
+      currentRoundNo: 2,
+      priorFailedCount: 2,
+      ownerLabel: 'Codex',
+      nextStep: 'Codex 独立验收',
+      paused: false,
+    },
+  });
+  assert.equal(wfVerifyWork.column, 'running');
+  assert.equal(wfVerifyWork.badgeText, '第 2 轮 · Codex 验收');
+  assert.match(wfVerifyWork.actionText, /正在复验 2 个失败用例/);
+
+  const wfBlocked = classifyWorkCard({
+    workId: 'w-blk',
+    latestRunId: 'r1',
+    conversationId: 'c-blk',
+    conversationTitle: '阻塞工作流',
+    goal: '阻塞工作流',
+    roundCount: 1,
+    latestRoundNo: 1,
+    rounds: [{ roundNo: 1, runId: 'r1', status: 'COMPLETED', tasks: [{ taskId: 'tv1', state: 'SUCCEEDED' }] }],
+    workflowSession: {
+      workId: 'w-blk',
+      mode: 'agy_codex_accept',
+      phase: 'blocked',
+      currentRoundNo: 1,
+      blockingReason: '测试环境端口被占用',
+      ownerLabel: 'Orca',
+      nextStep: '排查环境后重试验收',
+    },
+  });
+  assert.equal(wfBlocked.column, 'attention');
+  assert.equal(wfBlocked.primaryActionLabel, '查看阻塞并重试');
+  assert.equal(wfBlocked.openHandoff, true);
+  assert.equal(wfBlocked.targetRoundNo, 1);
+
+  const wfMerge = classifyWorkCard({
+    workId: 'w-merge',
+    latestRunId: 'r2',
+    conversationId: 'c-mrg',
+    conversationTitle: '合并就绪',
+    goal: '合并就绪',
+    roundCount: 2,
+    latestRoundNo: 2,
+    pendingApproval: { id: 'ap-merge', kind: 'git_merge', targetBranch: 'main', branch: 'feat/x' },
+    rounds: [{ roundNo: 2, runId: 'r2', status: 'WAITING_APPROVAL', tasks: [{ taskId: 'tm2', state: 'WAITING_APPROVAL' }] }],
+    workflowSession: {
+      workId: 'w-merge',
+      mode: 'agy_codex_accept',
+      phase: 'waiting_user_confirmation',
+      currentRoundNo: 2,
+      ownerLabel: '用户确认',
+      nextStep: '等待批准合并到 main',
+    },
+  });
+  assert.equal(wfMerge.column, 'attention');
+  assert.equal(wfMerge.primaryActionLabel, '审批合并');
+  assert.equal(wfMerge.openHandoff, false);
 });

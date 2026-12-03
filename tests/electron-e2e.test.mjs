@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
@@ -95,7 +96,7 @@ class CdpClient {
 test('Real Electron Desktop E2E: security sandbox, settings persistence, file browser, markdown, and thread lifecycle', async () => {
   const userDataDir = await mkdtemp(path.join(tmpdir(), 'sa-e2e-data-'));
   const projectDir = await mkdtemp(path.join(tmpdir(), 'sa-e2e-proj-'));
-  await writeFile(path.join(projectDir, 'README.md'), '# E2E Project\nHello Super Agent\n');
+  await writeFile(path.join(projectDir, 'README.md'), '# E2E Project\nHello Orca\n');
   await writeFile(path.join(projectDir, 'package.json'), JSON.stringify({
     name: 'e2e-proj',
     scripts: { test: 'node -e "console.log(\'E2E_TEST_OK\')"' },
@@ -572,7 +573,7 @@ test('Real Electron Desktop E2E: security sandbox, settings persistence, file br
     assert.equal(sec.hasProcess, false, 'sandbox must hide Node process');
     assert.equal(sec.hasDesktop, true, 'preload contextBridge API must be exposed');
     assert.equal(sec.hasSafeMarkdown, true, 'safe markdown renderer must be loaded');
-    assert.equal(sec.title, 'Super Agent');
+    assert.equal(sec.title, 'Orca');
 
     // 2. Verify Safe Markdown XSS resistance (zero script execution)
     const mdCheck = await cdp.eval(`(() => {
@@ -722,7 +723,7 @@ test('Real Electron Desktop E2E: security sandbox, settings persistence, file br
         hasLegacyGeminiDriver: listedAgents.some(a => a.id === 'gemini'),
         savedConcurrency: saved.maxConcurrency,
         logCount: logs.length,
-        hasBootLog: logs.some(l => l.message && l.message.includes('Super Agent starting')),
+        hasBootLog: logs.some(l => l.message && l.message.includes('Orca starting')),
       };
     })()`);
     assert.deepEqual(settingsCheck.visibleSections, ['general', 'models', 'orchestration', 'workspace', 'security', 'agents']);
@@ -760,7 +761,7 @@ test('Real Electron Desktop E2E: security sandbox, settings persistence, file br
     assert.equal(filesCheck.inspectorOpened, true);
     assert.ok(filesCheck.fileCount >= 2);
     assert.equal(filesCheck.viewerVisible, true);
-    assert.match(filesCheck.viewerText, /Hello Super Agent/);
+    assert.match(filesCheck.viewerText, /Hello Orca/);
 
     // 6. Test Workspace Safe Test Runner via IPC
     const testRunRes = await cdp.eval(`window.desktop.runWorkspaceTests({})`);
@@ -2778,7 +2779,7 @@ test('Real Electron Queue & Steering E2E: busy queue, live steering, thread isol
     })()`);
     assert.deepEqual(busyUi, {
       assignLbl: '加入队列',
-      steerText: '引导当前任务',
+      steerText: '立即引导',
       stopText: '停止',
       readOnly: false,
     });
@@ -2855,7 +2856,7 @@ test('Real Electron Queue & Steering E2E: busy queue, live steering, thread isol
       for (let i = 0; i < 150; i++) {
         const bar = document.getElementById('steer-status-bar');
         const bubbleTags = [...document.querySelectorAll('.steer-delivery-tag')].map(n => n.textContent);
-        if (bar && !bar.classList.contains('hidden') && bar.textContent.includes('已即时投递') && bubbleTags.length > 0) {
+        if (bar && !bar.classList.contains('hidden') && bar.textContent.includes('已送达') && bubbleTags.length > 0) {
           return {
             statusBarText: bar.textContent,
             bubbleTags,
@@ -2867,10 +2868,10 @@ test('Real Electron Queue & Steering E2E: busy queue, live steering, thread isol
       return null;
     })()`);
     assert.ok(steerUi);
-    assert.match(steerUi.statusBarText, /协调 Agent \(Super Agent\)/);
-    assert.match(steerUi.statusBarText, /已即时投递/);
+    assert.match(steerUi.statusBarText, /协调 Agent \(Orca\)/);
+    assert.match(steerUi.statusBarText, /已送达/);
     assert.match(steerUi.statusBarText, /先检查前端缓存/);
-    assert.ok(steerUi.bubbleTags.some(t => t.includes('已即时投递') && t.includes('协调 Agent')));
+    assert.ok(steerUi.bubbleTags.some(t => t.includes('已送达') && t.includes('协调 Agent')));
     assert.deepEqual(steerUi.queueAfterSteer, ['补文档', '添加测试']);
 
     // Step 4: Switch to Conversation B and back to Conversation A -> verify zero leakage & queue order intact
@@ -3037,6 +3038,1734 @@ test('Real Electron Queue & Steering E2E: busy queue, live steering, thread isol
     try { child.kill('SIGTERM'); } catch {}
     await new Promise(r => setTimeout(r, 400));
     try { child.kill('SIGKILL'); } catch {}
+    await rm(userDataDir, { recursive: true, force: true });
+    await rm(projectDir, { recursive: true, force: true });
+  }
+});
+
+test('Real Electron Delivery Acceptance & Rework Flow E2E: first delivery -> defect rework -> second fix -> acceptance pass, single card & independent evidence & queue order', { timeout: 90000 }, async () => {
+  const userDataDir = await mkdtemp(path.join(tmpdir(), 'sa-e2e-accept-data-'));
+  const projectDir = await mkdtemp(path.join(tmpdir(), 'sa-e2e-accept-proj-'));
+  const wtBase = await mkdtemp(path.join(tmpdir(), 'sa-e2e-accept-wt-'));
+
+  const runGit = args => execFileSync('git', args, { cwd: projectDir, stdio: 'pipe' }).toString().trim();
+  runGit(['init', '-b', 'main']);
+  runGit(['config', 'user.name', 'E2E User']);
+  runGit(['config', 'user.email', 'e2e@local']);
+  await writeFile(path.join(projectDir, 'calc.mjs'), 'export function average() { return 0; }\n', 'utf8');
+  await writeFile(path.join(projectDir, 'test.mjs'), [
+    "import assert from 'node:assert/strict';",
+    "import { average } from './calc.mjs';",
+    "assert.equal(average(), 0);",
+    "console.log('CALC_INIT_OK');",
+  ].join('\n'), 'utf8');
+  await writeFile(path.join(projectDir, 'package.json'), JSON.stringify({
+    name: 'e2e-delivery-acceptance',
+    type: 'module',
+    scripts: { test: 'node test.mjs' },
+  }, null, 2), 'utf8');
+  runGit(['add', '-A']);
+  runGit(['commit', '-m', 'Initial project commit']);
+
+  const round1WorkerGate = path.join(userDataDir, 'r1-worker.gate');
+  const round2WorkerGate = path.join(userDataDir, 'r2-worker.gate');
+  const round2TestGate = path.join(userDataDir, 'r2-test.gate');
+  const reworkAgentScript = path.join(userDataDir, 'rework-acp-worker.mjs');
+
+  await writeFile(reworkAgentScript, `
+import { createInterface } from 'node:readline';
+import { existsSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+
+const r1Gate = ${JSON.stringify(round1WorkerGate)};
+const r2Gate = ${JSON.stringify(round2WorkerGate)};
+const r2TestGate = ${JSON.stringify(round2TestGate)};
+
+const rl = createInterface({ input: process.stdin });
+const send = obj => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
+
+rl.on('line', async line => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  const { id, method, params } = msg;
+  if (method === 'initialize') {
+    send({ id, result: { protocolVersion: 1, agentInfo: { name: 'rework-worker', version: '1.0.0' } } });
+  } else if (method === 'session/new') {
+    send({ id, result: { sessionId: 'rework-session-' + Date.now() } });
+  } else if (method === 'session/prompt') {
+    const promptStr = JSON.stringify(params?.prompt || '');
+    const isRound2 = promptStr.includes('空数组');
+    const gate = isRound2 ? r2Gate : r1Gate;
+    const toolLabel = isRound2 ? '修复空数组边界缺陷' : '实现平均数模块';
+    send({
+      method: 'session/update',
+      params: {
+        update: {
+          sessionUpdate: 'tool_call',
+          toolCallId: isRound2 ? 'tc-r2' : 'tc-r1',
+          title: toolLabel,
+          status: 'in_progress',
+        },
+      },
+    });
+    while (!existsSync(gate)) {
+      await new Promise(r => setTimeout(r, 40));
+    }
+    if (!isRound2) {
+      writeFileSync(
+        path.join(process.cwd(), 'calc.mjs'),
+        'export function average(nums) {\\n  return nums.reduce((a, b) => a + b, 0) / nums.length;\\n}\\n',
+        'utf8',
+      );
+      writeFileSync(
+        path.join(process.cwd(), 'test.mjs'),
+        [
+          "import assert from 'node:assert/strict';",
+          "import { average } from './calc.mjs';",
+          "assert.equal(average([2, 4]), 3);",
+          "console.log('CALC_SUITE_PASS # pass 1');",
+        ].join('\\n'),
+        'utf8',
+      );
+    } else {
+      writeFileSync(
+        path.join(process.cwd(), 'calc.mjs'),
+        'export function average(nums) {\\n  if (!Array.isArray(nums) || nums.length === 0) return 0;\\n  return nums.reduce((a, b) => a + b, 0) / nums.length;\\n}\\n',
+        'utf8',
+      );
+      writeFileSync(
+        path.join(process.cwd(), 'test.mjs'),
+        [
+          "import assert from 'node:assert/strict';",
+          "import { existsSync } from 'node:fs';",
+          "import { average } from './calc.mjs';",
+          'const gateFile = ' + JSON.stringify(r2TestGate) + ';',
+          'while (!existsSync(gateFile)) { await new Promise(r => setTimeout(r, 40)); }',
+          'assert.equal(average([2, 4]), 3);',
+          'assert.equal(average([]), 0);',
+          "console.log('CALC_SUITE_PASS # pass 2');",
+        ].join('\\n'),
+        'utf8',
+      );
+    }
+    send({
+      method: 'session/update',
+      params: {
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: isRound2 ? 'tc-r2' : 'tc-r1',
+          title: toolLabel,
+          status: 'completed',
+        },
+      },
+    });
+    send({
+      method: 'session/update',
+      params: {
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: {
+            type: 'text',
+            text: isRound2 ? '已完成第 2 轮修复：空数组输入现在安全返回 0。' : '已完成第 1 轮实现：average(nums)。',
+          },
+        },
+      },
+    });
+    send({ id, result: { stopReason: 'end_turn' } });
+  } else if (method === 'session/cancel') {
+    if (id !== undefined) send({ id, result: null });
+  } else if (id !== undefined) {
+    send({ id, result: {} });
+  }
+});
+`, 'utf8');
+
+  const requests = [];
+  let markQ1Started;
+  let releaseQ1;
+  let markQ2Done;
+  const q1Started = new Promise(r => { markQ1Started = r; });
+  const q1Gate = new Promise(r => { releaseQ1 = r; });
+  const q2Done = new Promise(r => { markQ2Done = r; });
+
+  const server = http.createServer((req, res) => {
+    if (req.method === 'GET' && String(req.url || '').includes('/models')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ object: 'list', data: [{ id: 'mock-coord', object: 'model' }] }));
+      return;
+    }
+    let body = '';
+    req.on('data', chunk => { body += chunk; });
+    req.on('end', () => {
+      const parsed = JSON.parse(body || '{}');
+      const idx = requests.length + 1;
+      const entry = {
+        index: idx,
+        messages: parsed.messages || [],
+        startedAt: Date.now(),
+        endedAt: null,
+      };
+      requests.push(entry);
+
+      const finishStreaming = text => {
+        if (res.writableEnded) return;
+        res.writeHead(200, {
+          'content-type': 'text/event-stream; charset=utf-8',
+          'cache-control': 'no-cache',
+        });
+        const mkChunk = (delta, finish = null, usage = undefined) =>
+          `data: ${JSON.stringify({
+            id: `chatcmpl-acc-${idx}`,
+            object: 'chat.completion.chunk',
+            created: 1700000000,
+            model: parsed.model || 'mock-coord',
+            choices: [{ index: 0, delta, finish_reason: finish }],
+            ...(usage ? { usage } : {}),
+          })}\n\n`;
+        res.write(mkChunk({ role: 'assistant', content: '' }));
+        res.write(mkChunk({ content: text }));
+        res.write(mkChunk({}, 'stop', { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }));
+        res.write('data: [DONE]\n\n');
+        res.end();
+        entry.endedAt = Date.now();
+      };
+
+      if (idx === 1) {
+        markQ1Started?.();
+        void q1Gate.then(() => finishStreaming('E2E 独立需求 1 已按原顺序完成。'));
+        return;
+      }
+      finishStreaming(`E2E 独立需求 ${idx} 已按顺序完成。`);
+      if (idx === 2) markQ2Done?.();
+    });
+  });
+
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const mockPort = server.address().port;
+  const mockBaseUrl = `http://127.0.0.1:${mockPort}/v1`;
+
+  await writeFile(path.join(userDataDir, 'supervisor.json'), JSON.stringify({
+    provider: 'openai-compatible',
+    model: 'mock-coord',
+    baseUrl: mockBaseUrl,
+    apiMode: 'chat',
+    encryptedKeys: {},
+    lastModelsBySource: { 'openai-compatible': 'mock-coord' },
+  }));
+
+  await writeFile(path.join(userDataDir, 'providers.json'), JSON.stringify({
+    customInstances: [
+      {
+        id: 'acp-rework-dev',
+        name: '返工研发工程师',
+        vendor: 'TestACP',
+        command: process.execPath,
+        args: [reworkAgentScript],
+        defaultMode: 'workspace-write',
+        enabled: true,
+      },
+    ],
+  }, null, 2), { mode: 0o600 });
+
+  // Seed main work conversation + Round 1 READY task on real Git repo
+  const seedStore = new TaskStore(path.join(userDataDir, 'super-agent.sqlite'));
+  const convId = randomUUID();
+  const reqId = randomUUID();
+  const goalText = '实现数组平均值计算模块';
+  seedStore.reserve(reqId, convId, goalText, ['acp-rework-dev']);
+  const [task1] = seedStore.record(
+    goalText,
+    [
+      {
+        id: 'calc-impl',
+        agentId: 'acp-rework-dev',
+        agent: '返工研发工程师',
+        roleName: '后端工程师',
+        kind: 'execute',
+        mode: 'workspace-write',
+        objective: '实现 average(nums) 并附基础测试',
+        acceptance: '测试通过并可合入主分支',
+        dependsOn: [],
+      },
+    ],
+    reqId,
+    { conversation: convId, projectRoot: projectDir },
+  );
+  const workId = task1.runId;
+  seedStore.db.close();
+
+  const port = await getFreePort();
+  const env = { ...process.env };
+  delete env.ELECTRON_RUN_AS_NODE;
+  env.SUPER_AGENT_E2E = '1';
+  env.SUPER_AGENT_USER_DATA = userDataDir;
+  env.SUPER_AGENT_PROJECT_ROOT = projectDir;
+
+  const child = spawn(electronBin, [`--remote-debugging-port=${port}`, repoRoot], {
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let cdp = null;
+  const shotDir = process.env.SUPER_AGENT_E2E_SHOT_DIR ? path.resolve(process.env.SUPER_AGENT_E2E_SHOT_DIR) : null;
+  const captureShot = async filename => {
+    if (!shotDir || !cdp) return null;
+    await mkdir(shotDir, { recursive: true });
+    const res = await cdp.send('Page.captureScreenshot', { format: 'png' });
+    const outPath = path.join(shotDir, filename);
+    await writeFile(outPath, Buffer.from(res.data, 'base64'));
+    return outPath;
+  };
+
+  try {
+    const target = await waitForPageTarget(port);
+    cdp = new CdpClient(target.webSocketDebuggerUrl);
+    await cdp.send('Runtime.enable');
+
+    const booted = await cdp.eval(`(async () => {
+      for (let i = 0; i < 100; i++) {
+        if (
+          document.readyState === 'complete'
+          && typeof window.desktop?.acceptDelivery === 'function'
+          && document.querySelector('#sidebar-plugin-views .plugin-view-btn[data-plugin-id="task-board"]')
+          && document.querySelector('#threads .thread-entry[data-thread-id="${convId}"] .thread-item')
+        ) {
+          return true;
+        }
+        await new Promise(r => setTimeout(r, 100));
+      }
+      return false;
+    })()`);
+    assert.equal(booted, true, 'Electron did not boot with delivery acceptance APIs & bundled board');
+
+    // Step 1: Configure worktree base, execute Round 1 worker -> run real npm test -> request Git merge -> enqueue 2 independent requirements -> approve Git merge in UI
+    await writeFile(round1WorkerGate, 'go');
+    await cdp.eval(`(async () => {
+      await window.desktop.saveSettings({ worktreeRootMode: 'custom', customWorktreeDir: ${JSON.stringify(wtBase)} });
+      document.querySelector('#threads .thread-entry[data-thread-id="${convId}"] .thread-item').click();
+      for (let i = 0; i < 40; i++) {
+        if (active === '${convId}') break;
+        await new Promise(r => setTimeout(r, 50));
+      }
+      await window.desktop.dispatch('${task1.taskId}');
+    })()`);
+
+    const r1MergedUi = await cdp.eval(`(async () => {
+      for (let i = 0; i < 120; i++) {
+        const r = await window.desktop.getRun('${workId}');
+        if (r.tasks.every(t => t.state === 'SUCCEEDED')) break;
+        await new Promise(r => setTimeout(r, 80));
+      }
+      const testRes = await window.desktop.runWorkspaceTests({ runId: '${workId}', taskId: '${task1.taskId}', command: 'npm test' });
+      const mergeReq = await window.desktop.requestMerge('${workId}', 'main');
+      for (let i = 0; i < 80; i++) {
+        const approveBtn = document.querySelector('#exec-approval-rows .exec-inline-btn.approve');
+        if (approveBtn && !approveBtn.disabled) break;
+        await new Promise(r => setTimeout(r, 60));
+      }
+      await window.desktop.enqueueMessage({ conversationId: '${convId}', content: '独立需求 1：整理发布说明' });
+      await window.desktop.enqueueMessage({ conversationId: '${convId}', content: '独立需求 2：清理临时脚本' });
+      document.querySelector('#exec-approval-rows .exec-inline-btn.approve').click();
+
+      for (let i = 0; i < 100; i++) {
+        const dCard = document.querySelector('#delivery-summary-panel .delivery-card[data-round-no="1"]');
+        const acceptBtn = dCard?.querySelector('[data-action="delivery-accept"]');
+        if (dCard && acceptBtn) {
+          const apRow = document.querySelector('#exec-approval-rows .exec-approval-row');
+          const r = await window.desktop.getRun('${workId}');
+          const qItems = [...document.querySelectorAll('#queue-list .queue-item-text')].map(n => n.textContent);
+          return {
+            testOk: testRes.ok,
+            approvalKindTag: apRow?.querySelector('.approval-kind-tag')?.textContent || '',
+            approvalBadge: apRow?.querySelector('.approval-state-tag')?.textContent || '',
+            deliveryBadges: [...dCard.querySelectorAll('.delivery-badges span, .delivery-badges code')].map(n => n.textContent),
+            deliveryId: dCard.dataset.deliveryId,
+            commitSha: r.delivery?.commitSha || '',
+            queuePausedReason: document.getElementById('queue-pause-reason')?.textContent || '',
+            qItems,
+          };
+        }
+        await new Promise(r => setTimeout(r, 80));
+      }
+      return null;
+    })()`);
+
+    assert.ok(r1MergedUi, 'Round 1 delivery summary card failed to appear after Git merge approval');
+    assert.equal(r1MergedUi.testOk, true);
+    assert.match(r1MergedUi.approvalBadge, /已批准/);
+    assert.ok(r1MergedUi.deliveryBadges.some(t => t.includes('人工验收：待验收')), 'Delivery must show pending human acceptance separately');
+    assert.ok(r1MergedUi.deliveryBadges.some(t => t.includes('Git 合并审批：已批准合并到 main')), 'Delivery must show separate Git merge approval record');
+    assert.deepEqual(r1MergedUi.qItems, ['独立需求 1：整理发布说明', '独立需求 2：清理临时脚本']);
+    assert.equal(requests.length, 0, 'Queued independent requirements must NOT execute while waiting acceptance');
+
+    // Step 2: Open Task Board -> verify single work card in 等我处理 (待人工验收) -> click card -> inspect Round 1 evidence -> submit "需要修改"
+    const boardR1 = await cdp.eval(`(async () => {
+      document.querySelector('#sidebar-plugin-views .plugin-view-btn[data-plugin-id="task-board"]').click();
+      for (let i = 0; i < 80; i++) {
+        const cards = [...document.querySelectorAll('#view-plugin-host .tb-card[data-work-id="${workId}"]')];
+        if (cards.length === 1 && cards[0].dataset.column === 'attention' && cards[0].textContent.includes('待人工验收')) {
+          return {
+            count: cards.length,
+            badge: cards[0].querySelector('.tb-badge')?.textContent || '',
+            column: cards[0].dataset.column,
+          };
+        }
+        await new Promise(r => setTimeout(r, 80));
+      }
+      return null;
+    })()`);
+    assert.deepEqual(boardR1, { count: 1, badge: '待人工验收', column: 'attention' });
+    await captureShot('acceptance-step1-round1-delivery.png');
+
+    await cdp.eval(`(async () => {
+      document.querySelector('#view-plugin-host .tb-card[data-work-id="${workId}"]').click();
+      for (let i = 0; i < 60; i++) {
+        if (!document.getElementById('view-workspace').classList.contains('hidden')
+            && document.querySelector('#delivery-summary-panel [data-action="delivery-request-changes"]')) {
+          break;
+        }
+        await new Promise(r => setTimeout(r, 60));
+      }
+      // Open Round 1 Diff & Test evidence before requesting changes
+      const diffPill = document.querySelector('#delivery-summary-panel .approval-ev-pill[data-evidence-tab="diff"]');
+      diffPill.click();
+      await new Promise(r => setTimeout(r, 40));
+      const diffOk = document.querySelector('#delivery-summary-panel .approval-diff-code')?.textContent?.includes('nums.reduce') || false;
+      const testPill = document.querySelector('#delivery-summary-panel .approval-ev-pill[data-evidence-tab="test"]');
+      testPill.click();
+      await new Promise(r => setTimeout(r, 40));
+      const testOk = document.querySelector('#delivery-summary-panel .approval-evidence-pre')?.textContent?.includes('# pass 1') || false;
+      if (!diffOk || !testOk) throw new Error('Round 1 Diff/Test evidence missing');
+
+      document.querySelector('#delivery-summary-panel [data-action="delivery-request-changes"]').click();
+      for (let i = 0; i < 30; i++) {
+        if (document.querySelector('#delivery-summary-panel .delivery-rework-input')) break;
+        await new Promise(r => setTimeout(r, 40));
+      }
+      const ta = document.querySelector('#delivery-summary-panel .delivery-rework-input');
+      ta.value = '缺陷：空数组输入时返回 NaN，请改为返回 0 并补充空数组单测';
+      ta.dispatchEvent(new Event('input'));
+      document.querySelector('#delivery-summary-panel [data-action="delivery-submit-changes"]').click();
+    })()`);
+
+    // Step 3: During Round 2 worker execution (gated), verify single card in 执行中 with waiting items & expandable history & queue order
+    const boardDuringWorker = await cdp.eval(`(async () => {
+      document.querySelector('#sidebar-plugin-views .plugin-view-btn[data-plugin-id="task-board"]').click();
+      for (let i = 0; i < 120; i++) {
+        const cards = [...document.querySelectorAll('#view-plugin-host .tb-card[data-work-id="${workId}"]')];
+        const card = cards[0];
+        if (
+          cards.length === 1
+          && card.dataset.column === 'running'
+          && card.dataset.roundCount === '2'
+          && card.querySelectorAll('.tb-waiting-item').length >= 1
+        ) {
+          const toggle = card.querySelector('[data-action="toggle-rounds"]');
+          if (toggle && toggle.getAttribute('aria-expanded') !== 'true') toggle.click();
+          await new Promise(r => setTimeout(r, 40));
+          const qState = await window.desktop.getQueueState('${convId}');
+          return {
+            workCardCount: cards.length,
+            totalBoardCards: document.querySelectorAll('#view-plugin-host .tb-card').length,
+            column: card.dataset.column,
+            badge: card.querySelector('.tb-badge')?.textContent || '',
+            waitingItems: [...card.querySelectorAll('.tb-waiting-text')].map(n => n.textContent),
+            historyRounds: [...card.querySelectorAll('.tb-round-item')].map(r => ({
+              roundNo: r.dataset.roundNo,
+              text: r.textContent,
+            })),
+            queueItems: qState.queue.items.map(i => i.content),
+            queuePauseReason: qState.queue.pauseReason,
+          };
+        }
+        await new Promise(r => setTimeout(r, 60));
+      }
+      return null;
+    })()`);
+
+    assert.ok(boardDuringWorker, 'Board did not show single work card in running state during Round 2 rework');
+    assert.equal(boardDuringWorker.workCardCount, 1, 'Work card must appear strictly once during rework');
+    assert.equal(boardDuringWorker.totalBoardCards, 1);
+    assert.equal(boardDuringWorker.column, 'running');
+    assert.match(boardDuringWorker.badge, /第 2 轮/);
+    assert.ok(boardDuringWorker.waitingItems.length >= 1, 'Running rework must show concrete waiting items');
+    assert.equal(boardDuringWorker.historyRounds.length, 2);
+    assert.match(boardDuringWorker.historyRounds[0].text, /需要修改/);
+    assert.deepEqual(boardDuringWorker.queueItems, ['独立需求 1：整理发布说明', '独立需求 2：清理临时脚本']);
+    assert.equal(boardDuringWorker.queuePauseReason, 'rework_in_progress');
+    await captureShot('acceptance-step2-rework-subtask.png');
+
+    // Step 4: Release Round 2 worker -> wait until Round 2 `npm test` is actively running -> verify card stays in running showing test waiting item!
+    await writeFile(round2WorkerGate, 'go');
+    const boardDuringTest = await cdp.eval(`(async () => {
+      for (let i = 0; i < 150; i++) {
+        const card = document.querySelector('#view-plugin-host .tb-card[data-work-id="${workId}"]');
+        const waitTexts = card ? [...card.querySelectorAll('.tb-waiting-text')].map(n => n.textContent) : [];
+        if (card && card.dataset.column === 'running' && waitTexts.some(t => t.includes('运行测试：npm test'))) {
+          return {
+            workCardCount: document.querySelectorAll('#view-plugin-host .tb-card[data-work-id="${workId}"]').length,
+            column: card.dataset.column,
+            badge: card.querySelector('.tb-badge')?.textContent || '',
+            waitTexts,
+          };
+        }
+        await new Promise(r => setTimeout(r, 60));
+      }
+      return null;
+    })()`);
+
+    assert.ok(boardDuringTest, 'Board must keep card out of done/待验收 while npm test is running');
+    assert.equal(boardDuringTest.workCardCount, 1);
+    assert.equal(boardDuringTest.column, 'running');
+    assert.match(boardDuringTest.badge, /运行测试中/);
+    assert.ok(boardDuringTest.waitTexts.some(t => t.includes('运行测试：npm test')));
+    await captureShot('acceptance-step3-rework-test-waiting.png');
+
+    // Release Round 2 test gate -> Round 2 finishes and transitions to 第 2 轮 · 待人工验收
+    await writeFile(round2TestGate, 'go');
+    const boardRound2Ready = await cdp.eval(`(async () => {
+      for (let i = 0; i < 150; i++) {
+        const cards = [...document.querySelectorAll('#view-plugin-host .tb-card[data-work-id="${workId}"]')];
+        const card = cards[0];
+        const badge = card?.querySelector('.tb-badge')?.textContent || '';
+        if (cards.length === 1 && card.dataset.column === 'attention' && badge.includes('第 2 轮 · 待人工验收')) {
+          const toggle = card.querySelector('[data-action="toggle-rounds"]');
+          if (toggle && toggle.getAttribute('aria-expanded') !== 'true') toggle.click();
+          await new Promise(r => setTimeout(r, 60));
+          return {
+            count: cards.length,
+            badge,
+            roundButtons: [...card.querySelectorAll('.tb-round-item')].map(r => ({
+              roundNo: r.dataset.roundNo,
+              sha: r.querySelector('.tb-round-sha')?.textContent || '',
+              hasEvBtn: Boolean(r.querySelector('[data-action="open-round-evidence"]')),
+            })),
+          };
+        }
+        await new Promise(r => setTimeout(r, 80));
+      }
+      return null;
+    })()`);
+
+    assert.ok(boardRound2Ready, 'Round 2 delivery did not reach 待人工验收 on Task Board');
+    assert.equal(boardRound2Ready.count, 1);
+    assert.equal(boardRound2Ready.roundButtons.length, 2);
+    assert.ok(boardRound2Ready.roundButtons[0].sha && boardRound2Ready.roundButtons[1].sha);
+    assert.notEqual(boardRound2Ready.roundButtons[0].sha, boardRound2Ready.roundButtons[1].sha);
+    await captureShot('acceptance-step4-board-history.png');
+
+    // Step 5: Independently open Round 1 evidence & Round 2 evidence -> verify zero cross-round bleed + queue still preserved!
+    const bothEvidence = await cdp.eval(`(async () => {
+      // Open Round 1 evidence from Board's expanded history
+      document.querySelector('#view-plugin-host .tb-round-item[data-round-no="1"] [data-action="open-round-evidence"]').click();
+      for (let i = 0; i < 60; i++) {
+        if (!document.getElementById('view-workspace').classList.contains('hidden')
+            && document.querySelector('#delivery-summary-panel .delivery-card[data-round-no="1"] .approval-diff-code')) {
+          break;
+        }
+        await new Promise(r => setTimeout(r, 60));
+      }
+      const r1Card = document.querySelector('#delivery-summary-panel .delivery-card[data-round-no="1"]');
+      const r1Diff = r1Card?.querySelector('.approval-diff-code')?.textContent || '';
+      const r1Feedback = r1Card?.querySelector('.delivery-feedback-box')?.textContent || '';
+      r1Card?.querySelector('.approval-ev-pill[data-evidence-tab="test"]')?.click();
+      await new Promise(r => setTimeout(r, 40));
+      const r1Test = document.querySelector('#delivery-summary-panel .delivery-card[data-round-no="1"] .approval-evidence-pre')?.textContent || '';
+
+      // Now go back to Board and open Round 2 evidence independently!
+      document.querySelector('#sidebar-plugin-views .plugin-view-btn[data-plugin-id="task-board"]').click();
+      for (let i = 0; i < 60; i++) {
+        if (document.querySelector('#view-plugin-host .tb-round-item[data-round-no="2"] [data-action="open-round-evidence"]')) break;
+        await new Promise(r => setTimeout(r, 50));
+      }
+      document.querySelector('#view-plugin-host .tb-round-item[data-round-no="2"] [data-action="open-round-evidence"]').click();
+      for (let i = 0; i < 60; i++) {
+        const r2DiffEl = document.querySelector('#delivery-summary-panel .delivery-card[data-round-no="2"] .approval-diff-code');
+        if (!document.getElementById('view-workspace').classList.contains('hidden') && r2DiffEl) {
+          break;
+        }
+        await new Promise(r => setTimeout(r, 60));
+      }
+      const r2Card = document.querySelector('#delivery-summary-panel .delivery-card[data-round-no="2"]');
+      const r2Diff = r2Card?.querySelector('.approval-diff-code')?.textContent || '';
+      r2Card?.querySelector('.approval-ev-pill[data-evidence-tab="test"]')?.click();
+      await new Promise(r => setTimeout(r, 40));
+      const r2Test = document.querySelector('#delivery-summary-panel .delivery-card[data-round-no="2"] .approval-evidence-pre')?.textContent || '';
+      const qState = await window.desktop.getQueueState('${convId}');
+
+      return {
+        r1Diff,
+        r1Test,
+        r1Feedback,
+        r2Diff,
+        r2Test,
+        queueItems: qState.queue.items.map(i => i.content),
+        queuePauseReason: qState.queue.pauseReason,
+      };
+    })()`);
+
+    assert.match(bothEvidence.r1Diff, /nums\.reduce/);
+    assert.doesNotMatch(bothEvidence.r1Diff, /Array\.isArray/);
+    assert.match(bothEvidence.r1Test, /# pass 1/);
+    assert.match(bothEvidence.r1Feedback, /空数组输入时返回 NaN/);
+
+    assert.match(bothEvidence.r2Diff, /Array\.isArray\(nums\) \|\| nums\.length === 0/);
+    assert.match(bothEvidence.r2Test, /# pass 2/);
+    assert.doesNotMatch(bothEvidence.r2Test, /# pass 1/);
+    assert.deepEqual(bothEvidence.queueItems, ['独立需求 1：整理发布说明', '独立需求 2：清理临时脚本']);
+    assert.equal(bothEvidence.queuePauseReason, 'waiting_acceptance');
+    assert.equal(requests.length, 0, 'Queued independent requirements must still not execute before 验收通过');
+    await captureShot('acceptance-step5-round2-evidence.png');
+
+    // Step 6: Click "验收通过" on Round 2 -> queue drains strictly in order #1 -> #2 & single board card moves to 已完成!
+    await cdp.eval(`document.querySelector('#delivery-summary-panel .delivery-card[data-round-no="2"] [data-action="delivery-accept"]').click()`);
+    await q1Started;
+
+    const midQueueDuringDrain = await cdp.eval(`(async () => {
+      for (let i = 0; i < 40; i++) {
+        const items = [...document.querySelectorAll('#queue-list .queue-item-text')].map(n => n.textContent);
+        if (items.length === 1 && items[0] === '独立需求 2：清理临时脚本') return items;
+        await new Promise(r => setTimeout(r, 50));
+      }
+      return null;
+    })()`);
+    assert.deepEqual(midQueueDuringDrain, ['独立需求 2：清理临时脚本'], 'Item #1 must consume first while #2 remains queued');
+    assert.match(JSON.stringify(requests[0].messages), /独立需求 1：整理发布说明/);
+
+    releaseQ1();
+    await q2Done;
+    assert.equal(requests.length, 2);
+    assert.match(JSON.stringify(requests[1].messages), /独立需求 2：清理临时脚本/);
+    assert.ok(requests[0].endedAt && requests[1].startedAt >= requests[0].endedAt);
+
+    const finalBoard = await cdp.eval(`(async () => {
+      document.querySelector('#sidebar-plugin-views .plugin-view-btn[data-plugin-id="task-board"]').click();
+      for (let i = 0; i < 80; i++) {
+        const cards = [...document.querySelectorAll('#view-plugin-host .tb-card[data-work-id="${workId}"]')];
+        if (cards.length === 1 && cards[0].dataset.column === 'done' && cards[0].textContent.includes('已验收通过')) {
+          return {
+            count: cards.length,
+            totalCards: document.querySelectorAll('#view-plugin-host .tb-card').length,
+            column: cards[0].dataset.column,
+            badge: cards[0].querySelector('.tb-badge')?.textContent || '',
+            roundCountAttr: cards[0].dataset.roundCount,
+          };
+        }
+        await new Promise(r => setTimeout(r, 60));
+      }
+      return null;
+    })()`);
+
+    assert.ok(finalBoard, 'Accepted 2-round work card did not move to 已完成');
+    assert.equal(finalBoard.count, 1);
+    assert.equal(finalBoard.totalCards, 1);
+    assert.equal(finalBoard.column, 'done');
+    assert.equal(finalBoard.roundCountAttr, '2');
+    assert.match(finalBoard.badge, /已验收通过 · 共 2 轮/);
+    await captureShot('acceptance-step6-accepted-done.png');
+
+    assert.deepEqual(cdp.exceptions, [], `Unexpected page exceptions: ${cdp.exceptions.join('; ')}`);
+    assert.deepEqual(cdp.consoleErrors, [], `Unexpected console errors: ${cdp.consoleErrors.join('; ')}`);
+  } finally {
+    releaseQ1?.();
+    server.closeAllConnections?.();
+    server.close();
+    cdp?.close();
+    try { child.kill('SIGTERM'); } catch {}
+    await new Promise(r => setTimeout(r, 400));
+    try { child.kill('SIGKILL'); } catch {}
+    await rm(wtBase, { recursive: true, force: true });
+    await rm(userDataDir, { recursive: true, force: true });
+    await rm(projectDir, { recursive: true, force: true });
+  }
+});
+
+test('Real Electron Agy Dev + Codex Independent Acceptance E2E: mode pill, Task Board owner/round/next, full 2-round handoff inspector, guidance, merge approval & final accept', async () => {
+  const { Orchestrator } = await import('../runtime/orchestrator.mjs');
+  const pairFixturePath = path.join(repoRoot, 'tests', 'fixtures', 'agy-codex-pair-fixture.mjs');
+
+  const userDataDir = await mkdtemp(path.join(tmpdir(), 'sa-e2e-agycodex-data-'));
+  const projectDir = await mkdtemp(path.join(tmpdir(), 'sa-e2e-agycodex-proj-'));
+  const wtBase = await mkdtemp(path.join(tmpdir(), 'sa-e2e-agycodex-wt-'));
+  const fxDir = await mkdtemp(path.join(tmpdir(), 'sa-e2e-agycodex-fx-'));
+
+  execFileSync('git', ['init', '-b', 'main'], { cwd: projectDir, stdio: 'pipe' });
+  execFileSync('git', ['config', 'user.name', 'E2E User'], { cwd: projectDir, stdio: 'pipe' });
+  execFileSync('git', ['config', 'user.email', 'e2e@local'], { cwd: projectDir, stdio: 'pipe' });
+  await writeFile(path.join(projectDir, 'discount.mjs'), 'export function calcPayable(price, percent) {\n  return price;\n}\n', 'utf8');
+  await writeFile(path.join(projectDir, 'test.mjs'), [
+    "import assert from 'node:assert/strict';",
+    "import { calcPayable } from './discount.mjs';",
+    'assert.equal(calcPayable(100, 10), 90);',
+    "console.log('DISCOUNT_HAPPY_PATH_PASS');",
+  ].join('\n'), 'utf8');
+  await writeFile(path.join(projectDir, 'package.json'), JSON.stringify({
+    name: 'agy-codex-e2e',
+    type: 'module',
+    scripts: { test: 'node test.mjs' },
+  }, null, 2), 'utf8');
+  execFileSync('git', ['add', '-A'], { cwd: projectDir, stdio: 'pipe' });
+  execFileSync('git', ['commit', '-m', 'Initial skeleton'], { cwd: projectDir, stdio: 'pipe' });
+
+  const logFile = path.join(fxDir, 'events.jsonl');
+  const stateFile = path.join(fxDir, 'state.json');
+  const mkAgent = (id, role, scenario = 'two-round') => ({
+    id,
+    name: id === 'antigravity' ? 'Antigravity' : 'Codex',
+    vendor: id === 'antigravity' ? 'Google' : 'OpenAI',
+    driverKind: id === 'antigravity' ? 'antigravity-acp' : 'codex-acp',
+    kind: 'external',
+    protocol: 'acp',
+    command: process.execPath,
+    args: [pairFixturePath, `--role=${role}`, `--scenario=${scenario}`, `--log-file=${logFile}`, `--state-file=${stateFile}`],
+    environment: { PATH: process.env.PATH },
+    nativeAcp: true,
+    canExecute: true,
+    enabled: true,
+    capabilities: { sessions: true, resumeSession: true, cancel: true, steering: false, approval: true, usage: false, planMode: true, delegate: false },
+  });
+
+  const dbPath = path.join(userDataDir, 'super-agent.sqlite');
+  const seedStore = new TaskStore(dbPath);
+  const execAgent = mkAgent('antigravity', 'executor');
+  const verifyAgent = mkAgent('codex', 'verifier');
+  const orch = new Orchestrator(seedStore, {
+    worktreeBaseDir: wtBase,
+    taskTimeoutMs: 30000,
+    getAgents: async () => [execAgent, verifyAgent],
+  });
+
+  const convId = randomUUID();
+  const reqId = randomUUID();
+  const goal = '实现折扣金额计算函数 calcPayable(price, percent)';
+  const acceptanceCriteria = 'price < 0 或 percent > 50 时必须抛出 RangeError，并保留现有单测通过';
+  seedStore.reserve(reqId, convId, goal, ['antigravity', 'codex']);
+  seedStore.upsertConversation({ id: convId, title: goal, projectRoot: projectDir });
+
+  const started = await orch.startAgyCodexWorkflow({
+    goal,
+    acceptanceCriteria,
+    conversationId: convId,
+    projectRoot: projectDir,
+    request: reqId,
+    agents: [execAgent, verifyAgent],
+    autoStart: true,
+  });
+  const settled = await started.loopPromise;
+  assert.equal(settled.phase, 'waiting_user_confirmation');
+  const workId = started.workId;
+  const run2Id = settled.currentRunId;
+  const handoffs = seedStore.listHandoffsForWork(workId, { includeArtifacts: true });
+  assert.equal(handoffs.length, 2);
+  seedStore.db.close();
+
+  const port = await getFreePort();
+  const env = { ...process.env };
+  delete env.ELECTRON_RUN_AS_NODE;
+  env.SUPER_AGENT_E2E = '1';
+  env.SUPER_AGENT_USER_DATA = userDataDir;
+  env.SUPER_AGENT_PROJECT_ROOT = projectDir;
+
+  const child = spawn(electronBin, [`--remote-debugging-port=${port}`, repoRoot], {
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let cdp = null;
+
+  try {
+    const target = await waitForPageTarget(port);
+    cdp = new CdpClient(target.webSocketDebuggerUrl);
+    await cdp.send('Runtime.enable');
+
+    const booted = await cdp.eval(`(async () => {
+      for (let i = 0; i < 100; i++) {
+        if (
+          document.readyState === 'complete'
+          && typeof window.desktop?.pauseWorkflow === 'function'
+          && document.getElementById('composer-agy-codex-pill')
+          && document.querySelector('#sidebar-plugin-views .plugin-view-btn[data-plugin-id="task-board"]')
+          && document.querySelector('#threads .thread-entry[data-thread-id="${convId}"] .thread-item')
+        ) {
+          return true;
+        }
+        await new Promise(r => setTimeout(r, 100));
+      }
+      return false;
+    })()`);
+    assert.equal(booted, true, 'Electron did not boot with agy-codex workflow UI');
+
+    // 1. Toggle mode pill
+    const modeCheck = await cdp.eval(`(() => {
+      const agyPill = document.getElementById('composer-agy-codex-pill');
+      agyPill.click();
+      const afterOn = {
+        pressed: agyPill.getAttribute('aria-pressed'),
+        label: document.getElementById('composer-mode-label')?.textContent || '',
+        stored: localStorage.getItem('super-agent.executionMode'),
+      };
+      agyPill.click();
+      return { afterOn, afterOff: localStorage.getItem('super-agent.executionMode') };
+    })()`);
+    assert.equal(modeCheck.afterOn.pressed, 'true');
+    assert.match(modeCheck.afterOn.label, /反重力·Codex验收/);
+    assert.equal(modeCheck.afterOn.stored, 'agy_codex_accept');
+    assert.equal(modeCheck.afterOff, 'step');
+
+    // 2. Inspect Task Board work card showing 当前责任方, 轮次, 下一步 & Codex per-round verdicts
+    const boardView = await cdp.eval(`(async () => {
+      document.querySelector('#sidebar-plugin-views .plugin-view-btn[data-plugin-id="task-board"]').click();
+      for (let i = 0; i < 80; i++) {
+        const card = document.querySelector('#view-plugin-host .tb-card[data-work-id="${workId}"]');
+        if (card) {
+          const toggle = card.querySelector('[data-action="toggle-rounds"]');
+          if (toggle && toggle.getAttribute('aria-expanded') !== 'true') toggle.click();
+          await new Promise(r => setTimeout(r, 40));
+          return {
+            column: card.dataset.column,
+            badge: card.querySelector('.tb-badge')?.textContent || '',
+            text: card.textContent,
+            roundsText: [...card.querySelectorAll('.tb-round-item')].map(n => n.textContent),
+          };
+        }
+        await new Promise(r => setTimeout(r, 60));
+      }
+      return null;
+    })()`);
+    assert.ok(boardView, 'Workflow work card missing on Task Board');
+    assert.equal(boardView.column, 'attention');
+    assert.match(boardView.text, /当前责任方/);
+    assert.match(boardView.text, /下一步/);
+    assert.equal(boardView.roundsText.length, 2);
+    assert.ok(boardView.roundsText.some(t => t.includes('Codex: 需要修改')));
+    assert.ok(boardView.roundsText.some(t => t.includes('Codex: 通过')));
+
+    // 3. Open conversation, inspect workflow loop card + Handoff Inspector + supplementary guidance
+    const convUi = await cdp.eval(`(async () => {
+      const getWf = () => document.querySelector('#delivery-summary-panel .workflow-loop-card[data-work-id="${workId}"]');
+      document.querySelector('#threads .thread-entry[data-thread-id="${convId}"] .thread-item').click();
+      for (let i = 0; i < 80; i++) {
+        if (getWf() && document.querySelector('#exec-approval-rows .exec-inline-btn.approve')) break;
+        await new Promise(r => setTimeout(r, 60));
+      }
+      getWf().querySelector('[data-action="toggle-handoff-inspector"]').click();
+      await new Promise(r => setTimeout(r, 80));
+
+      const wfAfterToggle = getWf();
+      const rounds = [...wfAfterToggle.querySelectorAll('.handoff-round-card')].map(el => ({
+        roundNo: el.dataset.roundNo,
+        verdict: el.dataset.verdict,
+        text: el.textContent,
+        repro: el.querySelector('.handoff-repro-pre')?.textContent || '',
+      }));
+      const hasRerunTag = Boolean(wfAfterToggle.querySelector('.handoff-rerun-tag'));
+
+      wfAfterToggle.querySelector('[data-action="toggle-workflow-guidance"]').click();
+      await new Promise(r => setTimeout(r, 60));
+      const wfWithGuidance = getWf();
+      const gInput = wfWithGuidance.querySelector('.workflow-guidance-input');
+      gInput.value = 'E2E 补充引导：合并前保持日志输出格式';
+      gInput.dispatchEvent(new Event('input'));
+      wfWithGuidance.querySelector('[data-action="submit-workflow-guidance"]').click();
+      await new Promise(r => setTimeout(r, 150));
+
+      return {
+        wfText: (getWf() || wfWithGuidance).textContent,
+        rounds,
+        hasRerunTag,
+        hasGuidanceNote: (await window.desktop.getRun('${run2Id}')).workflowSession.userGuidance.some(g => g.content.includes('合并前保持日志输出格式')),
+      };
+    })()`);
+
+    assert.match(convUi.wfText, /反重力开发 · Codex 独立验收/);
+    assert.match(convUi.wfText, /第 2 轮/);
+    assert.equal(convUi.rounds.length, 2);
+    assert.ok(convUi.rounds[0].text.includes(handoffs[0].candidateCommit.slice(0, 8)));
+    assert.ok(convUi.rounds[1].text.includes(handoffs[1].candidateCommit.slice(0, 8)));
+    assert.equal(convUi.hasRerunTag, true);
+    assert.equal(convUi.hasGuidanceNote, true);
+
+    // 4. Approve Git merge AND complete human acceptance -> workflow done & board card moves to done
+    const afterComplete = await cdp.eval(`(async () => {
+      document.querySelector('#exec-approval-rows .exec-inline-btn.approve').click();
+      for (let i = 0; i < 80; i++) {
+        const acceptBtn = document.querySelector('#delivery-summary-panel .delivery-card[data-round-no="2"] [data-action="delivery-accept"]');
+        if (acceptBtn && !acceptBtn.disabled) break;
+        await new Promise(r => setTimeout(r, 60));
+      }
+      document.querySelector('#delivery-summary-panel .delivery-card[data-round-no="2"] [data-action="delivery-accept"]').click();
+      for (let i = 0; i < 80; i++) {
+        const wf = document.querySelector('#delivery-summary-panel .workflow-loop-card');
+        if (wf && wf.textContent.includes('已完成验收')) break;
+        await new Promise(r => setTimeout(r, 60));
+      }
+      document.querySelector('#sidebar-plugin-views .plugin-view-btn[data-plugin-id="task-board"]').click();
+      for (let i = 0; i < 80; i++) {
+        const c = document.querySelector('#view-plugin-host .tb-card[data-work-id="${workId}"]');
+        if (c && c.dataset.column === 'done') {
+          return {
+            column: c.dataset.column,
+            badge: c.querySelector('.tb-badge')?.textContent || '',
+          };
+        }
+        await new Promise(r => setTimeout(r, 60));
+      }
+      return null;
+    })()`);
+
+    assert.ok(afterComplete);
+    assert.equal(afterComplete.column, 'done');
+    assert.match(afterComplete.badge, /已验收通过/);
+    assert.deepEqual(cdp.exceptions, [], `Unexpected page exceptions: ${cdp.exceptions.join('; ')}`);
+    assert.deepEqual(cdp.consoleErrors, [], `Unexpected console errors: ${cdp.consoleErrors.join('; ')}`);
+  } finally {
+    cdp?.close();
+    try { child.kill('SIGTERM'); } catch {}
+    await new Promise(r => setTimeout(r, 400));
+    try { child.kill('SIGKILL'); } catch {}
+    await rm(fxDir, { recursive: true, force: true });
+    await rm(wtBase, { recursive: true, force: true });
+    await rm(userDataDir, { recursive: true, force: true });
+    await rm(projectDir, { recursive: true, force: true });
+  }
+});
+
+test('Real Electron Runtime UX E2E: busy queue position/error retention, mid-handoff STEER_TARGET_CHANGED, unified progress bar, Task Board CTAs, narrow window & Git merge', async () => {
+  const userDataDir = await mkdtemp(path.join(tmpdir(), 'sa-e2e-rtux-data-'));
+  const projectDir = await mkdtemp(path.join(tmpdir(), 'sa-e2e-rtux-proj-'));
+  const wtBase = await mkdtemp(path.join(tmpdir(), 'sa-e2e-rtux-wt-'));
+  const fxDir = await mkdtemp(path.join(tmpdir(), 'sa-e2e-rtux-fx-'));
+  const gateDir = path.join(fxDir, 'gates');
+  await mkdir(gateDir, { recursive: true });
+
+  execFileSync('git', ['init', '-b', 'main'], { cwd: projectDir, stdio: 'pipe' });
+  execFileSync('git', ['config', 'user.name', 'E2E UX'], { cwd: projectDir, stdio: 'pipe' });
+  execFileSync('git', ['config', 'user.email', 'ux@local'], { cwd: projectDir, stdio: 'pipe' });
+  await writeFile(path.join(projectDir, 'discount.mjs'), 'export function calcPayable(price, percent) {\n  return price;\n}\n', 'utf8');
+  await writeFile(path.join(projectDir, 'test.mjs'), [
+    "import assert from 'node:assert/strict';",
+    "import { calcPayable } from './discount.mjs';",
+    'assert.equal(calcPayable(100, 10), 90);',
+    "console.log('DISCOUNT_HAPPY_PATH_PASS');",
+  ].join('\n'), 'utf8');
+  await writeFile(path.join(projectDir, 'package.json'), JSON.stringify({
+    name: 'runtime-ux-e2e-repo',
+    type: 'module',
+    scripts: { test: 'node test.mjs' },
+  }, null, 2), 'utf8');
+  execFileSync('git', ['add', '-A'], { cwd: projectDir, stdio: 'pipe' });
+  execFileSync('git', ['commit', '-m', 'Initial skeleton'], { cwd: projectDir, stdio: 'pipe' });
+
+  const fixturePath = path.join(fxDir, 'gated-pair.mjs');
+  const stateFile = path.join(fxDir, 'state.json');
+  await writeFile(fixturePath, `
+import { createInterface } from 'node:readline';
+import { execFileSync } from 'node:child_process';
+import { writeFileSync, readFileSync, existsSync, mkdirSync } from 'node:fs';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+const args = new Map(process.argv.slice(2).map(a => { const [k, ...r] = a.split('='); return [k, r.join('=') || '1']; }));
+const role = args.get('--role') || 'executor';
+const gateDir = args.get('--gate-dir') || '';
+const stateFile = args.get('--state-file') || '';
+const lines = createInterface({ input: process.stdin });
+const send = m => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\\n');
+const sessionId = \`\${role}-s-\${randomUUID().slice(0, 6)}\`;
+const nextCount = key => {
+  mkdirSync(path.dirname(stateFile), { recursive: true });
+  let o = {};
+  if (existsSync(stateFile)) { try { o = JSON.parse(readFileSync(stateFile, 'utf8')); } catch {} }
+  const n = Number(o[key] || 0) + 1; o[key] = n;
+  writeFileSync(stateFile, JSON.stringify(o), 'utf8');
+  return n;
+};
+const waitGate = async name => {
+  writeFileSync(path.join(gateDir, \`\${name}.started\`), '1', 'utf8');
+  while (!existsSync(path.join(gateDir, \`\${name}.go\`))) await new Promise(r => setTimeout(r, 50));
+};
+lines.on('line', async line => {
+  if (!line.trim()) return;
+  const { method, id, params } = JSON.parse(line);
+  if (method === 'initialize') { send({ id, result: { protocolVersion: 1, agentInfo: { name: role, version: '1.0' }, agentCapabilities: { loadSession: true } } }); return; }
+  if (method === 'session/new') { send({ id, result: { sessionId, modes: { currentModeId: role === 'verifier' ? 'read-only' : 'workspace-write', availableModes: [{ id: 'read-only', name: 'Read-only' }, { id: 'workspace-write', name: 'Workspace Write' }] } } }); return; }
+  if (method === 'session/set_mode' || method === 'session/set_config_option' || method === 'session/cancel') { send({ id, result: {} }); return; }
+  if (method === 'session/prompt') {
+    const promptText = String(params?.prompt?.[0]?.text ?? '');
+    const cwd = process.cwd();
+    const n = nextCount(role);
+    if (role === 'worker-b') {
+      send({ method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'tool_call', toolCallId: 'wb1', title: 'grep: audit session' } } });
+      await waitGate('worker-b-1');
+      send({ method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done' } } } });
+      send({ id, result: { stopReason: 'end_turn' } });
+      return;
+    }
+    let replyText = '';
+    if (role === 'executor') {
+      const r2 = n > 1 || promptText.includes('需要修改');
+      send({ method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'tool_call', toolCallId: \`ex-\${n}\`, title: r2 ? 'edit discount.mjs' : 'implement discount' } } });
+      await waitGate(\`executor-\${n}\`);
+      if (!r2) {
+        writeFileSync(path.join(cwd, 'discount.mjs'), 'export function calcPayable(p, c) { return Math.round(p * (100 - c)) / 100; }\\n', 'utf8');
+        replyText = 'R1 done';
+      } else {
+        writeFileSync(path.join(cwd, 'discount.mjs'), 'export function calcPayable(p, c) { if (p < 0 || c < 0 || c > 50) throw new RangeError("INVALID"); return Math.round(p * (100 - c)) / 100; }\\n', 'utf8');
+        writeFileSync(path.join(cwd, 'test.mjs'), "import assert from 'node:assert/strict';\\nimport { calcPayable } from './discount.mjs';\\nassert.equal(calcPayable(100, 10), 90);\\nassert.throws(() => calcPayable(-10, 10), RangeError);\\nassert.throws(() => calcPayable(100, 80), RangeError);\\nconsole.log('DISCOUNT_E2E_UX_PASS');\\n", 'utf8');
+        replyText = 'R2 fixed';
+      }
+    } else {
+      send({ method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'tool_call', toolCallId: \`vf-\${n}\`, title: 'npm test' } } });
+      await waitGate(\`verifier-\${n}\`);
+      let negOk = false;
+      try { execFileSync(process.execPath, ['-e', "import('./discount.mjs').then(m => { m.calcPayable(-10, 10); process.exit(1); }).catch(() => process.exit(0))"], { cwd, stdio: 'pipe' }); negOk = true; } catch {}
+      const npmOut = execFileSync('npm', ['test'], { cwd, stdio: 'pipe', encoding: 'utf8' });
+      replyText = negOk
+        ? '\`\`\`json\\n' + JSON.stringify({ verdict: 'passed', summary: 'All boundary cases passed', feedback: 'Approved', blockingReason: '', executedChecks: [{ name: 'npm test', command: 'npm test', ok: true, exitCode: 0, summary: npmOut.trim(), isPriorFailureRerun: n > 1 }], failingCases: [], reproEvidence: npmOut.trim() }) + '\\n\`\`\`'
+        : '\`\`\`json\\n' + JSON.stringify({ verdict: 'changes_requested', summary: 'Missing boundary checks', feedback: 'Reject negative price and percent > 50', blockingReason: '', executedChecks: [{ name: 'npm test', command: 'npm test', ok: true, exitCode: 0, summary: 'pass', isPriorFailureRerun: false }], failingCases: [{ name: 'negative price', command: 'check', expected: 'RangeError', actual: 'negative' }, { name: 'percent > 50', command: 'check', expected: 'RangeError', actual: '20' }], reproEvidence: 'boundary missing' }) + '\\n\`\`\`';
+    }
+    send({ method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: replyText } } } });
+    send({ id, result: { stopReason: 'end_turn' } });
+  }
+});
+`, 'utf8');
+
+  await writeFile(path.join(userDataDir, 'providers.json'), JSON.stringify({
+    customInstances: [
+      { id: 'antigravity', name: 'Antigravity', vendor: 'Google', command: process.execPath, args: [fixturePath, '--role=executor', `--gate-dir=${gateDir}`, `--state-file=${stateFile}`], defaultMode: 'workspace-write', enabled: true },
+      { id: 'codex', name: 'Codex', vendor: 'OpenAI', command: process.execPath, args: [fixturePath, '--role=verifier', `--gate-dir=${gateDir}`, `--state-file=${stateFile}`], defaultMode: 'read-only', enabled: true },
+      { id: 'worker-b', name: '并发审计', vendor: 'Custom', command: process.execPath, args: [fixturePath, '--role=worker-b', `--gate-dir=${gateDir}`, `--state-file=${stateFile}`], defaultMode: 'read-only', enabled: true },
+    ],
+  }, null, 2), 'utf8');
+
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ id: 'cmpl', choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }] }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+
+  await writeFile(path.join(userDataDir, 'app-settings.json'), JSON.stringify({
+    provider: 'openai-compatible',
+    model: 'mock-coord',
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    apiMode: 'chat',
+    encryptedKeys: {},
+    lastProjectRoot: projectDir,
+    worktreeRootMode: 'custom',
+    customWorktreeDir: wtBase,
+  }, null, 2), 'utf8');
+
+  const convA = randomUUID();
+  const convB = randomUUID();
+  const dbPath = path.join(userDataDir, 'super-agent.sqlite');
+  const seedStore = new TaskStore(dbPath);
+  seedStore.upsertConversation({ id: convA, title: 'Runtime UX 验证会话', projectRoot: projectDir });
+  for (let i = 1; i <= 10; i++) {
+    seedStore.addMessage({ conversationId: convA, runId: null, role: i % 2 ? 'user' : 'assistant', content: `上下文 #${i}` });
+  }
+  seedStore.upsertConversation({ id: convB, title: '隔离会话 B', projectRoot: projectDir });
+  const reqB = randomUUID();
+  seedStore.reserve(reqB, convB, '会话 B 并行任务', ['worker-b']);
+  const [taskB] = seedStore.record(
+    '会话 B 并行任务',
+    [{ id: 'tb1', agentId: 'worker-b', roleName: '并发审计', kind: 'execute', mode: 'read-only', objective: '审计缓存', acceptance: 'ok', dependsOn: [] }],
+    reqB,
+    { conversation: convB, projectRoot: projectDir },
+  );
+  seedStore.db.close();
+
+  const port = await getFreePort();
+  const env = { ...process.env };
+  delete env.ELECTRON_RUN_AS_NODE;
+  env.SUPER_AGENT_E2E = '1';
+  env.SUPER_AGENT_USER_DATA = userDataDir;
+  env.SUPER_AGENT_PROJECT_ROOT = projectDir;
+
+  const child = spawn(electronBin, [`--remote-debugging-port=${port}`, repoRoot], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  let cdp = null;
+  const waitMarker = async p => {
+    for (let i = 0; i < 200; i++) {
+      if (existsSync(p)) return;
+      await new Promise(r => setTimeout(r, 60));
+    }
+    throw new Error(`Timed out waiting for ${p}`);
+  };
+
+  try {
+    const target = await waitForPageTarget(port);
+    cdp = new CdpClient(target.webSocketDebuggerUrl);
+    await cdp.send('Runtime.enable');
+
+    await cdp.eval(`(async () => {
+      for (let i = 0; i < 120; i++) {
+        if (document.readyState === 'complete' && document.querySelector('#threads .thread-entry[data-thread-id="${convA}"] .thread-item')) return true;
+        await new Promise(r => setTimeout(r, 80));
+      }
+      throw new Error('Boot timeout');
+    })()`);
+
+    await cdp.eval(`window.desktop.dispatch('${taskB.taskId}')`);
+    await waitMarker(path.join(gateDir, 'worker-b-1.started'));
+
+    // Untouched blank draft hides on switch + A/B isolation
+    await cdp.eval(`(async () => {
+      document.getElementById('new').click();
+      await new Promise(r => setTimeout(r, 60));
+      const blankId = active;
+      document.querySelector('#threads .thread-entry[data-thread-id="${convB}"] .thread-item').click();
+      for (let i = 0; i < 40; i++) { if (active === '${convB}') break; await new Promise(r => setTimeout(r, 40)); }
+      const ta = document.getElementById('draft');
+      ta.value = 'B 草稿';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      if (document.querySelector('#threads .thread-entry[data-thread-id="' + blankId + '"]')) throw new Error('Blank draft leaked in sidebar');
+      document.querySelector('#threads .thread-entry[data-thread-id="${convA}"] .thread-item').click();
+      for (let i = 0; i < 40; i++) { if (active === '${convA}') break; await new Promise(r => setTimeout(r, 40)); }
+    })()`);
+
+    await cdp.eval(`(() => {
+      document.getElementById('composer-agy-codex-pill').click();
+      const ta = document.getElementById('draft');
+      ta.value = '修复 calcPayable 边界';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('assign').click();
+    })()`);
+    await waitMarker(path.join(gateDir, 'executor-1.started'));
+
+    // Enqueue 2 items, verify failed enqueue preserves draft, submit checkpoint steer ("待投递"), then hold draft across handoff!
+    const preHandoff = await cdp.eval(`(async () => {
+      const waitFor = async (fn, n = 100) => { for (let i = 0; i < n; i++) { const v = await fn(); if (v) return v; await new Promise(r => setTimeout(r, 50)); } return null; };
+      await waitFor(() => document.getElementById('assign-label').textContent.trim() === '加入队列' && document.getElementById('plan-summary').textContent.includes('反重力'));
+      const ta = document.getElementById('draft');
+      ta.value = '补文档';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('assign').click();
+      const s1 = await waitFor(() => document.getElementById('saved').textContent.includes('第 1 条') ? document.getElementById('saved').textContent : null);
+      ta.value = '补测试';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', metaKey: true, bubbles: true, cancelable: true }));
+      const s2 = await waitFor(() => document.getElementById('saved').textContent.includes('第 2 条') ? document.getElementById('saved').textContent : null);
+      const longStr = 'fail_' + 'x'.repeat(16020);
+      ta.value = longStr;
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('assign').click();
+      await waitFor(() => (document.getElementById('feedback-bar').textContent || '').includes('加入队列失败'));
+      const preserved = ta.value === longStr;
+      ta.value = '引导反重力注意负数';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('btn-steer').click();
+      const steerStatus = await waitFor(() => {
+        const b = document.getElementById('steer-status-bar');
+        return b && !b.classList.contains('hidden') && b.textContent.includes('待投递') ? b.textContent : null;
+      });
+      ta.focus();
+      ta.value = '仅给反重力看的草稿';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      ta.setSelectionRange(3, 3);
+      return {
+        s1, s2, preserved, steerStatus,
+        stopInSummary: Boolean(document.getElementById('btn-stop-turn').closest('#exec-summary-bar')),
+        hasPlanNoise: [...document.querySelectorAll('.assistant-turn')].some(n => n.textContent.includes('拆解为')),
+      };
+    })()`);
+    assert.match(preHandoff.s1, /已加入队列 · 第 1 条/);
+    assert.match(preHandoff.s2, /已加入队列 · 第 2 条/);
+    assert.equal(preHandoff.preserved, true);
+    assert.match(preHandoff.steerStatus, /待投递.*反重力/);
+    assert.equal(preHandoff.stopInSummary, true);
+    assert.equal(preHandoff.hasPlanNoise, false);
+
+    // Release R1 executor -> Codex R1 verifying -> assert stale draft preserved & conflict bar shown without sending to Codex
+    await writeFile(path.join(gateDir, 'executor-1.go'), '1', 'utf8');
+    await waitMarker(path.join(gateDir, 'verifier-1.started'));
+    const handoffRes = await cdp.eval(`(async () => {
+      for (let i = 0; i < 100; i++) {
+        if ((document.getElementById('plan-summary')?.textContent || '').includes('Codex') && (document.getElementById('steer-status-bar')?.textContent || '').includes('目标已变化')) {
+          document.getElementById('btn-steer').click();
+          for (let j = 0; j < 40; j++) {
+            const c = document.getElementById('steer-conflict-bar');
+            if (c && !c.classList.contains('hidden') && c.textContent.includes('目标已变化')) {
+              return { draft: document.getElementById('draft').value, conflict: c.textContent };
+            }
+            await new Promise(r => setTimeout(r, 40));
+          }
+        }
+        await new Promise(r => setTimeout(r, 60));
+      }
+      return null;
+    })()`);
+    assert.equal(handoffRes?.draft, '仅给反重力看的草稿');
+    assert.match(handoffRes?.conflict || '', /目标已变化/);
+
+    // Advance to Codex Round 2 priority re-verification & approve Git merge
+    await cdp.eval(`(() => {
+      document.querySelector('#steer-conflict-bar [data-steer-conflict-action="keep-draft"]')?.click();
+      const ta = document.getElementById('draft'); ta.value = ''; ta.dispatchEvent(new Event('input', { bubbles: true }));
+    })()`);
+    await writeFile(path.join(gateDir, 'verifier-1.go'), '1', 'utf8');
+    await waitMarker(path.join(gateDir, 'executor-2.started'));
+    await writeFile(path.join(gateDir, 'executor-2.go'), '1', 'utf8');
+    await waitMarker(path.join(gateDir, 'verifier-2.started'));
+
+    const r2Bar = await cdp.eval(`(async () => {
+      for (let i = 0; i < 120; i++) {
+        const s = document.getElementById('plan-summary')?.textContent || '';
+        if (s.includes('正在复验 2 个失败用例') && s.includes('第 2 轮')) {
+          return { summary: s, stopText: document.getElementById('btn-stop-turn')?.textContent?.trim() };
+        }
+        await new Promise(r => setTimeout(r, 60));
+      }
+      return null;
+    })()`);
+    assert.ok(r2Bar);
+    assert.equal(r2Bar.stopText, '停止Codex');
+
+    await writeFile(path.join(gateDir, 'verifier-2.go'), '1', 'utf8');
+    const finalBoardAndMerge = await cdp.eval(`(async () => {
+      for (let i = 0; i < 140; i++) {
+        if (document.querySelector('#exec-approval-rows .exec-approval-row.is-pending .approval-ev-pill')?.textContent) {
+          const btn = document.querySelector('#exec-approval-rows .exec-inline-btn.approve');
+          if (btn && !btn.disabled) break;
+        }
+        await new Promise(r => setTimeout(r, 80));
+      }
+      document.querySelector('#sidebar-plugin-views .plugin-view-btn[data-plugin-id="task-board"]').click();
+      let boardCheck = null;
+      for (let i = 0; i < 80; i++) {
+        const cA = [...document.querySelectorAll('#view-plugin-host .tb-card')].find(c => c.dataset.conversationId === '${convA}');
+        const cB = [...document.querySelectorAll('#view-plugin-host .tb-card')].find(c => c.dataset.conversationId === '${convB}');
+        if (cA?.dataset.column === 'attention' && cB?.dataset.column === 'running') {
+          boardCheck = {
+            aCta: cA.querySelector('.tb-card-cta-btn')?.textContent?.trim(),
+            bBadgeHidden: cB.querySelector('.tb-badge')?.classList.contains('hidden'),
+          };
+          cA.querySelector('.tb-card-cta-btn').click();
+          break;
+        }
+        await new Promise(r => setTimeout(r, 60));
+      }
+      for (let i = 0; i < 60; i++) {
+        const approveBtn = document.querySelector('#exec-approval-rows .exec-inline-btn.approve');
+        if (active === '${convA}' && approveBtn && !approveBtn.disabled) {
+          approveBtn.click();
+          break;
+        }
+        await new Promise(r => setTimeout(r, 50));
+      }
+      for (let i = 0; i < 120; i++) {
+        const st = document.querySelector('#exec-approval-rows .approval-state-tag')?.textContent || '';
+        if (st.includes('已批准')) return { boardCheck, merged: true };
+        await new Promise(r => setTimeout(r, 80));
+      }
+      return { boardCheck, merged: false };
+    })()`);
+    assert.equal(finalBoardAndMerge?.boardCheck?.aCta, '审批合并');
+    assert.equal(finalBoardAndMerge?.boardCheck?.bBadgeHidden, true);
+    assert.equal(finalBoardAndMerge?.merged, true);
+    assert.match(execFileSync('npm', ['test'], { cwd: projectDir, encoding: 'utf8' }), /DISCOUNT_E2E_UX_PASS/);
+    assert.deepEqual(cdp.exceptions, []);
+    assert.deepEqual(cdp.consoleErrors, []);
+  } finally {
+    try { await writeFile(path.join(gateDir, 'worker-b-1.go'), '1', 'utf8'); } catch {}
+    cdp?.close();
+    try { child.kill('SIGTERM'); } catch {}
+    await new Promise(r => setTimeout(r, 400));
+    try { child.kill('SIGKILL'); } catch {}
+    server.close();
+    await rm(fxDir, { recursive: true, force: true });
+    await rm(wtBase, { recursive: true, force: true });
+    await rm(userDataDir, { recursive: true, force: true });
+    await rm(projectDir, { recursive: true, force: true });
+  }
+});
+
+test('Real Electron P1 Enqueue Draft Protection E2E: delayed success, delayed failure, skill preservation on retry, edit-back-to-same-text version guard, and cross-session receipt isolation', async () => {
+  const userDataDir = await mkdtemp(path.join(tmpdir(), 'sa-e2e-p1-data-'));
+  const projectDir = await mkdtemp(path.join(tmpdir(), 'sa-e2e-p1-proj-'));
+  const wtBase = await mkdtemp(path.join(tmpdir(), 'sa-e2e-p1-wt-'));
+  const fxDir = await mkdtemp(path.join(tmpdir(), 'sa-e2e-p1-fx-'));
+  const agentGateDir = path.join(fxDir, 'agent-gates');
+  const enqueueGateDir = path.join(fxDir, 'enqueue-gates');
+  await mkdir(agentGateDir, { recursive: true });
+  await mkdir(enqueueGateDir, { recursive: true });
+
+  await mkdir(path.join(projectDir, '.agents', 'skills', 'e2e-security-guard'), { recursive: true });
+  await writeFile(path.join(projectDir, '.agents', 'skills', 'e2e-security-guard', 'SKILL.md'), [
+    '---',
+    'name: e2e-security-guard',
+    'description: "安全边界检查技能"',
+    '---',
+    '严格校验所有输入边界与权限隔离。',
+  ].join('\n'), 'utf8');
+  await mkdir(path.join(projectDir, '.agents', 'skills', 'e2e-perf-audit'), { recursive: true });
+  await writeFile(path.join(projectDir, '.agents', 'skills', 'e2e-perf-audit', 'SKILL.md'), [
+    '---',
+    'name: e2e-perf-audit',
+    'description: "性能回归审计技能"',
+    '---',
+    '检查延迟回执与大列表渲染性能。',
+  ].join('\n'), 'utf8');
+
+  const fixturePath = path.join(fxDir, 'gated-worker.mjs');
+  await writeFile(fixturePath, `
+import { createInterface } from 'node:readline';
+import { writeFileSync, existsSync } from 'node:fs';
+import path from 'node:path';
+const gateDir = ${JSON.stringify(agentGateDir)};
+const lines = createInterface({ input: process.stdin });
+const send = m => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...m }) + '\\n');
+lines.on('line', async line => {
+  if (!line.trim()) return;
+  const { method, id, params } = JSON.parse(line);
+  if (method === 'initialize') {
+    send({ id, result: { protocolVersion: 1, agentInfo: { name: 'p1-worker', version: '1.0' } } });
+  } else if (method === 'session/new') {
+    send({ id, result: { sessionId: 'p1-sess' } });
+  } else if (method === 'session/prompt') {
+    writeFileSync(path.join(gateDir, 'worker.started'), '1', 'utf8');
+    while (!existsSync(path.join(gateDir, 'worker.go'))) await new Promise(r => setTimeout(r, 40));
+    send({ method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done' } } } });
+    send({ id, result: { stopReason: 'end_turn' } });
+  } else if (method === 'session/cancel') {
+    if (id !== undefined) send({ id, result: null });
+  } else if (id !== undefined) {
+    send({ id, result: {} });
+  }
+});
+`, 'utf8');
+
+  await writeFile(path.join(userDataDir, 'providers.json'), JSON.stringify({
+    customInstances: [
+      { id: 'p1-worker', name: 'P1 阻塞执行器', vendor: 'Test', command: process.execPath, args: [fixturePath], defaultMode: 'read-only', enabled: true },
+    ],
+  }, null, 2), 'utf8');
+
+  const server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ id: 'cmpl', choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }] }));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+
+  await writeFile(path.join(userDataDir, 'app-settings.json'), JSON.stringify({
+    provider: 'openai-compatible',
+    model: 'mock-coord',
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
+    apiMode: 'chat',
+    encryptedKeys: {},
+    lastProjectRoot: projectDir,
+    worktreeRootMode: 'custom',
+    customWorktreeDir: wtBase,
+  }, null, 2), 'utf8');
+
+  const convA = randomUUID();
+  const convB = randomUUID();
+  const seedStore = new TaskStore(path.join(userDataDir, 'super-agent.sqlite'));
+  seedStore.upsertConversation({ id: convA, title: 'P1 会话 A（执行中）', projectRoot: projectDir });
+  seedStore.addMessage({ conversationId: convA, runId: null, role: 'user', content: '启动 P1 长任务' });
+  const reqA = randomUUID();
+  seedStore.reserve(reqA, convA, 'P1 长任务', ['p1-worker']);
+  const [taskA] = seedStore.record(
+    'P1 长任务',
+    [{ id: 'ta1', agentId: 'p1-worker', roleName: '后端', kind: 'execute', mode: 'read-only', objective: '执行长耗时任务', acceptance: 'ok', dependsOn: [] }],
+    reqA,
+    { conversation: convA, projectRoot: projectDir },
+  );
+  seedStore.upsertConversation({ id: convB, title: 'P1 会话 B（对照）', projectRoot: projectDir });
+  seedStore.addMessage({ conversationId: convB, runId: null, role: 'user', content: '会话 B 历史' });
+  seedStore.db.close();
+
+  const port = await getFreePort();
+  const env = { ...process.env };
+  delete env.ELECTRON_RUN_AS_NODE;
+  env.SUPER_AGENT_E2E = '1';
+  env.SUPER_AGENT_E2E_ENQUEUE_GATE_DIR = enqueueGateDir;
+  env.SUPER_AGENT_USER_DATA = userDataDir;
+  env.SUPER_AGENT_PROJECT_ROOT = projectDir;
+
+  const child = spawn(electronBin, [`--remote-debugging-port=${port}`, repoRoot], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  let cdp = null;
+  const waitMarker = async p => {
+    for (let i = 0; i < 200; i++) {
+      if (existsSync(p)) return;
+      await new Promise(r => setTimeout(r, 40));
+    }
+    throw new Error(`Timed out waiting for marker: ${p}`);
+  };
+
+  try {
+    const target = await waitForPageTarget(port);
+    cdp = new CdpClient(target.webSocketDebuggerUrl);
+    await cdp.send('Runtime.enable');
+
+    await cdp.eval(`(async () => {
+      for (let i = 0; i < 120; i++) {
+        if (document.readyState === 'complete' && document.querySelector('#threads .thread-entry[data-thread-id="${convA}"] .thread-item')) return true;
+        await new Promise(r => setTimeout(r, 80));
+      }
+      throw new Error('Boot timeout');
+    })()`);
+
+    // Dispatch Session A task and open convA
+    await cdp.eval(`(async () => {
+      document.querySelector('#threads .thread-entry[data-thread-id="${convA}"] .thread-item').click();
+      for (let i = 0; i < 40; i++) { if (active === '${convA}') break; await new Promise(r => setTimeout(r, 40)); }
+      await window.desktop.dispatch('${taskA.taskId}');
+      for (let i = 0; i < 80; i++) {
+        if (document.getElementById('assign-label')?.textContent?.trim() === '加入队列') break;
+        await new Promise(r => setTimeout(r, 40));
+      }
+    })()`);
+
+    // 1. Delayed success via #assign click: type A1 -> click #assign -> type B1 with caret (4, 4) -> release A1 -> B1 & caret MUST survive!
+    await cdp.eval(`(() => {
+      const ta = document.getElementById('draft');
+      ta.focus();
+      ta.value = 'A1_排队需求';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('assign').click();
+    })()`);
+    await waitMarker(path.join(enqueueGateDir, 'enqueue-1.started'));
+
+    await cdp.eval(`(() => {
+      const ta = document.getElementById('draft');
+      ta.focus();
+      ta.value = '下一条继续写的 B1';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      ta.setSelectionRange(4, 4);
+    })()`);
+    await writeFile(path.join(enqueueGateDir, 'enqueue-1.go'), '1', 'utf8');
+
+    const case1 = await cdp.eval(`(async () => {
+      for (let i = 0; i < 80; i++) {
+        const q = await window.desktop.getQueueState('${convA}');
+        const saved = document.getElementById('saved')?.textContent || '';
+        if (q?.queue?.items?.length === 1 && saved.includes('第 1 条')) {
+          const ta = document.getElementById('draft');
+          return {
+            queueContents: q.queue.items.map(it => it.content),
+            saved,
+            draftVal: ta.value,
+            selStart: ta.selectionStart,
+            selEnd: ta.selectionEnd,
+            focused: document.activeElement === ta,
+          };
+        }
+        await new Promise(r => setTimeout(r, 40));
+      }
+      const q = await window.desktop.getQueueState('${convA}');
+      return {
+        queueContents: q?.queue?.items?.map(it => it.content),
+        saved: document.getElementById('saved')?.textContent || '',
+        draftVal: document.getElementById('draft')?.value,
+      };
+    })()`);
+    assert.deepEqual(case1.queueContents, ['A1_排队需求']);
+    assert.match(case1.saved, /已加入队列 · 第 1 条/);
+    assert.equal(case1.draftVal, '下一条继续写的 B1', 'Delayed enqueue success must preserve user typing B1');
+    assert.equal(case1.selStart, 4);
+    assert.equal(case1.selEnd, 4);
+
+    // 2. Edit-back-to-same-text version guard via Cmd+Enter: submit A_same -> edit tmp -> back to A_same -> release -> new version MUST NOT be cleared!
+    await cdp.eval(`(() => {
+      const ta = document.getElementById('draft');
+      ta.focus();
+      ta.value = 'A_same';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', metaKey: true, bubbles: true, cancelable: true }));
+    })()`);
+    await waitMarker(path.join(enqueueGateDir, 'enqueue-2.started'));
+
+    await cdp.eval(`(() => {
+      const ta = document.getElementById('draft');
+      ta.focus();
+      ta.value = 'A_same_tmp';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      ta.value = 'A_same';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      ta.setSelectionRange(3, 3);
+    })()`);
+    await writeFile(path.join(enqueueGateDir, 'enqueue-2.go'), '1', 'utf8');
+
+    const case2 = await cdp.eval(`(async () => {
+      for (let i = 0; i < 80; i++) {
+        const q = await window.desktop.getQueueState('${convA}');
+        if (q?.queue?.items?.length === 2) {
+          await new Promise(r => setTimeout(r, 80));
+          const ta = document.getElementById('draft');
+          return {
+            queueContents: q.queue.items.map(it => it.content),
+            draftVal: ta.value,
+            selStart: ta.selectionStart,
+            selEnd: ta.selectionEnd,
+          };
+        }
+        await new Promise(r => setTimeout(r, 40));
+      }
+      return null;
+    })()`);
+    assert.deepEqual(case2?.queueContents, ['A1_排队需求', 'A_same']);
+    assert.equal(case2?.draftVal, 'A_same', 'Editing back to same text must be treated as a new draft version and preserved');
+    assert.equal(case2?.selStart, 3);
+    assert.equal(case2?.selEnd, 3);
+
+    // 3a. Delayed failure when user already typed B2: B2 & caret MUST NOT be overwritten by A_fail_1, and failed A_fail_1 can be retried cleanly
+    await cdp.eval(`(() => {
+      const ta = document.getElementById('draft');
+      ta.focus();
+      ta.value = 'A_fail_1';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('assign').click();
+    })()`);
+    await waitMarker(path.join(enqueueGateDir, 'enqueue-3.started'));
+
+    await cdp.eval(`(() => {
+      const ta = document.getElementById('draft');
+      ta.focus();
+      ta.value = '继续写的 B2';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      ta.setSelectionRange(2, 2);
+    })()`);
+    await writeFile(path.join(enqueueGateDir, 'enqueue-3.fail'), '模拟入队超时失败', 'utf8');
+
+    const case3a = await cdp.eval(`(async () => {
+      for (let i = 0; i < 80; i++) {
+        const bar = document.getElementById('enqueue-failed-bar');
+        if (bar && !bar.classList.contains('hidden') && bar.textContent.includes('A_fail_1')) {
+          const ta = document.getElementById('draft');
+          return {
+            draftVal: ta.value,
+            selStart: ta.selectionStart,
+            selEnd: ta.selectionEnd,
+            barText: bar.textContent,
+          };
+        }
+        await new Promise(r => setTimeout(r, 40));
+      }
+      return null;
+    })()`);
+    assert.equal(case3a?.draftVal, '继续写的 B2', 'Delayed failure must NOT overwrite B2 with A_fail_1');
+    assert.equal(case3a?.selStart, 2);
+    assert.equal(case3a?.selEnd, 2);
+
+    // Retry failed A_fail_1 via #enqueue-failed-bar -> enqueue-4 -> B2 stays untouched!
+    await cdp.eval(`(() => { document.querySelector('#enqueue-failed-bar [data-enqueue-failed-action="retry"]').click(); })()`);
+    await waitMarker(path.join(enqueueGateDir, 'enqueue-4.started'));
+    await writeFile(path.join(enqueueGateDir, 'enqueue-4.go'), '1', 'utf8');
+    const case3aRetry = await cdp.eval(`(async () => {
+      for (let i = 0; i < 80; i++) {
+        const q = await window.desktop.getQueueState('${convA}');
+        const barHidden = document.getElementById('enqueue-failed-bar')?.classList.contains('hidden');
+        if (q?.queue?.items?.length === 3 && barHidden) {
+          const ta = document.getElementById('draft');
+          return { queueLen: q.queue.items.length, lastItem: q.queue.items[2].content, draftVal: ta.value, selStart: ta.selectionStart };
+        }
+        await new Promise(r => setTimeout(r, 40));
+      }
+      return null;
+    })()`);
+    assert.equal(case3aRetry?.queueLen, 3);
+    assert.equal(case3aRetry?.lastItem, 'A_fail_1');
+    assert.equal(case3aRetry?.draftVal, '继续写的 B2');
+    assert.equal(case3aRetry?.selStart, 2);
+
+    // 3b. Delayed failure when user did NOT type anything afterward -> A_fail_2 MUST be retained in #draft for immediate retry
+    await cdp.eval(`(() => {
+      const ta = document.getElementById('draft');
+      ta.focus();
+      ta.value = 'A_fail_2';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', metaKey: true, bubbles: true, cancelable: true }));
+    })()`);
+    await waitMarker(path.join(enqueueGateDir, 'enqueue-5.started'));
+    await writeFile(path.join(enqueueGateDir, 'enqueue-5.fail'), '服务繁忙请重试', 'utf8');
+
+    const case3b = await cdp.eval(`(async () => {
+      for (let i = 0; i < 80; i++) {
+        const ta = document.getElementById('draft');
+        const directFb = document.getElementById('direct-feedback');
+        const fbVisible = Boolean(directFb && !directFb.classList.contains('hidden'));
+        const errText = fbVisible ? (directFb.textContent || '') : '';
+        const savedErr = document.getElementById('saved')?.textContent || '';
+        if (errText.includes('加入队列失败') && savedErr.includes('加入队列失败') && ta.value === 'A_fail_2') {
+          return { draftVal: ta.value, fbVisible, errText, savedErr };
+        }
+        await new Promise(r => setTimeout(r, 40));
+      }
+      const directFb = document.getElementById('direct-feedback');
+      const fbVisible = Boolean(directFb && !directFb.classList.contains('hidden'));
+      return {
+        draftVal: document.getElementById('draft')?.value,
+        fbVisible,
+        errText: fbVisible ? (directFb?.textContent || '') : '',
+        savedErr: document.getElementById('saved')?.textContent || '',
+      };
+    })()`);
+    assert.equal(case3b.draftVal, 'A_fail_2', 'When user did not touch input, delayed failure must restore A_fail_2 into #draft');
+    assert.equal(case3b.fbVisible, true, 'Visible #direct-feedback error bar must appear when exec detail is collapsed');
+    assert.match(case3b.errText || '', /加入队列失败/);
+    assert.match(case3b.savedErr || '', /加入队列失败/);
+
+    // 3c. Attach skills -> enqueue fails -> directly retry -> persisted skillIds match initial submission
+    const skillAttachOk = await cdp.eval(`(async () => {
+      const ta = document.getElementById('draft');
+      ta.focus();
+      ta.value = '';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+
+      const attachSkill = async skillId => {
+        document.getElementById('composer-slash-btn').click();
+        for (let i = 0; i < 60; i++) {
+          const pop = document.getElementById('slash-popover');
+          const opt = pop && !pop.classList.contains('hidden')
+            ? [...pop.querySelectorAll('.mention-option')].find(btn => btn.textContent.includes(skillId))
+            : null;
+          if (opt) {
+            opt.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+            return true;
+          }
+          await new Promise(r => setTimeout(r, 40));
+        }
+        return false;
+      };
+
+      const s1 = await attachSkill('e2e-security-guard');
+      const s2 = await attachSkill('e2e-perf-audit');
+      const chips = [...document.querySelectorAll('#directive-chips .skill-chip')].map(n => n.textContent || '');
+      ta.value = 'A_skill_retry';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      document.getElementById('assign').click();
+      return { s1, s2, chips };
+    })()`);
+    assert.equal(skillAttachOk.s1, true, 'Must attach e2e-security-guard via slash menu');
+    assert.equal(skillAttachOk.s2, true, 'Must attach e2e-perf-audit via slash menu');
+    assert.equal(skillAttachOk.chips.length, 2, 'Two skill chips must be rendered before enqueue');
+
+    await waitMarker(path.join(enqueueGateDir, 'enqueue-6.started'));
+    const firstSkillPayload = JSON.parse(await readFile(path.join(enqueueGateDir, 'enqueue-6.started'), 'utf8'));
+    assert.deepEqual(
+      firstSkillPayload.directives?.skillIds,
+      ['e2e-security-guard', 'e2e-perf-audit'],
+      'Initial enqueue submission must carry both attached skillIds',
+    );
+
+    await writeFile(path.join(enqueueGateDir, 'enqueue-6.fail'), '技能入队临时失败', 'utf8');
+    const afterSkillFail = await cdp.eval(`(async () => {
+      for (let i = 0; i < 80; i++) {
+        const ta = document.getElementById('draft');
+        const directFb = document.getElementById('direct-feedback');
+        const fbVisible = Boolean(directFb && !directFb.classList.contains('hidden'));
+        const chips = [...document.querySelectorAll('#directive-chips .skill-chip')].map(n => n.textContent || '');
+        if (fbVisible && (directFb.textContent || '').includes('加入队列失败') && ta.value === 'A_skill_retry' && chips.length === 2) {
+          return { draftVal: ta.value, fbText: directFb.textContent, chips };
+        }
+        await new Promise(r => setTimeout(r, 40));
+      }
+      return {
+        draftVal: document.getElementById('draft')?.value,
+        fbText: document.getElementById('direct-feedback')?.textContent,
+        chips: [...document.querySelectorAll('#directive-chips .skill-chip')].map(n => n.textContent || ''),
+      };
+    })()`);
+    assert.equal(afterSkillFail.draftVal, 'A_skill_retry', 'Failed enqueue must restore draft text');
+    assert.equal(afterSkillFail.chips.length, 2, 'Failed enqueue must restore both attached skill chips');
+    assert.ok(afterSkillFail.chips.some(t => t.includes('e2e-security-guard')));
+    assert.ok(afterSkillFail.chips.some(t => t.includes('e2e-perf-audit')));
+
+    // Directly retry without re-attaching skills or modifying draft text
+    await cdp.eval(`document.getElementById('assign').click()`);
+    await waitMarker(path.join(enqueueGateDir, 'enqueue-7.started'));
+    const retrySkillPayload = JSON.parse(await readFile(path.join(enqueueGateDir, 'enqueue-7.started'), 'utf8'));
+    assert.deepEqual(
+      retrySkillPayload.directives?.skillIds,
+      firstSkillPayload.directives?.skillIds,
+      'Retried enqueue payload skillIds must match the initial submission',
+    );
+    await writeFile(path.join(enqueueGateDir, 'enqueue-7.go'), '1', 'utf8');
+
+    const persistedSkillRetry = await cdp.eval(`(async () => {
+      for (let i = 0; i < 80; i++) {
+        const q = await window.desktop.getQueueState('${convA}');
+        const match = q?.queue?.items?.find(it => it.content === 'A_skill_retry');
+        const chipsLeft = document.querySelectorAll('#directive-chips .skill-chip').length;
+        if (match && chipsLeft === 0) {
+          return { skillIds: match.directives?.skillIds || [], chipsLeft };
+        }
+        await new Promise(r => setTimeout(r, 40));
+      }
+      return null;
+    })()`);
+    assert.deepEqual(
+      persistedSkillRetry?.skillIds,
+      ['e2e-security-guard', 'e2e-perf-audit'],
+      'Persisted queue item after direct retry must preserve exact initial skillIds',
+    );
+    assert.equal(persistedSkillRetry?.chipsLeft, 0);
+
+    // 4. Switch conversation before receipt arrives -> convB draft/focus/caret/toast unaffected!
+    await cdp.eval(`(async () => {
+      document.querySelector('#threads .thread-entry[data-thread-id="${convB}"] .thread-item').click();
+      for (let i = 0; i < 40; i++) { if (active === '${convB}') break; await new Promise(r => setTimeout(r, 40)); }
+      const ta = document.getElementById('draft');
+      ta.value = '会话 B 正在编辑';
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+      document.querySelector('#threads .thread-entry[data-thread-id="${convA}"] .thread-item').click();
+      for (let i = 0; i < 40; i++) { if (active === '${convA}') break; await new Promise(r => setTimeout(r, 40)); }
+      const ta2 = document.getElementById('draft');
+      ta2.focus();
+      ta2.value = 'A_cross_switch';
+      ta2.dispatchEvent(new Event('input', { bubbles: true }));
+      ta2.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', metaKey: true, bubbles: true, cancelable: true }));
+    })()`);
+    await waitMarker(path.join(enqueueGateDir, 'enqueue-8.started'));
+
+    await cdp.eval(`(async () => {
+      document.querySelector('#threads .thread-entry[data-thread-id="${convB}"] .thread-item').click();
+      for (let i = 0; i < 40; i++) { if (active === '${convB}') break; await new Promise(r => setTimeout(r, 40)); }
+      const ta = document.getElementById('draft');
+      ta.focus();
+      ta.setSelectionRange(4, 4);
+    })()`);
+    await writeFile(path.join(enqueueGateDir, 'enqueue-8.go'), '1', 'utf8');
+
+    const case4 = await cdp.eval(`(async () => {
+      for (let i = 0; i < 80; i++) {
+        const qa = await window.desktop.getQueueState('${convA}');
+        if (qa?.queue?.items?.some(it => it.content === 'A_cross_switch')) {
+          await new Promise(r => setTimeout(r, 100));
+          const qb = await window.desktop.getQueueState('${convB}');
+          const ta = document.getElementById('draft');
+          return {
+            activeId: active,
+            bDraftVal: ta.value,
+            bFocused: document.activeElement === ta,
+            bSelStart: ta.selectionStart,
+            bSelEnd: ta.selectionEnd,
+            bQueueLen: qb?.queue?.items?.length || 0,
+            savedVisible: document.getElementById('saved')?.classList.contains('visible'),
+            savedText: document.getElementById('saved')?.textContent || '',
+            qaItems: qa.queue.items.map(it => it.content),
+          };
+        }
+        await new Promise(r => setTimeout(r, 40));
+      }
+      return null;
+    })()`);
+    assert.equal(case4?.activeId, convB);
+    assert.equal(case4?.bDraftVal, '会话 B 正在编辑');
+    assert.equal(case4?.bFocused, true);
+    assert.equal(case4?.bSelStart, 4);
+    assert.equal(case4?.bSelEnd, 4);
+    assert.equal(case4?.bQueueLen, 0);
+    assert.equal(case4?.savedVisible && case4?.savedText?.includes('已加入队列'), false, 'convA toast must NOT appear while viewing convB');
+    assert.ok(case4?.qaItems?.includes('A_cross_switch'));
+  } finally {
+    try { await writeFile(path.join(agentGateDir, 'worker.go'), '1', 'utf8'); } catch {}
+    for (let i = 1; i <= 10; i++) {
+      try { await writeFile(path.join(enqueueGateDir, `enqueue-${i}.go`), '1', 'utf8'); } catch {}
+    }
+    cdp?.close();
+    try { child.kill('SIGTERM'); } catch {}
+    await new Promise(r => setTimeout(r, 400));
+    try { child.kill('SIGKILL'); } catch {}
+    server.close();
+    await rm(fxDir, { recursive: true, force: true });
+    await rm(wtBase, { recursive: true, force: true });
     await rm(userDataDir, { recursive: true, force: true });
     await rm(projectDir, { recursive: true, force: true });
   }

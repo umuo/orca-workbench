@@ -1,6 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, protocol, screen } from 'electron';
 import { existsSync, statSync, watch } from 'node:fs';
-import { readFile, writeFile, rename } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, rename } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
@@ -45,6 +45,10 @@ protocol.registerSchemesAsPrivileged([
 const isE2E = process.env.SUPER_AGENT_E2E === '1';
 if (process.env.SUPER_AGENT_USER_DATA) {
   app.setPath('userData', process.env.SUPER_AGENT_USER_DATA);
+} else {
+  // Reuse the original Electron profile for existing installations.
+  const legacyProfile = path.join(app.getPath('appData'), 'Super Agent');
+  if (isExistingDir(legacyProfile)) app.setPath('userData', legacyProfile);
 }
 
 const rawDefaultRoot = process.env.SUPER_AGENT_PROJECT_ROOT || fileURLToPath(new URL('.', import.meta.url));
@@ -111,9 +115,9 @@ function installNativeMenu() {
   const isMac = process.platform === 'darwin';
   const template = [
     ...(isMac ? [{
-      label: app.name || 'Super Agent',
+      label: app.name || 'Orca',
       submenu: [
-        { role: 'about', label: '关于 Super Agent' },
+        { role: 'about', label: '关于 Orca' },
         { type: 'separator' },
         {
           label: '设置…',
@@ -123,11 +127,11 @@ function installNativeMenu() {
         { type: 'separator' },
         { role: 'services', label: '服务' },
         { type: 'separator' },
-        { role: 'hide', label: '隐藏 Super Agent' },
+        { role: 'hide', label: '隐藏 Orca' },
         { role: 'hideOthers', label: '隐藏其他' },
         { role: 'unhide', label: '全部显示' },
         { type: 'separator' },
-        { role: 'quit', label: '退出 Super Agent' },
+        { role: 'quit', label: '退出 Orca' },
       ],
     }] : []),
     {
@@ -200,7 +204,7 @@ function installNativeMenu() {
 
 function openWindow(windowState = {}, windowStateFile = null) {
   const win = new BrowserWindow({
-    title: 'Super Agent',
+    title: 'Orca',
     show: false,
     x: windowState.x,
     y: windowState.y,
@@ -264,7 +268,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     ]);
     const userDataDir = app.getPath('userData');
     logger.setFile(path.join(userDataDir, 'logs', 'super-agent.log'));
-    logger.info('app', 'Super Agent starting', {
+    logger.info('app', 'Orca starting', {
       version: app.getVersion(),
       electron: process.versions.electron,
       node: process.versions.node,
@@ -386,7 +390,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
 
     let latestCoordinatorMeta = {
       agentId: 'super-agent',
-      agentName: '协调 Agent (Super Agent)',
+      agentName: '协调 Agent (Orca)',
       driverKind: 'mastra-coordinator',
       supportsLiveDelivery: true,
     };
@@ -407,7 +411,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
         } else {
           latestCoordinatorMeta = {
             agentId: 'super-agent',
-            agentName: '协调 Agent (Super Agent)',
+            agentName: '协调 Agent (Orca)',
             driverKind: 'mastra-coordinator',
             supportsLiveDelivery: true,
           };
@@ -740,6 +744,12 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       ]);
       const runIds = store.listConversationRunIds(conversationId);
       for (const runId of runIds) {
+        try {
+          const wf = store.getWorkflowSessionByRun(runId);
+          if (wf && !['completed'].includes(wf.phase)) {
+            orchestrator.pauseAgyCodexWorkflow(wf.workId, '对话已删除');
+          }
+        } catch {}
         const hasPendingApproval = Boolean(
           store.db.prepare("SELECT 1 FROM sa_approvals WHERE run_id=? AND decision='pending' LIMIT 1").get(runId),
         );
@@ -795,9 +805,30 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
         execution: turnQueue.getExecutionState(conversationId),
       };
     });
-    handle('queue:enqueue', payload => {
+    let e2eEnqueueGateSeq = 0;
+    const e2eEnqueueGateDir = isE2E ? String(process.env.SUPER_AGENT_E2E_ENQUEUE_GATE_DIR || '').trim() : '';
+    handle('queue:enqueue', async payload => {
       if (!payload || typeof payload !== 'object') throw new Error('Invalid queue payload');
       const { conversationId, content, mentions = [], directives = {}, executionMode = 'step', team = [] } = payload;
+      if (e2eEnqueueGateDir) {
+        const seq = ++e2eEnqueueGateSeq;
+        await mkdir(e2eEnqueueGateDir, { recursive: true });
+        await writeFile(
+          path.join(e2eEnqueueGateDir, `enqueue-${seq}.started`),
+          JSON.stringify({ seq, conversationId, content: String(content ?? ''), directives }),
+          'utf8',
+        );
+        const goFile = path.join(e2eEnqueueGateDir, `enqueue-${seq}.go`);
+        const failFile = path.join(e2eEnqueueGateDir, `enqueue-${seq}.fail`);
+        while (true) {
+          if (existsSync(failFile)) {
+            const failMsg = (await readFile(failFile, 'utf8').catch(() => '')).trim() || 'E2E_DELAYED_ENQUEUE_FAILED';
+            throw new Error(failMsg);
+          }
+          if (existsSync(goFile)) break;
+          await new Promise(r => setTimeout(r, 25));
+        }
+      }
       const convRow = store.db.prepare('SELECT latest_run_id FROM sa_conversations WHERE id=?').get(conversationId);
       const runId = convRow?.latest_run_id ?? null;
       const res = store.enqueueMessage({
@@ -916,6 +947,19 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
 
     async function executeFollowUpTurn({ runId, text, team, mentions, executionMode, extra = {} }) {
       const run = store.getRun(runId);
+      const isSteerCheckpoint = Boolean(extra?.isSteerCheckpoint);
+      if (!isSteerCheckpoint && run.workflowSession?.mode === 'agy_codex_accept' && run.workflowSession.phase !== 'completed') {
+        const guidanceRes = orchestrator.addAgyCodexGuidance(run.workflowSession.workId, text.trim());
+        const latestRun = store.getRun(guidanceRes.session?.currentRunId || runId);
+        return {
+          reply: `已补充引导到「反重力开发 · Codex 独立验收」当前第 ${guidanceRes.session?.currentRoundNo || 1} 轮流程。`,
+          addedTasks: [],
+          run: {
+            ...latestRun,
+            execution: run.conversationId ? turnQueue.getExecutionState(run.conversationId) : null,
+          },
+        };
+      }
       const allAgents = await listAgents();
       const roles = store.listRoles();
       const directives = await parseTurnDirectives(text, extra);
@@ -927,7 +971,6 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       const model = await settings.resolve();
       const coordMeta = await syncCoordinatorMeta();
 
-      const isSteerCheckpoint = Boolean(extra?.isSteerCheckpoint);
       if (run.conversationId && !isSteerCheckpoint) {
         store.addMessage({
           conversationId: run.conversationId,
@@ -1049,8 +1092,9 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
         : extractMentionsFromText(directives.text, roles, allAgents);
 
       // Enforce T02 immediately before reserving or calling the supervisor model.
-      const resolvedMentions = resolveMentions(rawMentions, roles, allAgents, team);
-      const model = await settings.resolve();
+      const resolvedMentions = executionMode === 'agy_codex_accept'
+        ? []
+        : resolveMentions(rawMentions, roles, allAgents, team);
       const coordMeta = await syncCoordinatorMeta();
 
       const previous = store.reserve(request, conversation, goal, team);
@@ -1068,7 +1112,12 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
         role: 'user',
         content: goal.trim(),
         mentions: resolvedMentions,
-        metadata: { kind: 'direct_user', skills: directives.skillIds, goalMode: directives.goalMode },
+        metadata: {
+          kind: 'direct_user',
+          skills: directives.skillIds,
+          goalMode: directives.goalMode,
+          ...(executionMode === 'agy_codex_accept' ? { workflowMode: 'agy_codex_accept' } : {}),
+        },
       });
 
       let emittedRunId = null;
@@ -1083,6 +1132,34 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       activeDirectConversations.add(conversation);
       emitConversationReplying(conversation, true, null);
       try {
+        if (executionMode === 'agy_codex_accept') {
+          const started = await orchestrator.startAgyCodexWorkflow({
+            goal: directives.text || goal.trim(),
+            conversationId: conversation,
+            projectRoot: activeProjectRoot,
+            request,
+            mentions: resolvedMentions,
+            budget: store.policy,
+            skipUserMessage: true,
+            userMessageId: userMsg.id,
+            agents: allAgents,
+            autoStart: true,
+          });
+          emittedRunId = started.runId;
+          turnHandle.updateRunId(emittedRunId);
+          void started.loopPromise?.catch(() => {});
+          return {
+            mode: 'orchestrate',
+            workflowMode: 'agy_codex_accept',
+            workId: started.workId,
+            runId: started.runId,
+            workflowSession: started.workflowSession,
+            tasks: started.tasks,
+            messages: store.listMessages(conversation),
+          };
+        }
+
+        const model = await settings.resolve();
         const { handleUserTurn } = await import('./runtime/supervisor.mjs');
         const outcome = await handleUserTurn({
           goal: directives.text,
@@ -1167,7 +1244,9 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
         outcomeState = 'failed';
         errorMessage = err?.message || 'PLANNING_FAILED';
         store.db.prepare("UPDATE sa_requests SET state='FAILED' WHERE request=?").run(request);
-        if (err?.code === 'MENTION_AGENT_UNAVAILABLE') throw err;
+        if (['MENTION_AGENT_UNAVAILABLE', 'WORKFLOW_DRIVER_UNAVAILABLE', 'WORKFLOW_GIT_REQUIRED'].includes(err?.code)) {
+          throw err;
+        }
         throw new Error(err?.message || 'PLANNING_FAILED');
       } finally {
         activeDirectConversations.delete(conversation);
@@ -1231,6 +1310,32 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     handle('approval:resolve', (approvalId, decision, actionDigest) =>
       orchestrator.resolveApproval(approvalId, decision, actionDigest)
     );
+    handle('delivery:ensure', (runId, opts = {}) => store.ensureDeliveryForRun(runId, opts || {}));
+    handle('delivery:accept', payload => orchestrator.acceptDelivery(payload || {}));
+    handle('delivery:request_changes', payload => orchestrator.requestDeliveryChanges(payload || {}));
+    handle('delivery:list_work', workId => store.listDeliveriesForWork(workId));
+    handle('workflow:pause', workId => {
+      if (typeof workId !== 'string' || !workId.trim()) throw new Error('Invalid workId');
+      return orchestrator.pauseAgyCodexWorkflow(workId.trim());
+    });
+    handle('workflow:resume', async workId => {
+      if (typeof workId !== 'string' || !workId.trim()) throw new Error('Invalid workId');
+      return orchestrator.resumeAgyCodexWorkflow(workId.trim(), { awaitLoop: false });
+    });
+    handle('workflow:retry_verify', async workId => {
+      if (typeof workId !== 'string' || !workId.trim()) throw new Error('Invalid workId');
+      return orchestrator.retryAgyCodexVerification(workId.trim(), { awaitLoop: false });
+    });
+    handle('workflow:add_guidance', payload => {
+      const workId = payload?.workId;
+      const content = payload?.content;
+      if (typeof workId !== 'string' || !workId.trim()) throw new Error('Invalid workId');
+      return orchestrator.addAgyCodexGuidance(workId.trim(), content);
+    });
+    handle('workflow:handoffs', workId => {
+      if (typeof workId !== 'string' || !workId.trim()) return [];
+      return store.listHandoffsForWork(workId.trim(), { includeArtifacts: true });
+    });
     handle('events:replay', (runId, afterSeq, limit) => store.replayEvents(runId, afterSeq, limit));
 
     const windowStateFile = path.join(userDataDir, 'window-state.json');
@@ -1244,7 +1349,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
         defaultId: 0,
         cancelId: 0,
         title: '存在正在执行的子任务',
-        message: `当前有 ${getActiveWorkerCount()} 个子 Agent 任务正在运行，确定要退出 Super Agent 吗？`,
+        message: `当前有 ${getActiveWorkerCount()} 个子 Agent 任务正在运行，确定要退出 Orca 吗？`,
         detail: '退出后未完成的尝试将在下次启动时标记为「中断待核查」，不会自动重放。',
       });
       if (choice === 0) e.preventDefault();
@@ -1259,7 +1364,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       shutdownAllWorkers();
       pluginRegistry.shutdownAll();
       turnQueue.destroy();
-      logger.info('app', 'Super Agent shutting down cleanly');
+      logger.info('app', 'Orca shutting down cleanly');
       try { store.db.close(); } catch {}
     });
 

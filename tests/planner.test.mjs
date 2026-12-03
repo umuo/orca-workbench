@@ -4,7 +4,7 @@ import { validatePlan, planningTools } from '../runtime/planner.mjs';
 
 const team = [{id:'codex',name:'Codex'}];
 const sample = {id:'backend',agentId:'codex',objective:'提出接口设计',acceptance:'给出请求和响应示例',dependsOn:[]};
-test('Super Agent tools expose only permitted members and preserve validated ownership', async () => {
+test('Orca tools expose only permitted members and preserve validated ownership', async () => {
   let plan;
   const tools = planningTools(team,tasks => { plan = tasks; });
   assert.deepEqual(await tools.list_agents.execute({}),team);

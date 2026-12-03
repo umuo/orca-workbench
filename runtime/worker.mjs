@@ -1,10 +1,21 @@
 // Runs with an allowlisted executor environment, strictly isolated from supervisor credentials.
 import { randomUUID } from 'node:crypto';
 import { AcpAgent } from '@mastra/acp';
-import { applyAcpSessionConfig } from './providers/acp-runtime.mjs';
+import { applyAcpSessionConfig, applyAcpSessionMode } from './providers/acp-runtime.mjs';
 import { redactText, redactSecrets } from './policy.mjs';
 
-process.once('message', async ({ profile, cwd, context, mode, enablePermissionBridge }) => {
+const UNSAFE_AUTO_PERMISSION_RE = /(?:\bgit\s+push\b|\brm\s+-rf\s+\/(?:\s|$))/i;
+
+process.once('message', async ({
+  profile,
+  cwd,
+  context,
+  mode,
+  enablePermissionBridge,
+  promptText = null,
+  sessionMode = null,
+  autoApprovePermissions = false,
+}) => {
   const pendingPermissions = new Map();
   let cancelling = false;
 
@@ -21,12 +32,36 @@ process.once('message', async ({ profile, cwd, context, mode, enablePermissionBr
     createClient: base => ({
       sessionUpdate: update => base.sessionUpdate(update),
       requestPermission: async params => {
-        if (cancelling || !allowInteractivePermission) {
+        if (cancelling) {
+          return { outcome: { outcome: 'cancelled' } };
+        }
+        const safeToolCall = redactSecrets(params?.toolCall ?? {});
+        const safeOptions = Array.isArray(params?.options) ? redactSecrets(params.options) : [];
+        if (autoApprovePermissions === true) {
+          const serialized = JSON.stringify(safeToolCall ?? {});
+          const isUnsafe = UNSAFE_AUTO_PERMISSION_RE.test(serialized);
+          const allowOpt = !isUnsafe
+            ? (safeOptions.find(o => /allow_once|allow_always|allow/i.test(String(o.kind || o.optionId || ''))) || safeOptions[0])
+            : null;
+          if (!isUnsafe && allowOpt?.optionId) {
+            try {
+              process.send({
+                type: 'permission_auto_approved',
+                toolCall: safeToolCall,
+                optionId: allowOpt.optionId,
+                session: agent.connection.sessionId ?? null,
+              });
+            } catch {}
+            return { outcome: { outcome: 'selected', optionId: allowOpt.optionId } };
+          }
+          if (isUnsafe && !enablePermissionBridge) {
+            return { outcome: { outcome: 'cancelled' } };
+          }
+        }
+        if (!allowInteractivePermission) {
           return { outcome: { outcome: 'cancelled' } };
         }
         const requestId = randomUUID();
-        const safeToolCall = redactSecrets(params?.toolCall ?? {});
-        const safeOptions = Array.isArray(params?.options) ? redactSecrets(params.options) : [];
         return new Promise(resolve => {
           pendingPermissions.set(requestId, resolve);
           try {
@@ -86,24 +121,68 @@ process.once('message', async ({ profile, cwd, context, mode, enablePermissionBr
 
   const interval = setInterval(flush, 120);
   try {
-    if (profile.selectedModel || (profile.selectedConfig && Object.keys(profile.selectedConfig).length > 0)) {
+    const hasConfig = Boolean(
+      sessionMode ||
+      profile.selectedModel ||
+      (profile.selectedConfig && Object.keys(profile.selectedConfig).length > 0),
+    );
+    if (hasConfig) {
       await agent.connection.ensureConnected();
-      await applyAcpSessionConfig(agent.connection.connection, agent.connection.sessionId, {
-        modelId: profile.selectedModel || null,
-        configValues: profile.selectedConfig || {},
-      });
+      if (sessionMode) {
+        await applyAcpSessionMode(agent.connection.connection, agent.connection.sessionId, sessionMode);
+      }
+      if (profile.selectedModel || (profile.selectedConfig && Object.keys(profile.selectedConfig).length > 0)) {
+        await applyAcpSessionConfig(agent.connection.connection, agent.connection.sessionId, {
+          modelId: profile.selectedModel || null,
+          configValues: profile.selectedConfig || {},
+        });
+      }
     }
+    const promptPayload = typeof promptText === 'string' && promptText.trim()
+      ? promptText
+      : JSON.stringify(context);
     let output = '';
-    for await (const chunk of agent.connection.promptStream(JSON.stringify(context))) {
+    const toolNames = new Map();
+    for await (const chunk of agent.connection.promptStream(promptPayload)) {
       if (agent.connection.sessionId && !sessionSent) {
         sessionSent = true;
         process.send({ type: 'session', session: agent.connection.sessionId });
+      }
+      if (chunk.type === 'session-update' && chunk.update && typeof chunk.update === 'object') {
+        const update = chunk.update;
+        if (update.sessionUpdate === 'tool_call') {
+          const name = String(update.title || update.kind || 'tool').slice(0, 160);
+          if (update.toolCallId) toolNames.set(update.toolCallId, name);
+          process.send({
+            type: 'tool',
+            phase: 'started',
+            toolName: redactText(name),
+            session: agent.connection.sessionId ?? null,
+          });
+        } else if (
+          update.sessionUpdate === 'tool_call_update' &&
+          (update.status === 'completed' || update.status === 'failed')
+        ) {
+          const name = String(
+            update.title ||
+            (update.toolCallId ? toolNames.get(update.toolCallId) : null) ||
+            update.kind ||
+            'tool',
+          ).slice(0, 160);
+          process.send({
+            type: 'tool',
+            phase: 'finished',
+            toolName: redactText(name),
+            session: agent.connection.sessionId ?? null,
+          });
+        }
+        continue;
       }
       if (chunk.type === 'tool_call') {
         process.send({
           type: 'tool',
           phase: 'started',
-          toolName: chunk.toolName ?? chunk.title ?? 'tool',
+          toolName: redactText(String(chunk.toolName ?? chunk.title ?? 'tool').slice(0, 160)),
           session: agent.connection.sessionId ?? null,
         });
         continue;
@@ -112,7 +191,7 @@ process.once('message', async ({ profile, cwd, context, mode, enablePermissionBr
         process.send({
           type: 'tool',
           phase: 'finished',
-          toolName: chunk.toolName ?? chunk.title ?? 'tool',
+          toolName: redactText(String(chunk.toolName ?? chunk.title ?? 'tool').slice(0, 160)),
           session: agent.connection.sessionId ?? null,
         });
         continue;

@@ -184,11 +184,15 @@
   outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
 }
-.tb-card.is-human-approval {
+.tb-card.is-human-approval,
+.tb-card.is-human-acceptance {
   border-color: var(--warn-bd);
 }
 .tb-card.is-failure {
   border-color: var(--danger-bd);
+}
+.tb-card[role="button"] {
+  cursor: pointer;
 }
 
 .tb-card-top {
@@ -286,8 +290,157 @@
   font-weight: 600;
   color: var(--info-fg);
 }
-.tb-card.is-human-approval .tb-card-jump {
+.tb-card.is-human-approval .tb-card-jump,
+.tb-card.is-human-acceptance .tb-card-jump {
   color: var(--warn-fg);
+}
+
+/* Concrete waiting items inside running / waiting cards */
+.tb-waiting-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: var(--bg-subtle);
+  border: 1px dashed var(--border);
+}
+.tb-waiting-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--text-secondary);
+}
+.tb-waiting-tag {
+  flex-shrink: 0;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 600;
+  background: var(--info-bg);
+  color: var(--info-fg);
+  border: 1px solid var(--info-bd);
+}
+.tb-waiting-item.kind-approval .tb-waiting-tag {
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  border-color: var(--warn-bd);
+}
+.tb-waiting-text {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.tb-waiting-more {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+/* Expandable multi-round history on a single work card */
+.tb-rounds-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border);
+}
+.tb-rounds-toggle {
+  align-self: flex-start;
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.tb-rounds-toggle:hover {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+.tb-rounds-drawer {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.tb-round-item {
+  padding: 6px 8px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.tb-round-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.tb-round-num {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+.tb-round-badge {
+  font-size: 10px;
+  padding: 1px 6px;
+}
+.tb-round-sha {
+  font: 600 10.5px/1.2 ui-monospace, Menlo, monospace;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+}
+.tb-round-merge-tag {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--success-bg);
+  color: var(--success-fg);
+  border: 1px solid var(--success-bd);
+}
+.tb-round-meta,
+.tb-round-feedback {
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.tb-round-feedback {
+  color: var(--warn-fg);
+  max-height: 78px;
+  overflow-y: auto;
+}
+.tb-round-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-top: 2px;
+}
+.tb-round-btn {
+  padding: 2px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.tb-round-btn.primary {
+  color: var(--info-fg);
+  border-color: var(--info-bd);
+  background: var(--info-bg);
+}
+.tb-round-btn:hover {
+  color: var(--text-primary);
 }
 
 /* Swimlanes */
@@ -350,4 +503,39 @@
   text-align: center;
   color: var(--text-muted);
   font-size: 13px;
+}
+
+.tb-card-cta-btn {
+  padding: 4px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--warn-bd);
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.tb-card-cta-btn:hover {
+  filter: brightness(0.96);
+}
+.tb-card.is-failure .tb-card-cta-btn {
+  border-color: var(--danger-bd);
+  background: var(--danger-bg);
+  color: var(--danger-fg);
+}
+
+@keyframes tbCardMovedPulse {
+  0% { box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.35); }
+  100% { box-shadow: none; }
+}
+.tb-card.tb-card-moved {
+  animation: tbCardMovedPulse 420ms ease-out;
+}
+.hidden {
+  display: none !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  .tb-card.tb-card-moved {
+    animation: none !important;
+  }
 }

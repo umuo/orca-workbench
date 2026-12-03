@@ -4,7 +4,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_ROLES } from './roles.mjs';
 import { DEFAULT_POLICY, computeActionDigest, computeSha256, redactSecrets } from './policy.mjs';
-import { resolveApprovalEvidence } from './approval-evidence.mjs';
+import { resolveApprovalEvidence, resolveDeliveryEvidence } from './approval-evidence.mjs';
 
 function normalizeProjectRootPath(dirPath) {
   if (!dirPath || typeof dirPath !== 'string' || !dirPath.trim()) return null;
@@ -51,6 +51,7 @@ export class TaskStore {
     this.db = new DatabaseSync(file);
     this.policy = { ...DEFAULT_POLICY, ...(options.policy ?? {}) };
     this.listeners = new Set();
+    this.activeTestsByRun = new Map();
     this.#initSchema();
     this.#seedDefaultRoles();
     this.#reconcileOnBoot();
@@ -265,6 +266,117 @@ export class TaskStore {
       );
       CREATE INDEX IF NOT EXISTS idx_sa_steers_conv_run
         ON sa_steers(conversation_id, run_id, created);
+      CREATE TABLE IF NOT EXISTS sa_deliveries (
+        id TEXT PRIMARY KEY,
+        work_id TEXT NOT NULL,
+        run_id TEXT NOT NULL UNIQUE REFERENCES sa_runs(id),
+        conversation_id TEXT,
+        round_no INTEGER NOT NULL DEFAULT 1,
+        title TEXT NOT NULL,
+        summary TEXT,
+        branch TEXT,
+        commit_sha TEXT,
+        merge_approval_id TEXT REFERENCES sa_approvals(id),
+        diff_artifact_id TEXT,
+        test_artifact_id TEXT,
+        review_task_id TEXT,
+        acceptance_status TEXT NOT NULL DEFAULT 'pending',
+        acceptance_feedback TEXT,
+        accepted_at TEXT,
+        followup_run_id TEXT,
+        created TEXT NOT NULL,
+        updated TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_sa_deliveries_work_round
+        ON sa_deliveries(work_id, round_no);
+      CREATE INDEX IF NOT EXISTS idx_sa_deliveries_conv
+        ON sa_deliveries(conversation_id, acceptance_status);
+      CREATE TABLE IF NOT EXISTS sa_legacy_followup_audit (
+        id TEXT PRIMARY KEY,
+        original_parent_run_id TEXT NOT NULL,
+        run_id TEXT NOT NULL UNIQUE,
+        work_id TEXT,
+        conversation_id TEXT,
+        delivery_id TEXT,
+        delivery_acceptance_status TEXT,
+        delivery_followup_run_id TEXT,
+        canonical_run_id TEXT,
+        resolution TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        sibling_run_ids_json TEXT NOT NULL DEFAULT '[]',
+        migrated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_sa_legacy_followup_audit_parent
+        ON sa_legacy_followup_audit(original_parent_run_id);
+      CREATE INDEX IF NOT EXISTS idx_sa_legacy_followup_audit_work
+        ON sa_legacy_followup_audit(work_id);
+      CREATE TABLE IF NOT EXISTS sa_workflow_sessions (
+        work_id TEXT PRIMARY KEY,
+        conversation_id TEXT,
+        mode TEXT NOT NULL,
+        project_root TEXT,
+        original_goal TEXT NOT NULL,
+        acceptance_criteria TEXT NOT NULL DEFAULT '',
+        executor_agent_id TEXT NOT NULL,
+        verifier_agent_id TEXT NOT NULL,
+        current_run_id TEXT,
+        current_round_no INTEGER NOT NULL DEFAULT 1,
+        phase TEXT NOT NULL DEFAULT 'developing',
+        owner_role TEXT NOT NULL DEFAULT 'executor',
+        owner_label TEXT NOT NULL DEFAULT '',
+        next_step TEXT NOT NULL DEFAULT '',
+        paused INTEGER NOT NULL DEFAULT 0,
+        pause_reason TEXT,
+        blocking_reason TEXT,
+        max_rounds INTEGER NOT NULL DEFAULT 4,
+        user_guidance_json TEXT NOT NULL DEFAULT '[]',
+        test_command TEXT,
+        target_branch TEXT,
+        created TEXT NOT NULL,
+        updated TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_sa_workflow_sessions_conv
+        ON sa_workflow_sessions(conversation_id, updated);
+      CREATE TABLE IF NOT EXISTS sa_handoffs (
+        id TEXT PRIMARY KEY,
+        work_id TEXT NOT NULL,
+        run_id TEXT NOT NULL UNIQUE,
+        delivery_id TEXT UNIQUE,
+        conversation_id TEXT,
+        round_no INTEGER NOT NULL DEFAULT 1,
+        original_goal TEXT NOT NULL,
+        acceptance_criteria TEXT NOT NULL DEFAULT '',
+        base_commit TEXT,
+        candidate_commit TEXT,
+        branch TEXT,
+        diff_artifact_id TEXT,
+        diff_summary TEXT,
+        executor_agent_id TEXT,
+        executor_task_id TEXT,
+        executor_test_artifact_id TEXT,
+        executor_test_json TEXT NOT NULL DEFAULT 'null',
+        prior_failed_checks_json TEXT NOT NULL DEFAULT '[]',
+        prior_feedback TEXT,
+        user_guidance_json TEXT NOT NULL DEFAULT '[]',
+        verifier_agent_id TEXT,
+        verifier_task_id TEXT,
+        verifier_workspace_path TEXT,
+        verifier_checked_out_commit TEXT,
+        verdict TEXT NOT NULL DEFAULT 'pending',
+        verdict_summary TEXT,
+        verdict_feedback TEXT,
+        blocking_reason TEXT,
+        executed_checks_json TEXT NOT NULL DEFAULT '[]',
+        failing_cases_json TEXT NOT NULL DEFAULT '[]',
+        repro_evidence TEXT,
+        verification_artifact_id TEXT,
+        attempt_count INTEGER NOT NULL DEFAULT 0,
+        verified_at TEXT,
+        created TEXT NOT NULL,
+        updated TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_sa_handoffs_work_round
+        ON sa_handoffs(work_id, round_no);
     `);
 
     // Forward-compatible column migrations for existing SQLite databases (T15).
@@ -274,7 +386,12 @@ export class TaskStore {
     this.#ensureColumn('sa_runs', 'budget_json', "TEXT NOT NULL DEFAULT '{}'");
     this.#ensureColumn('sa_runs', 'project_root', 'TEXT');
     this.#ensureColumn('sa_runs', 'repair_rounds', 'INTEGER NOT NULL DEFAULT 0');
+    this.#ensureColumn('sa_runs', 'work_id', 'TEXT');
+    this.#ensureColumn('sa_runs', 'parent_run_id', 'TEXT');
+    this.#ensureColumn('sa_runs', 'delivery_round', 'INTEGER NOT NULL DEFAULT 1');
+    this.#ensureColumn('sa_runs', 'workflow_mode', 'TEXT');
     this.#ensureColumn('sa_runs', 'updated', 'TEXT');
+    this.#migrateDuplicateParentRunsAndCreateIndex();
 
     this.#ensureColumn('sa_tasks', 'acceptance_state', "TEXT NOT NULL DEFAULT 'pending'");
     this.#ensureColumn('sa_tasks', 'parent_id', 'TEXT');
@@ -299,6 +416,114 @@ export class TaskStore {
     this.#ensureColumn('sa_conversations', 'manual_title', 'INTEGER NOT NULL DEFAULT 0');
 
     this.#migrateConversations();
+  }
+
+  #migrateDuplicateParentRunsAndCreateIndex() {
+    this.transaction(() => {
+      const hasUniqueIdx = Boolean(
+        this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_sa_runs_parent_run_unique'").get(),
+      );
+      this.db.prepare("UPDATE sa_runs SET parent_run_id = NULL WHERE parent_run_id IS NOT NULL AND TRIM(parent_run_id) = ''").run();
+      if (!hasUniqueIdx) {
+        this.db
+          .prepare('UPDATE sa_runs SET parent_run_id = TRIM(parent_run_id) WHERE parent_run_id IS NOT NULL AND parent_run_id != TRIM(parent_run_id)')
+          .run();
+      }
+
+      const duplicateParents = this.db.prepare(`
+        SELECT parent_run_id, COUNT(*) AS dup_count
+        FROM sa_runs
+        WHERE parent_run_id IS NOT NULL
+        GROUP BY parent_run_id
+        HAVING COUNT(*) > 1
+        ORDER BY parent_run_id ASC
+      `).all();
+
+      if (duplicateParents.length > 0) {
+        const nowIso = new Date().toISOString();
+        const selectChildren = this.db.prepare(`
+          SELECT id, work_id, conversation, status, delivery_round, goal, created, updated, rowid
+          FROM sa_runs
+          WHERE parent_run_id = ?
+          ORDER BY created ASC, rowid ASC, id ASC
+        `);
+        const selectParentRun = this.db.prepare('SELECT id, work_id, conversation FROM sa_runs WHERE id = ?');
+        const selectDelivery = this.db.prepare(`
+          SELECT id, work_id, run_id, conversation_id, round_no, acceptance_status, followup_run_id
+          FROM sa_deliveries
+          WHERE run_id = ?
+        `);
+        const detachParent = this.db.prepare('UPDATE sa_runs SET parent_run_id = NULL WHERE id = ?');
+        const insertAudit = this.db.prepare(`
+          INSERT OR IGNORE INTO sa_legacy_followup_audit(
+            id, original_parent_run_id, run_id, work_id, conversation_id,
+            delivery_id, delivery_acceptance_status, delivery_followup_run_id,
+            canonical_run_id, resolution, reason, sibling_run_ids_json, migrated_at
+          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)
+        `);
+        const repairConvLatest = this.db.prepare('UPDATE sa_conversations SET latest_run_id = ? WHERE latest_run_id = ?');
+
+        const resolveAuditScope = (dup, parentRow, delivery, parentRunId) => {
+          const nonEmpty = val => (typeof val === 'string' && val.trim() ? val.trim() : null);
+          return {
+            workId: nonEmpty(dup.work_id) || nonEmpty(parentRow?.work_id) || nonEmpty(delivery?.work_id) || parentRunId,
+            conversationId: nonEmpty(dup.conversation) || nonEmpty(parentRow?.conversation) || nonEmpty(delivery?.conversation_id) || null,
+          };
+        };
+
+        for (const group of duplicateParents) {
+          const parentRunId = group.parent_run_id;
+          const children = selectChildren.all(parentRunId);
+          if (children.length <= 1) continue;
+
+          const parentRow = selectParentRun.get(parentRunId) || null;
+          const delivery = selectDelivery.get(parentRunId) || null;
+          const siblingRunIds = children.map(c => c.id);
+          const siblingRunIdsJson = JSON.stringify(siblingRunIds);
+          const trimmedFollowup = typeof delivery?.followup_run_id === 'string' && delivery.followup_run_id.trim()
+            ? delivery.followup_run_id.trim()
+            : null;
+          const resolvedByFollowup = Boolean(trimmedFollowup && siblingRunIds.includes(trimmedFollowup));
+          const canonicalRunId = resolvedByFollowup ? trimmedFollowup : null;
+          const resolution = resolvedByFollowup ? 'resolved_by_delivery_followup' : 'unresolved_ambiguous';
+          const reason = resolvedByFollowup
+            ? 'non_canonical_duplicate_detached'
+            : (!delivery
+                ? 'missing_delivery'
+                : (!trimmedFollowup ? 'missing_delivery_followup_run_id' : 'delivery_followup_mismatch'));
+
+          for (const dup of children) {
+            if (resolvedByFollowup && dup.id === canonicalRunId) continue;
+            detachParent.run(dup.id);
+            const scope = resolveAuditScope(dup, parentRow, delivery, parentRunId);
+            insertAudit.run(
+              randomUUID(),
+              parentRunId,
+              dup.id,
+              scope.workId,
+              scope.conversationId,
+              delivery?.id ?? null,
+              delivery?.acceptance_status ?? null,
+              trimmedFollowup,
+              canonicalRunId,
+              resolution,
+              reason,
+              siblingRunIdsJson,
+              nowIso,
+            );
+            if (resolvedByFollowup) {
+              repairConvLatest.run(canonicalRunId, dup.id);
+            }
+          }
+        }
+      }
+
+      this.db.exec(`
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_sa_runs_parent_run_unique
+          ON sa_runs(parent_run_id)
+          WHERE parent_run_id IS NOT NULL;
+      `);
+    });
   }
 
   #migrateConversations() {
@@ -437,6 +662,21 @@ export class TaskStore {
           nowIso,
         );
       }
+
+      this.db.prepare(`
+        UPDATE sa_workflow_sessions
+        SET paused = 1,
+            pause_reason = ?,
+            owner_role = 'user',
+            owner_label = '已暂停 · 应用中断',
+            next_step = '核查当前轮次记录后点击「继续流程」或「重试验收」',
+            updated = ?
+        WHERE phase IN ('developing', 'handoff_ready', 'verifying', 'reworking')
+          AND paused = 0
+      `).run(
+        '应用重启导致流程中断，已保留当前轮次进度；核查后可点击「继续流程」或「重试验收」。',
+        nowIso,
+      );
     });
   }
 
@@ -526,7 +766,11 @@ export class TaskStore {
       timestamp,
       payload: safePayload,
     };
-    this.#emit(runtimeEvent);
+    if (Array.isArray(extra.eventBuffer)) {
+      extra.eventBuffer.push(runtimeEvent);
+    } else {
+      this.#emit(runtimeEvent);
+    }
     return runtimeEvent;
   }
 
@@ -570,7 +814,10 @@ export class TaskStore {
     return null;
   }
 
-  record(goal, plan, request, meta = {}) {
+  #insertRunWithPlan(goal, plan, request, meta = {}, eventBuffer = null) {
+    if (!Array.isArray(plan) || plan.length === 0) {
+      throw new Error('EMPTY_PLAN');
+    }
     if (plan.length > this.policy.maxTasksPerRun) {
       const err = new Error(`Plan exceeds maxTasksPerRun (${this.policy.maxTasksPerRun})`);
       err.code = 'BUDGET_TASKS_EXCEEDED';
@@ -585,92 +832,110 @@ export class TaskStore {
       }
     }
     const safeGoal = redactSecrets(goal);
-    return this.transaction(() => {
-      const run = randomUUID();
-      this.db.prepare(
-        'INSERT INTO sa_runs(id,goal,conversation,mentions_json,status,budget_json,project_root) VALUES(?,?,?,?,?,?,?)'
-      ).run(
-        run,
-        safeGoal,
-        meta.conversation ?? null,
-        JSON.stringify(meta.mentions ?? []),
-        'ACTIVE',
-        JSON.stringify(meta.budget ?? this.policy),
-        meta.projectRoot ?? null,
-      );
-      if (request) {
-        this.db.prepare("UPDATE sa_requests SET state='PLANNED',run=? WHERE request=?").run(run, request);
-      }
+    const run = randomUUID();
+    const workId = (typeof meta.workId === 'string' && meta.workId.trim()) ? meta.workId.trim() : run;
+    const parentRunId = (typeof meta.parentRunId === 'string' && meta.parentRunId.trim()) ? meta.parentRunId.trim() : null;
+    const deliveryRound = Number.isInteger(meta.deliveryRound) && meta.deliveryRound > 0 ? meta.deliveryRound : 1;
+    const workflowMode = (typeof meta.workflowMode === 'string' && meta.workflowMode.trim()) ? meta.workflowMode.trim() : null;
+    this.db.prepare(
+      'INSERT INTO sa_runs(id,goal,conversation,mentions_json,status,budget_json,project_root,work_id,parent_run_id,delivery_round,workflow_mode) VALUES(?,?,?,?,?,?,?,?,?,?,?)'
+    ).run(
+      run,
+      safeGoal,
+      meta.conversation ?? null,
+      JSON.stringify(meta.mentions ?? []),
+      'ACTIVE',
+      JSON.stringify(meta.budget ?? this.policy),
+      meta.projectRoot ?? null,
+      workId,
+      parentRunId,
+      deliveryRound,
+      workflowMode,
+    );
+    if (request) {
+      this.db.prepare("UPDATE sa_requests SET state='PLANNED',run=? WHERE request=?").run(run, request);
+    }
 
-      const keyToTaskId = new Map();
-      const created = plan.map(spec => {
-        const taskId = randomUUID();
-        keyToTaskId.set(spec.id, taskId);
-        const safeSpec = redactSecrets({
-          ...spec,
-          kind: spec.kind || 'execute',
-          roleId: spec.roleId ?? null,
-          depth: spec.depth ?? 1,
-        });
-        const initialState = spec.state || (spec.dependsOn?.length ? 'BLOCKED' : 'READY');
-        const maxRetries = spec.maxRetries ?? this.policy.maxRetriesPerTask;
-        this.db.prepare(`
-          INSERT INTO sa_tasks(id,run,plan_key,spec,state,acceptance_state,parent_id,role_id,kind,depth,max_retries,version)
-          VALUES(?,?,?,?,?,'pending',?,?,?,?,?,1)
-        `).run(
-          taskId, run, spec.id, JSON.stringify(safeSpec), initialState,
-          spec.parentId ?? null, spec.roleId ?? null, safeSpec.kind, safeSpec.depth, maxRetries,
-        );
-        return { taskId, spec: safeSpec, state: initialState };
+    const keyToTaskId = new Map();
+    const created = plan.map(spec => {
+      const taskId = randomUUID();
+      keyToTaskId.set(spec.id, taskId);
+      const safeSpec = redactSecrets({
+        ...spec,
+        kind: spec.kind || 'execute',
+        roleId: spec.roleId ?? null,
+        depth: spec.depth ?? 1,
       });
+      const initialState = spec.state || (spec.dependsOn?.length ? 'BLOCKED' : 'READY');
+      const maxRetries = spec.maxRetries ?? this.policy.maxRetriesPerTask;
+      this.db.prepare(`
+        INSERT INTO sa_tasks(id,run,plan_key,spec,state,acceptance_state,parent_id,role_id,kind,depth,max_retries,version)
+        VALUES(?,?,?,?,?,'pending',?,?,?,?,?,1)
+      `).run(
+        taskId, run, spec.id, JSON.stringify(safeSpec), initialState,
+        spec.parentId ?? null, spec.roleId ?? null, safeSpec.kind, safeSpec.depth, maxRetries,
+      );
+      return { taskId, spec: safeSpec, state: initialState };
+    });
 
-      const depStmt = this.db.prepare('INSERT OR IGNORE INTO sa_task_dependencies(task_id,depends_on_task_id) VALUES(?,?)');
-      for (const item of created) {
-        for (const depKey of item.spec.dependsOn ?? []) {
-          const depTaskId = keyToTaskId.get(depKey);
-          if (depTaskId) depStmt.run(item.taskId, depTaskId);
-        }
-        this.event(item.taskId, null, 'task.created', {
-          state: item.state,
-          planKey: item.spec.id,
-          agentId: item.spec.agentId,
-          roleId: item.spec.roleId,
-          kind: item.spec.kind,
-        }, { runId: run, agentId: item.spec.agentId });
+    const depStmt = this.db.prepare('INSERT OR IGNORE INTO sa_task_dependencies(task_id,depends_on_task_id) VALUES(?,?)');
+    for (const item of created) {
+      for (const depKey of item.spec.dependsOn ?? []) {
+        const depTaskId = keyToTaskId.get(depKey);
+        if (depTaskId) depStmt.run(item.taskId, depTaskId);
       }
+      this.event(item.taskId, null, 'task.created', {
+        state: item.state,
+        planKey: item.spec.id,
+        agentId: item.spec.agentId,
+        roleId: item.spec.roleId,
+        kind: item.spec.kind,
+      }, { runId: run, agentId: item.spec.agentId, eventBuffer });
+    }
 
-      if (meta.conversation) {
-        this.upsertConversation({
-          id: meta.conversation,
-          title: safeGoal,
-          projectRoot: meta.projectRoot ?? null,
-          latestRunId: run,
-        });
-        if (meta.skipUserMessage && typeof meta.userMessageId === 'string' && meta.userMessageId) {
-          this.db.prepare('UPDATE sa_messages SET run_id=?, metadata_json=? WHERE id=?')
-            .run(run, JSON.stringify({ kind: 'initial_goal' }), meta.userMessageId);
-        } else if (!meta.skipUserMessage) {
-          this.addMessage({
-            conversationId: meta.conversation,
-            runId: run,
-            role: 'user',
-            content: safeGoal,
-            mentions: meta.mentions ?? [],
-            metadata: { kind: 'initial_goal' },
-          });
-        }
-        const summaryLines = created.map(c => `- [${c.spec.id}] ${c.spec.roleName ? `@${c.spec.roleName} (${c.spec.agent || c.spec.agentId})` : (c.spec.agent || c.spec.agentId || 'Agent')}: ${c.spec.objective}`).join('\n');
+    if (meta.conversation) {
+      this.upsertConversation({
+        id: meta.conversation,
+        title: safeGoal,
+        projectRoot: meta.projectRoot ?? null,
+        latestRunId: run,
+      });
+      if (meta.skipUserMessage && typeof meta.userMessageId === 'string' && meta.userMessageId) {
+        this.db.prepare('UPDATE sa_messages SET run_id=?, metadata_json=? WHERE id=?')
+          .run(run, JSON.stringify({ kind: 'initial_goal' }), meta.userMessageId);
+      } else if (!meta.skipUserMessage) {
+        this.addMessage({
+          conversationId: meta.conversation,
+          runId: run,
+          role: 'user',
+          content: safeGoal,
+          mentions: meta.mentions ?? [],
+          metadata: { kind: 'initial_goal' },
+        }, { eventBuffer });
+      }
+      const summaryLines = created.map(c => `- [${c.spec.id}] ${c.spec.roleName ? `@${c.spec.roleName} (${c.spec.agent || c.spec.agentId})` : (c.spec.agent || c.spec.agentId || 'Agent')}: ${c.spec.objective}`).join('\n');
+      if (!meta.skipPlanMessage) {
         this.addMessage({
           conversationId: meta.conversation,
           runId: run,
           role: 'assistant',
           content: `已拆解为 ${created.length} 个子任务：\n${summaryLines}`,
           metadata: { kind: 'plan_created', taskCount: created.length },
-        });
+        }, { eventBuffer });
       }
+    }
 
-      return created.map(item => this.get(item.taskId));
-    });
+    return {
+      runId: run,
+      workId,
+      parentRunId,
+      deliveryRound,
+      tasks: created.map(item => this.get(item.taskId)),
+    };
+  }
+
+  record(goal, plan, request, meta = {}) {
+    return this.transaction(() => this.#insertRunWithPlan(goal, plan, request, meta).tasks);
   }
 
   upsertConversation({ id, title, projectRoot = null, latestRunId = null, overwriteTitle = false }) {
@@ -749,9 +1014,14 @@ export class TaskStore {
       this.db.prepare('DELETE FROM sa_requests WHERE conversation=?').run(id);
 
       for (const runId of runIds) {
+        this.activeTestsByRun.delete(runId);
+        this.db.prepare('DELETE FROM sa_legacy_followup_audit WHERE run_id=? OR original_parent_run_id=?').run(runId, runId);
+        this.db.prepare('DELETE FROM sa_handoffs WHERE run_id=? OR work_id=?').run(runId, runId);
+        this.db.prepare('DELETE FROM sa_workflow_sessions WHERE work_id=? OR current_run_id=?').run(runId, runId);
         this.db.prepare('DELETE FROM sa_messages WHERE run_id=?').run(runId);
         this.db.prepare('DELETE FROM sa_requests WHERE run=?').run(runId);
         this.db.prepare('DELETE FROM sa_events WHERE run_id=? OR task IN (SELECT id FROM sa_tasks WHERE run=?)').run(runId, runId);
+        this.db.prepare('DELETE FROM sa_deliveries WHERE run_id=?').run(runId);
         this.db.prepare('DELETE FROM sa_artifacts WHERE run_id=?').run(runId);
         this.db.prepare('DELETE FROM sa_approvals WHERE run_id=?').run(runId);
         this.db.prepare('DELETE FROM sa_usage WHERE run_id=?').run(runId);
@@ -762,6 +1032,10 @@ export class TaskStore {
         this.db.prepare('DELETE FROM sa_runs WHERE id=?').run(runId);
       }
 
+      this.db.prepare('DELETE FROM sa_legacy_followup_audit WHERE conversation_id=?').run(id);
+      this.db.prepare('DELETE FROM sa_handoffs WHERE conversation_id=?').run(id);
+      this.db.prepare('DELETE FROM sa_workflow_sessions WHERE conversation_id=?').run(id);
+      this.db.prepare('DELETE FROM sa_deliveries WHERE conversation_id=?').run(id);
       this.db.prepare('DELETE FROM sa_queued_messages WHERE conversation_id=?').run(id);
       this.db.prepare('DELETE FROM sa_conversation_queue_state WHERE conversation_id=?').run(id);
       this.db.prepare('DELETE FROM sa_steers WHERE conversation_id=?').run(id);
@@ -779,9 +1053,10 @@ export class TaskStore {
     return result;
   }
 
-  addMessage({ conversationId, runId = null, role, content, mentions = [], metadata = {} }) {
+  addMessage({ conversationId, runId = null, role, content, mentions = [], metadata = {} }, options = {}) {
     if (!conversationId || typeof conversationId !== 'string') throw new Error('INVALID_CONVERSATION_ID');
     if (!['user', 'assistant', 'system'].includes(role)) throw new Error('INVALID_MESSAGE_ROLE');
+    const eventBuffer = Array.isArray(options?.eventBuffer) ? options.eventBuffer : null;
     const id = randomUUID();
     const safeContent = redactSecrets(String(content ?? ''));
     const safeMentions = redactSecrets(Array.isArray(mentions) ? mentions : []);
@@ -808,10 +1083,10 @@ export class TaskStore {
       if (firstTask) {
         this.event(firstTask.id, null, 'conversation.message', {
           messageId: id, role, content: safeContent.slice(0, 600),
-        }, { runId });
+        }, { runId, eventBuffer });
       }
     } else {
-      this.#emit({
+      const msgEvt = {
         schemaVersion: 1,
         eventId: randomUUID(),
         conversationId,
@@ -819,7 +1094,9 @@ export class TaskStore {
         type: 'conversation.message',
         timestamp: created,
         payload: { messageId: id, role, content: safeContent.slice(0, 600) },
-      });
+      };
+      if (eventBuffer) eventBuffer.push(msgEvt);
+      else this.#emit(msgEvt);
     }
     return record;
   }
@@ -1093,13 +1370,1396 @@ export class TaskStore {
     });
   }
 
-  getRun(runId) {
+  #resolveRunConversationId(runId, runRow = null) {
+    const direct = typeof runRow?.conversation === 'string' && runRow.conversation.trim()
+      ? runRow.conversation.trim()
+      : null;
+    if (direct) return direct;
+    try {
+      const req = this.db
+        .prepare("SELECT conversation FROM sa_requests WHERE run=? AND conversation IS NOT NULL AND TRIM(conversation) != '' ORDER BY rowid DESC LIMIT 1")
+        .get(runId);
+      if (req?.conversation) return req.conversation.trim();
+      const conv = this.db
+        .prepare('SELECT id FROM sa_conversations WHERE latest_run_id=? ORDER BY rowid DESC LIMIT 1')
+        .get(runId);
+      if (conv?.id) return conv.id;
+    } catch {}
+    return null;
+  }
+
+  #loadRunCoreData(runId) {
     const row = this.db.prepare('SELECT * FROM sa_runs WHERE id=?').get(runId);
-    if (!row) throw new Error('Run not found');
+    if (!row) return null;
     const tasks = this.tasks(runId);
     const rawApprovals = this.listApprovals(runId);
     const artifacts = this.listArtifacts(runId);
     const workspaces = this.listWorkspaces(runId);
+    const activeTests = this.listActiveTests(runId);
+    return { row, tasks, rawApprovals, artifacts, workspaces, activeTests };
+  }
+
+  #buildRoundWaitingItems({ runId, tasks = [], rawApprovals = [], activeTests = [] } = {}) {
+    const items = [];
+    for (const t of activeTests) {
+      items.push({
+        kind: 'test',
+        id: t.id,
+        command: t.command || '测试',
+        label: `运行测试：${t.command || '项目测试'}`,
+        runId,
+        taskId: t.taskId || null,
+      });
+    }
+    const approvalTaskIds = new Set();
+    for (const ap of rawApprovals) {
+      if (ap.decision !== 'pending') continue;
+      if (ap.taskId) approvalTaskIds.add(ap.taskId);
+      items.push({
+        kind: 'approval',
+        id: ap.id,
+        approvalKind: ap.kind,
+        label: `${ap.kind === 'git_merge' ? 'Git 合并审批：' : '人工审批：'}${ap.title || '待处理'}`,
+        runId,
+        taskId: ap.taskId || null,
+      });
+    }
+    for (const t of tasks) {
+      if (['SUCCEEDED', 'CANCELLED', 'FAILED', 'INTERRUPTED'].includes(t.state)) continue;
+      if (t.state === 'WAITING_APPROVAL' && approvalTaskIds.has(t.taskId)) continue;
+      const actor = t.roleName ? `@${t.roleName}` : (t.agent || t.agentId || 'Orca');
+      const statusLabel = t.latestTool
+        ? `工具 ${t.latestTool}`
+        : t.state === 'RUNNING'
+          ? '执行中'
+          : t.state === 'WAITING_AGENT'
+            ? '等待 Agent 响应'
+            : t.state === 'CANCEL_REQUESTED'
+              ? '停止确认中'
+              : t.state === 'BLOCKED'
+                ? '等待前置依赖'
+                : t.state === 'WAITING_APPROVAL'
+                  ? '等待人工审批'
+                  : '待执行';
+      const obj = String(t.objective || t.planKey || '').replace(/\s+/g, ' ').trim();
+      items.push({
+        kind: 'task',
+        taskId: t.taskId,
+        state: t.state,
+        actor,
+        latestTool: t.latestTool || null,
+        label: `${actor} · ${statusLabel}${obj ? `（${obj.slice(0, 60)}${obj.length > 60 ? '…' : ''}）` : ''}`,
+        runId,
+      });
+    }
+    return items;
+  }
+
+  #formatDeliveryRow(r) {
+    if (!r) return null;
+    return {
+      id: r.id,
+      workId: r.work_id,
+      runId: r.run_id,
+      conversationId: r.conversation_id ?? null,
+      roundNo: Number(r.round_no || 1),
+      title: r.title,
+      summary: r.summary ?? null,
+      branch: r.branch ?? null,
+      commitSha: r.commit_sha ?? null,
+      mergeApprovalId: r.merge_approval_id ?? null,
+      diffArtifactId: r.diff_artifact_id ?? null,
+      testArtifactId: r.test_artifact_id ?? null,
+      reviewTaskId: r.review_task_id ?? null,
+      acceptanceStatus: r.acceptance_status || 'pending',
+      acceptanceFeedback: r.acceptance_feedback ?? null,
+      acceptedAt: r.accepted_at ?? null,
+      followupRunId: r.followup_run_id ?? null,
+      created: r.created,
+      updated: r.updated,
+    };
+  }
+
+  #formatLegacyFollowupAuditRow(r) {
+    if (!r) return null;
+    let siblingRunIds = [];
+    try {
+      const parsed = JSON.parse(r.sibling_run_ids_json || '[]');
+      if (Array.isArray(parsed)) siblingRunIds = parsed;
+    } catch {}
+    return {
+      id: r.id,
+      originalParentRunId: r.original_parent_run_id,
+      runId: r.run_id,
+      workId: r.work_id ?? null,
+      conversationId: r.conversation_id ?? null,
+      deliveryId: r.delivery_id ?? null,
+      deliveryAcceptanceStatus: r.delivery_acceptance_status ?? null,
+      deliveryFollowupRunId: r.delivery_followup_run_id ?? null,
+      canonicalRunId: r.canonical_run_id ?? null,
+      resolution: r.resolution,
+      reason: r.reason,
+      siblingRunIds,
+      migratedAt: r.migrated_at,
+    };
+  }
+
+  listLegacyFollowupAudits({ workId = null, parentRunId = null, runId = null, conversationId = null } = {}) {
+    const clauses = [];
+    const params = [];
+    if (workId) {
+      clauses.push('work_id = ?');
+      params.push(workId);
+    }
+    if (parentRunId) {
+      clauses.push('original_parent_run_id = ?');
+      params.push(parentRunId);
+    }
+    if (runId) {
+      clauses.push('run_id = ?');
+      params.push(runId);
+    }
+    if (conversationId) {
+      clauses.push('conversation_id = ?');
+      params.push(conversationId);
+    }
+    const whereSql = clauses.length ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.db
+      .prepare(`SELECT * FROM sa_legacy_followup_audit ${whereSql} ORDER BY migrated_at ASC, rowid ASC`)
+      .all(...params);
+    return rows.map(r => this.#formatLegacyFollowupAuditRow(r));
+  }
+
+  #enrichDelivery(delivery, coreData = null) {
+    if (!delivery) return null;
+    const data = coreData || this.#loadRunCoreData(delivery.runId);
+    const ev = resolveDeliveryEvidence(delivery, {
+      artifacts: data?.artifacts || [],
+      workspaces: data?.workspaces || [],
+      tasks: data?.tasks || [],
+      approvals: data?.rawApprovals || [],
+    });
+    const rawAudit = delivery.runId
+      ? this.db.prepare('SELECT * FROM sa_legacy_followup_audit WHERE run_id=?').get(delivery.runId)
+      : null;
+    const legacyAudit = this.#formatLegacyFollowupAuditRow(rawAudit);
+    return {
+      ...delivery,
+      mergeApproval: ev.mergeApproval,
+      legacyAudit,
+      evidence: {
+        versionLabel: ev.versionLabel,
+        isMergeLike: ev.isMergeLike,
+        hasAny: ev.hasAny,
+        diff: ev.diff,
+        test: ev.test,
+        review: ev.review,
+        mergeApproval: ev.mergeApproval,
+        sig: ev.sig,
+      },
+    };
+  }
+
+  beginTestRun({ runId, taskId = null, command = '', cwd = null } = {}) {
+    if (!runId || typeof runId !== 'string') return null;
+    const id = randomUUID();
+    const startedAt = new Date().toISOString();
+    const entry = {
+      id,
+      runId,
+      taskId: taskId || null,
+      command: String(command || '项目测试').slice(0, 200),
+      cwd: cwd || null,
+      startedAt,
+    };
+    let map = this.activeTestsByRun.get(runId);
+    if (!map) {
+      map = new Map();
+      this.activeTestsByRun.set(runId, map);
+    }
+    map.set(id, entry);
+    const runRow = this.db.prepare('SELECT conversation, work_id FROM sa_runs WHERE id=?').get(runId);
+    const convId = this.#resolveRunConversationId(runId, runRow);
+    this.#emit({
+      schemaVersion: 1,
+      eventId: randomUUID(),
+      type: 'test.started',
+      conversationId: convId,
+      runId,
+      taskId: taskId || undefined,
+      timestamp: startedAt,
+      payload: {
+        testRunId: id,
+        runId,
+        workId: runRow?.work_id || runId,
+        taskId: taskId || null,
+        command: entry.command,
+        startedAt,
+      },
+    });
+    return entry;
+  }
+
+  endTestRun(runId, testRunId, { ok = null, exitCode = null, artifactId = null, command = null } = {}) {
+    if (!runId || !testRunId) return null;
+    const map = this.activeTestsByRun.get(runId);
+    const entry = map?.get(testRunId) || null;
+    if (map) {
+      map.delete(testRunId);
+      if (map.size === 0) this.activeTestsByRun.delete(runId);
+    }
+    const nowIso = new Date().toISOString();
+    const runRow = this.db.prepare('SELECT conversation, work_id FROM sa_runs WHERE id=?').get(runId);
+    const convId = this.#resolveRunConversationId(runId, runRow);
+
+    let updatedDelivery = null;
+    if (artifactId) {
+      const pendingDelivery = this.db
+        .prepare("SELECT * FROM sa_deliveries WHERE run_id=? AND acceptance_status='pending'")
+        .get(runId);
+      if (pendingDelivery) {
+        this.db.prepare('UPDATE sa_deliveries SET test_artifact_id=?, updated=? WHERE id=?')
+          .run(artifactId, nowIso, pendingDelivery.id);
+        updatedDelivery = this.getDelivery(pendingDelivery.id, { includeEvidence: true });
+      }
+    }
+
+    this.#emit({
+      schemaVersion: 1,
+      eventId: randomUUID(),
+      type: 'test.finished',
+      conversationId: convId,
+      runId,
+      taskId: entry?.taskId || undefined,
+      timestamp: nowIso,
+      payload: {
+        testRunId,
+        runId,
+        workId: runRow?.work_id || runId,
+        taskId: entry?.taskId || null,
+        command: command || entry?.command || null,
+        ok,
+        exitCode,
+        artifactId,
+      },
+    });
+    if (updatedDelivery) {
+      this.#emit({
+        schemaVersion: 1,
+        eventId: randomUUID(),
+        type: 'delivery.updated',
+        conversationId: updatedDelivery.conversationId || convId,
+        runId,
+        timestamp: nowIso,
+        payload: {
+          delivery: updatedDelivery,
+          workId: updatedDelivery.workId,
+          status: updatedDelivery.acceptanceStatus,
+        },
+      });
+    }
+    return entry;
+  }
+
+  listActiveTests(runId) {
+    if (!runId) return [];
+    const map = this.activeTestsByRun.get(runId);
+    return map ? [...map.values()].map(t => ({ ...t })) : [];
+  }
+
+  ensureDeliveryForRun(runId, options = {}) {
+    if (!runId || typeof runId !== 'string') throw new Error('Run ID required');
+    const core = this.#loadRunCoreData(runId);
+    if (!core) throw new Error('Run not found');
+    const { row, tasks, rawApprovals, artifacts, workspaces } = core;
+    const workId = (typeof row.work_id === 'string' && row.work_id.trim()) ? row.work_id.trim() : row.id;
+    const roundNo = Number(row.delivery_round || 1);
+    const conversationId = this.#resolveRunConversationId(runId, row);
+
+    const reversedWs = [...workspaces].reverse();
+    const reversedArts = [...artifacts].reverse();
+    const reversedTasks = [...tasks].reverse();
+
+    const approvedMerge = options.mergeApprovalId
+      ? (rawApprovals.find(a => a.id === options.mergeApprovalId) || null)
+      : (rawApprovals.find(a => a.kind === 'git_merge' && a.decision === 'approved') || null);
+
+    const resolvedWs = reversedWs.find(w => w.status === 'INTEGRATED' || w.status === 'COMPLETED') || reversedWs[0] || null;
+    const diffArt = options.diffArtifactId
+      ? (artifacts.find(a => a.id === options.diffArtifactId) || null)
+      : (reversedArts.find(a => ['integration_diff', 'merge_conflict', 'git_diff'].includes(a.kind) && a.content)
+          || reversedArts.find(a => ['integration_diff', 'git_diff'].includes(a.kind))
+          || null);
+    const testArt = options.testArtifactId
+      ? (artifacts.find(a => a.id === options.testArtifactId) || null)
+      : (reversedArts.find(a => a.kind === 'test_output') || null);
+    const reviewTask = options.reviewTaskId
+      ? (tasks.find(t => t.taskId === options.reviewTaskId) || null)
+      : (reversedTasks.find(t => t.kind === 'review' && t.state === 'SUCCEEDED')
+          || reversedTasks.find(t => t.kind === 'review')
+          || null);
+
+    const branch = options.branch
+      ?? approvedMerge?.payload?.targetBranch
+      ?? resolvedWs?.branch
+      ?? diffArt?.metadata?.integrationBranch
+      ?? diffArt?.metadata?.branch
+      ?? null;
+    const commitSha = options.commitSha
+      ?? resolvedWs?.headCommit
+      ?? approvedMerge?.payload?.expectedHeadCommit
+      ?? diffArt?.metadata?.headCommit
+      ?? testArt?.metadata?.headCommit
+      ?? null;
+
+    const summaryParts = [];
+    const diffText = diffArt?.metadata?.diffSummary || resolvedWs?.diffSummary || '';
+    if (diffText) summaryParts.push(`变更：${diffText.split(/\r?\n/).map(s => s.trim()).filter(Boolean)[0]}`);
+    if (testArt) summaryParts.push(`测试：${testArt.metadata?.ok === true ? '通过' : '未通过'}${testArt.metadata?.command ? ` (${testArt.metadata.command})` : ''}`);
+    if (reviewTask?.state === 'SUCCEEDED') summaryParts.push(`审查：${reviewTask.acceptanceState === 'passed' ? '通过' : '已完成'}`);
+    if (approvedMerge) summaryParts.push(`Git 合并审批：已批准合并到 ${approvedMerge.payload?.targetBranch || 'main'}`);
+    if (!summaryParts.length) {
+      const doneExec = reversedTasks.find(t => t.state === 'SUCCEEDED' && t.result);
+      if (doneExec?.result) summaryParts.push(String(doneExec.result).replace(/\s+/g, ' ').trim().slice(0, 140));
+    }
+
+    const title = redactSecrets(String(options.title || row.goal || '工程交付').trim().slice(0, 160));
+    const summary = redactSecrets(String(options.summary || summaryParts.join(' · ') || `第 ${roundNo} 轮交付已完成`).slice(0, 800));
+    const nowIso = new Date().toISOString();
+
+    const existing = this.db.prepare('SELECT * FROM sa_deliveries WHERE run_id=?').get(runId);
+    let deliveryId;
+    let changed = false;
+
+    if (existing) {
+      deliveryId = existing.id;
+      if (existing.acceptance_status === 'pending') {
+        this.db.prepare(`
+          UPDATE sa_deliveries
+          SET title=?,
+              summary=?,
+              branch=COALESCE(?, branch),
+              commit_sha=COALESCE(?, commit_sha),
+              merge_approval_id=COALESCE(?, merge_approval_id),
+              diff_artifact_id=COALESCE(?, diff_artifact_id),
+              test_artifact_id=COALESCE(?, test_artifact_id),
+              review_task_id=COALESCE(?, review_task_id),
+              updated=?
+          WHERE id=?
+        `).run(
+          title,
+          summary,
+          branch,
+          commitSha,
+          approvedMerge?.id ?? null,
+          diffArt?.id ?? null,
+          testArt?.id ?? null,
+          reviewTask?.taskId ?? null,
+          nowIso,
+          existing.id,
+        );
+        changed = true;
+      }
+    } else {
+      deliveryId = randomUUID();
+      this.db.prepare(`
+        INSERT INTO sa_deliveries(
+          id, work_id, run_id, conversation_id, round_no, title, summary, branch, commit_sha,
+          merge_approval_id, diff_artifact_id, test_artifact_id, review_task_id,
+          acceptance_status, acceptance_feedback, accepted_at, followup_run_id, created, updated
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'pending',NULL,NULL,NULL,?,?)
+      `).run(
+        deliveryId,
+        workId,
+        runId,
+        conversationId,
+        roundNo,
+        title,
+        summary,
+        branch,
+        commitSha,
+        approvedMerge?.id ?? null,
+        diffArt?.id ?? null,
+        testArt?.id ?? null,
+        reviewTask?.taskId ?? null,
+        nowIso,
+        nowIso,
+      );
+      changed = true;
+    }
+
+    const enriched = this.#enrichDelivery(
+      this.#formatDeliveryRow(this.db.prepare('SELECT * FROM sa_deliveries WHERE id=?').get(deliveryId)),
+      core,
+    );
+    if (changed) {
+      this.#emit({
+        schemaVersion: 1,
+        eventId: randomUUID(),
+        type: 'delivery.updated',
+        conversationId,
+        runId,
+        timestamp: nowIso,
+        payload: {
+          delivery: enriched,
+          workId,
+          status: enriched.acceptanceStatus,
+        },
+      });
+    }
+    return enriched;
+  }
+
+  getDelivery(deliveryId, { includeEvidence = true } = {}) {
+    if (!deliveryId) return null;
+    const row = this.db.prepare('SELECT * FROM sa_deliveries WHERE id=?').get(deliveryId);
+    if (!row) return null;
+    const formatted = this.#formatDeliveryRow(row);
+    return includeEvidence ? this.#enrichDelivery(formatted) : formatted;
+  }
+
+  getDeliveryByRun(runId, { includeEvidence = true } = {}) {
+    if (!runId) return null;
+    const row = this.db.prepare('SELECT * FROM sa_deliveries WHERE run_id=?').get(runId);
+    if (!row) return null;
+    const formatted = this.#formatDeliveryRow(row);
+    return includeEvidence ? this.#enrichDelivery(formatted) : formatted;
+  }
+
+  listDeliveriesForWork(workId, { includeEvidence = true } = {}) {
+    if (!workId) return [];
+    const rows = this.db.prepare('SELECT * FROM sa_deliveries WHERE work_id=? ORDER BY round_no ASC, created ASC, rowid ASC').all(workId);
+    return rows.map(r => {
+      const formatted = this.#formatDeliveryRow(r);
+      return includeEvidence ? this.#enrichDelivery(formatted) : formatted;
+    });
+  }
+
+  listDeliveriesForConversation(conversationId, { includeEvidence = false } = {}) {
+    if (!conversationId) return [];
+    const rows = this.db.prepare('SELECT * FROM sa_deliveries WHERE conversation_id=? ORDER BY created ASC, rowid ASC').all(conversationId);
+    return rows.map(r => {
+      const formatted = this.#formatDeliveryRow(r);
+      return includeEvidence ? this.#enrichDelivery(formatted) : formatted;
+    });
+  }
+
+  hasPendingDeliveryForConversation(conversationId) {
+    if (!conversationId || typeof conversationId !== 'string') return false;
+    const row = this.db.prepare(`
+      SELECT 1 FROM sa_deliveries d
+      LEFT JOIN sa_runs r ON r.id = d.run_id
+      WHERE COALESCE(NULLIF(TRIM(d.conversation_id), ''), r.conversation) = ?
+        AND d.acceptance_status = 'pending'
+      LIMIT 1
+    `).get(conversationId);
+    return Boolean(row);
+  }
+
+  #safeJsonParse(raw, fallback) {
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed ?? fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  #formatWorkflowSessionRow(r) {
+    if (!r) return null;
+    const guidance = this.#safeJsonParse(r.user_guidance_json || '[]', []);
+    const roundNo = Number(r.current_round_no || 1);
+    let priorFailedCount = 0;
+    if (roundNo > 1 && r.work_id) {
+      const prevHandoff = this.db.prepare(`
+        SELECT failing_cases_json, executed_checks_json
+        FROM sa_handoffs
+        WHERE work_id=? AND round_no < ?
+        ORDER BY round_no DESC LIMIT 1
+      `).get(r.work_id, roundNo);
+      if (prevHandoff) {
+        const fc = this.#safeJsonParse(prevHandoff.failing_cases_json || '[]', []);
+        const chk = this.#safeJsonParse(prevHandoff.executed_checks_json || '[]', []);
+        const failedChks = Array.isArray(chk) ? chk.filter(c => c && c.ok === false) : [];
+        priorFailedCount = (Array.isArray(fc) && fc.length > 0) ? fc.length : failedChks.length;
+      }
+    }
+    return {
+      workId: r.work_id,
+      conversationId: r.conversation_id ?? null,
+      mode: r.mode,
+      projectRoot: r.project_root ?? null,
+      originalGoal: r.original_goal,
+      acceptanceCriteria: r.acceptance_criteria ?? '',
+      executorAgentId: r.executor_agent_id,
+      verifierAgentId: r.verifier_agent_id,
+      currentRunId: r.current_run_id ?? null,
+      currentRoundNo: roundNo,
+      priorFailedCount,
+      phase: r.phase || 'developing',
+      ownerRole: r.owner_role || 'executor',
+      ownerLabel: r.owner_label || '',
+      nextStep: r.next_step || '',
+      paused: Boolean(r.paused),
+      pauseReason: r.pause_reason ?? null,
+      blockingReason: r.blocking_reason ?? null,
+      maxRounds: Number(r.max_rounds || 4),
+      userGuidance: Array.isArray(guidance) ? guidance : [],
+      testCommand: r.test_command ?? null,
+      targetBranch: r.target_branch ?? null,
+      created: r.created,
+      updated: r.updated,
+    };
+  }
+
+  #emitWorkflowUpdated(session, extra = {}) {
+    if (!session) return;
+    this.#emit({
+      schemaVersion: 1,
+      eventId: randomUUID(),
+      type: 'workflow.updated',
+      conversationId: session.conversationId ?? null,
+      runId: session.currentRunId ?? session.workId,
+      timestamp: session.updated || new Date().toISOString(),
+      payload: {
+        workId: session.workId,
+        mode: session.mode,
+        phase: session.phase,
+        paused: session.paused,
+        pauseReason: session.pauseReason,
+        blockingReason: session.blockingReason,
+        ownerRole: session.ownerRole,
+        ownerLabel: session.ownerLabel,
+        nextStep: session.nextStep,
+        currentRunId: session.currentRunId,
+        currentRoundNo: session.currentRoundNo,
+        workflowSession: session,
+        ...extra,
+      },
+    });
+  }
+
+  createWorkflowSession({
+    workId,
+    conversationId = null,
+    mode = 'agy_codex_accept',
+    projectRoot = null,
+    originalGoal,
+    acceptanceCriteria = '',
+    executorAgentId = 'antigravity',
+    verifierAgentId = 'codex',
+    currentRunId = null,
+    currentRoundNo = 1,
+    phase = 'developing',
+    ownerRole = 'executor',
+    ownerLabel = '',
+    nextStep = '',
+    maxRounds = 4,
+    userGuidance = [],
+    testCommand = null,
+    targetBranch = null,
+  } = {}) {
+    if (!workId || typeof workId !== 'string') throw new Error('WORK_ID_REQUIRED');
+    const nowIso = new Date().toISOString();
+    const safeGoal = redactSecrets(String(originalGoal || '').trim().slice(0, 8000));
+    const safeCriteria = redactSecrets(String(acceptanceCriteria || '').trim().slice(0, 8000));
+    const guidanceJson = JSON.stringify(Array.isArray(userGuidance) ? userGuidance : []);
+    this.db.prepare(`
+      INSERT INTO sa_workflow_sessions(
+        work_id, conversation_id, mode, project_root, original_goal, acceptance_criteria,
+        executor_agent_id, verifier_agent_id, current_run_id, current_round_no,
+        phase, owner_role, owner_label, next_step, paused, pause_reason, blocking_reason,
+        max_rounds, user_guidance_json, test_command, target_branch, created, updated
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL,NULL,?,?,?,?,?,?)
+    `).run(
+      workId,
+      conversationId,
+      mode,
+      projectRoot,
+      safeGoal,
+      safeCriteria,
+      executorAgentId,
+      verifierAgentId,
+      currentRunId || workId,
+      Number(currentRoundNo || 1),
+      phase,
+      ownerRole,
+      ownerLabel,
+      nextStep,
+      Math.max(1, Number(maxRounds || 4)),
+      guidanceJson,
+      testCommand,
+      targetBranch,
+      nowIso,
+      nowIso,
+    );
+    const created = this.getWorkflowSession(workId);
+    this.#emitWorkflowUpdated(created);
+    return created;
+  }
+
+  getWorkflowSession(workId) {
+    if (!workId || typeof workId !== 'string') return null;
+    const row = this.db.prepare('SELECT * FROM sa_workflow_sessions WHERE work_id=?').get(workId);
+    return this.#formatWorkflowSessionRow(row);
+  }
+
+  getWorkflowSessionByRun(runId) {
+    if (!runId || typeof runId !== 'string') return null;
+    const runRow = this.db.prepare('SELECT work_id FROM sa_runs WHERE id=?').get(runId);
+    const workId = (typeof runRow?.work_id === 'string' && runRow.work_id.trim()) ? runRow.work_id.trim() : runId;
+    return this.getWorkflowSession(workId);
+  }
+
+  getWorkflowSessionByConversation(conversationId) {
+    if (!conversationId || typeof conversationId !== 'string') return null;
+    const row = this.db
+      .prepare('SELECT * FROM sa_workflow_sessions WHERE conversation_id=? ORDER BY updated DESC, rowid DESC LIMIT 1')
+      .get(conversationId);
+    return this.#formatWorkflowSessionRow(row);
+  }
+
+  updateWorkflowSession(workId, patch = {}) {
+    if (!workId || typeof workId !== 'string') throw new Error('WORK_ID_REQUIRED');
+    const nowIso = new Date().toISOString();
+    const updatedRow = this.transaction(() => {
+      const existing = this.db.prepare('SELECT * FROM sa_workflow_sessions WHERE work_id=?').get(workId);
+      if (!existing) {
+        const err = new Error(`Workflow session not found: ${workId}`);
+        err.code = 'WORKFLOW_NOT_FOUND';
+        throw err;
+      }
+      const nextCurrentRunId = patch.currentRunId !== undefined ? patch.currentRunId : existing.current_run_id;
+      const nextRoundNo = patch.currentRoundNo !== undefined ? Number(patch.currentRoundNo) : Number(existing.current_round_no || 1);
+      const nextPhase = patch.phase !== undefined ? patch.phase : existing.phase;
+      const nextOwnerRole = patch.ownerRole !== undefined ? patch.ownerRole : existing.owner_role;
+      const nextOwnerLabel = patch.ownerLabel !== undefined ? patch.ownerLabel : existing.owner_label;
+      const nextStep = patch.nextStep !== undefined ? patch.nextStep : existing.next_step;
+      const nextPaused = patch.paused !== undefined ? (patch.paused ? 1 : 0) : Number(existing.paused || 0);
+      const nextPauseReason = patch.pauseReason !== undefined ? patch.pauseReason : existing.pause_reason;
+      const nextBlockingReason = patch.blockingReason !== undefined ? patch.blockingReason : existing.blocking_reason;
+      const nextCriteria = patch.acceptanceCriteria !== undefined
+        ? redactSecrets(String(patch.acceptanceCriteria || '').trim().slice(0, 8000))
+        : existing.acceptance_criteria;
+      const nextGuidanceJson = patch.userGuidance !== undefined
+        ? JSON.stringify(Array.isArray(patch.userGuidance) ? patch.userGuidance : [])
+        : existing.user_guidance_json;
+      const nextTestCommand = patch.testCommand !== undefined ? patch.testCommand : existing.test_command;
+      const nextTargetBranch = patch.targetBranch !== undefined ? patch.targetBranch : existing.target_branch;
+
+      this.db.prepare(`
+        UPDATE sa_workflow_sessions
+        SET current_run_id=?,
+            current_round_no=?,
+            phase=?,
+            owner_role=?,
+            owner_label=?,
+            next_step=?,
+            paused=?,
+            pause_reason=?,
+            blocking_reason=?,
+            acceptance_criteria=?,
+            user_guidance_json=?,
+            test_command=?,
+            target_branch=?,
+            updated=?
+        WHERE work_id=?
+      `).run(
+        nextCurrentRunId,
+        nextRoundNo,
+        nextPhase,
+        nextOwnerRole,
+        nextOwnerLabel,
+        nextStep,
+        nextPaused,
+        nextPauseReason,
+        nextBlockingReason,
+        nextCriteria,
+        nextGuidanceJson,
+        nextTestCommand,
+        nextTargetBranch,
+        nowIso,
+        workId,
+      );
+      return this.db.prepare('SELECT * FROM sa_workflow_sessions WHERE work_id=?').get(workId);
+    });
+    const formatted = this.#formatWorkflowSessionRow(updatedRow);
+    this.#emitWorkflowUpdated(formatted);
+    return formatted;
+  }
+
+  appendWorkflowGuidance(workId, content) {
+    if (!workId || typeof workId !== 'string') throw new Error('WORK_ID_REQUIRED');
+    const clean = redactSecrets(String(content ?? '').trim().slice(0, 4000));
+    if (!clean) {
+      const err = new Error('请输入要补充的验收引导说明');
+      err.code = 'EMPTY_GUIDANCE';
+      throw err;
+    }
+    const nowIso = new Date().toISOString();
+    const result = this.transaction(() => {
+      const existing = this.db.prepare('SELECT * FROM sa_workflow_sessions WHERE work_id=?').get(workId);
+      if (!existing) {
+        const err = new Error(`Workflow session not found: ${workId}`);
+        err.code = 'WORKFLOW_NOT_FOUND';
+        throw err;
+      }
+      const list = this.#safeJsonParse(existing.user_guidance_json || '[]', []);
+      const entry = {
+        id: randomUUID(),
+        content: clean,
+        createdAt: nowIso,
+        appliedInRound: null,
+        appliedStage: null,
+      };
+      const nextList = [...(Array.isArray(list) ? list : []), entry];
+      this.db.prepare('UPDATE sa_workflow_sessions SET user_guidance_json=?, updated=? WHERE work_id=?')
+        .run(JSON.stringify(nextList), nowIso, workId);
+      const updated = this.db.prepare('SELECT * FROM sa_workflow_sessions WHERE work_id=?').get(workId);
+      return { updated, entry };
+    });
+    const session = this.#formatWorkflowSessionRow(result.updated);
+    this.#emitWorkflowUpdated(session, { addedGuidance: result.entry });
+    return { session, entry: result.entry };
+  }
+
+  markWorkflowGuidanceApplied(workId, guidanceIds = [], { roundNo = null, stage = null } = {}) {
+    if (!workId || !Array.isArray(guidanceIds) || guidanceIds.length === 0) return this.getWorkflowSession(workId);
+    const idSet = new Set(guidanceIds);
+    const nowIso = new Date().toISOString();
+    const updatedRow = this.transaction(() => {
+      const existing = this.db.prepare('SELECT * FROM sa_workflow_sessions WHERE work_id=?').get(workId);
+      if (!existing) return null;
+      const list = this.#safeJsonParse(existing.user_guidance_json || '[]', []);
+      const nextList = (Array.isArray(list) ? list : []).map(item => (
+        item && idSet.has(item.id) && !item.appliedInRound
+          ? { ...item, appliedInRound: roundNo, appliedStage: stage, appliedAt: nowIso }
+          : item
+      ));
+      this.db.prepare('UPDATE sa_workflow_sessions SET user_guidance_json=?, updated=? WHERE work_id=?')
+        .run(JSON.stringify(nextList), nowIso, workId);
+      return this.db.prepare('SELECT * FROM sa_workflow_sessions WHERE work_id=?').get(workId);
+    });
+    const session = this.#formatWorkflowSessionRow(updatedRow);
+    if (session) this.#emitWorkflowUpdated(session);
+    return session;
+  }
+
+  #formatHandoffRow(r, { includeArtifacts = true } = {}) {
+    if (!r) return null;
+    const executorTest = this.#safeJsonParse(r.executor_test_json || 'null', null);
+    const priorFailedChecks = this.#safeJsonParse(r.prior_failed_checks_json || '[]', []);
+    const userGuidance = this.#safeJsonParse(r.user_guidance_json || '[]', []);
+    const executedChecks = this.#safeJsonParse(r.executed_checks_json || '[]', []);
+    const failingCases = this.#safeJsonParse(r.failing_cases_json || '[]', []);
+
+    let diffContent = null;
+    let verificationOutput = null;
+    let enrichedExecTest = executorTest;
+
+    if (includeArtifacts) {
+      if (r.diff_artifact_id) {
+        const diffArt = this.db.prepare('SELECT content FROM sa_artifacts WHERE id=?').get(r.diff_artifact_id);
+        if (diffArt?.content) diffContent = diffArt.content;
+      }
+      if (!enrichedExecTest && r.executor_test_artifact_id) {
+        const testArt = this.db.prepare('SELECT content, metadata_json FROM sa_artifacts WHERE id=?').get(r.executor_test_artifact_id);
+        if (testArt) {
+          const meta = this.#safeJsonParse(testArt.metadata_json || '{}', {});
+          enrichedExecTest = {
+            artifactId: r.executor_test_artifact_id,
+            ok: meta?.ok === true,
+            command: meta?.command || '',
+            exitCode: meta?.exitCode ?? null,
+            durationMs: meta?.durationMs ?? null,
+            output: testArt.content || '',
+          };
+        }
+      }
+      if (r.verification_artifact_id) {
+        const verArt = this.db.prepare('SELECT content FROM sa_artifacts WHERE id=?').get(r.verification_artifact_id);
+        if (verArt?.content) verificationOutput = verArt.content;
+      }
+    }
+
+    return {
+      id: r.id,
+      workId: r.work_id,
+      runId: r.run_id,
+      deliveryId: r.delivery_id ?? null,
+      conversationId: r.conversation_id ?? null,
+      roundNo: Number(r.round_no || 1),
+      originalGoal: r.original_goal,
+      acceptanceCriteria: r.acceptance_criteria ?? '',
+      baseCommit: r.base_commit ?? null,
+      candidateCommit: r.candidate_commit ?? null,
+      branch: r.branch ?? null,
+      diffArtifactId: r.diff_artifact_id ?? null,
+      diffSummary: r.diff_summary ?? null,
+      diffContent,
+      executorAgentId: r.executor_agent_id ?? null,
+      executorTaskId: r.executor_task_id ?? null,
+      executorTestArtifactId: r.executor_test_artifact_id ?? null,
+      executorTest: enrichedExecTest,
+      priorFailedChecks: Array.isArray(priorFailedChecks) ? priorFailedChecks : [],
+      priorFeedback: r.prior_feedback ?? null,
+      userGuidance: Array.isArray(userGuidance) ? userGuidance : [],
+      verifierAgentId: r.verifier_agent_id ?? null,
+      verifierTaskId: r.verifier_task_id ?? null,
+      verifierWorkspacePath: r.verifier_workspace_path ?? null,
+      verifierCheckedOutCommit: r.verifier_checked_out_commit ?? null,
+      verdict: r.verdict || 'pending',
+      verdictSummary: r.verdict_summary ?? null,
+      verdictFeedback: r.verdict_feedback ?? null,
+      blockingReason: r.blocking_reason ?? null,
+      executedChecks: Array.isArray(executedChecks) ? executedChecks : [],
+      failingCases: Array.isArray(failingCases) ? failingCases : [],
+      reproEvidence: r.repro_evidence ?? null,
+      verificationArtifactId: r.verification_artifact_id ?? null,
+      verificationOutput,
+      attemptCount: Number(r.attempt_count || 0),
+      verifiedAt: r.verified_at ?? null,
+      created: r.created,
+      updated: r.updated,
+    };
+  }
+
+  upsertHandoff(input = {}) {
+    const { runId, workId } = input;
+    if (!runId || typeof runId !== 'string') throw new Error('HANDOFF_RUN_ID_REQUIRED');
+    if (!workId || typeof workId !== 'string') throw new Error('HANDOFF_WORK_ID_REQUIRED');
+    const nowIso = new Date().toISOString();
+
+    const row = this.transaction(() => {
+      const existing = this.db.prepare('SELECT * FROM sa_handoffs WHERE run_id=?').get(runId);
+      const id = existing?.id || randomUUID();
+      const pick = (key, col) => (input[key] !== undefined ? input[key] : existing?.[col]);
+      const pickJson = (key, col, fallback) => (
+        input[key] !== undefined ? JSON.stringify(input[key] ?? fallback) : (existing?.[col] ?? JSON.stringify(fallback))
+      );
+      const values = {
+        deliveryId: pick('deliveryId', 'delivery_id') ?? null,
+        conversationId: pick('conversationId', 'conversation_id') ?? null,
+        roundNo: Number(pick('roundNo', 'round_no') || 1),
+        originalGoal: redactSecrets(String(pick('originalGoal', 'original_goal') || '').slice(0, 8000)),
+        acceptanceCriteria: redactSecrets(String(pick('acceptanceCriteria', 'acceptance_criteria') || '').slice(0, 8000)),
+        baseCommit: pick('baseCommit', 'base_commit') ?? null,
+        candidateCommit: pick('candidateCommit', 'candidate_commit') ?? null,
+        branch: pick('branch', 'branch') ?? null,
+        diffArtifactId: pick('diffArtifactId', 'diff_artifact_id') ?? null,
+        diffSummary: pick('diffSummary', 'diff_summary') ?? null,
+        executorAgentId: pick('executorAgentId', 'executor_agent_id') ?? null,
+        executorTaskId: pick('executorTaskId', 'executor_task_id') ?? null,
+        executorTestArtifactId: pick('executorTestArtifactId', 'executor_test_artifact_id') ?? null,
+        executorTestJson: pickJson('executorTest', 'executor_test_json', null),
+        priorFailedChecksJson: pickJson('priorFailedChecks', 'prior_failed_checks_json', []),
+        priorFeedback: pick('priorFeedback', 'prior_feedback') ?? null,
+        userGuidanceJson: pickJson('userGuidance', 'user_guidance_json', []),
+        verifierAgentId: pick('verifierAgentId', 'verifier_agent_id') ?? null,
+        verifierTaskId: pick('verifierTaskId', 'verifier_task_id') ?? null,
+        verifierWorkspacePath: pick('verifierWorkspacePath', 'verifier_workspace_path') ?? null,
+        verifierCheckedOutCommit: pick('verifierCheckedOutCommit', 'verifier_checked_out_commit') ?? null,
+        verdict: pick('verdict', 'verdict') || 'pending',
+        verdictSummary: pick('verdictSummary', 'verdict_summary') ?? null,
+        verdictFeedback: pick('verdictFeedback', 'verdict_feedback') ?? null,
+        blockingReason: pick('blockingReason', 'blocking_reason') ?? null,
+        executedChecksJson: pickJson('executedChecks', 'executed_checks_json', []),
+        failingCasesJson: pickJson('failingCases', 'failing_cases_json', []),
+        reproEvidence: pick('reproEvidence', 'repro_evidence') ?? null,
+        verificationArtifactId: pick('verificationArtifactId', 'verification_artifact_id') ?? null,
+        attemptCount: Number(pick('attemptCount', 'attempt_count') || 0),
+        verifiedAt: pick('verifiedAt', 'verified_at') ?? null,
+      };
+
+      if (existing) {
+        this.db.prepare(`
+          UPDATE sa_handoffs
+          SET work_id=?, delivery_id=?, conversation_id=?, round_no=?,
+              original_goal=?, acceptance_criteria=?, base_commit=?, candidate_commit=?, branch=?,
+              diff_artifact_id=?, diff_summary=?, executor_agent_id=?, executor_task_id=?,
+              executor_test_artifact_id=?, executor_test_json=?, prior_failed_checks_json=?,
+              prior_feedback=?, user_guidance_json=?, verifier_agent_id=?, verifier_task_id=?,
+              verifier_workspace_path=?, verifier_checked_out_commit=?, verdict=?, verdict_summary=?,
+              verdict_feedback=?, blocking_reason=?, executed_checks_json=?, failing_cases_json=?,
+              repro_evidence=?, verification_artifact_id=?, attempt_count=?, verified_at=?, updated=?
+          WHERE id=?
+        `).run(
+          workId,
+          values.deliveryId,
+          values.conversationId,
+          values.roundNo,
+          values.originalGoal,
+          values.acceptanceCriteria,
+          values.baseCommit,
+          values.candidateCommit,
+          values.branch,
+          values.diffArtifactId,
+          values.diffSummary,
+          values.executorAgentId,
+          values.executorTaskId,
+          values.executorTestArtifactId,
+          values.executorTestJson,
+          values.priorFailedChecksJson,
+          values.priorFeedback,
+          values.userGuidanceJson,
+          values.verifierAgentId,
+          values.verifierTaskId,
+          values.verifierWorkspacePath,
+          values.verifierCheckedOutCommit,
+          values.verdict,
+          values.verdictSummary,
+          values.verdictFeedback,
+          values.blockingReason,
+          values.executedChecksJson,
+          values.failingCasesJson,
+          values.reproEvidence,
+          values.verificationArtifactId,
+          values.attemptCount,
+          values.verifiedAt,
+          nowIso,
+          id,
+        );
+      } else {
+        this.db.prepare(`
+          INSERT INTO sa_handoffs(
+            id, work_id, run_id, delivery_id, conversation_id, round_no,
+            original_goal, acceptance_criteria, base_commit, candidate_commit, branch,
+            diff_artifact_id, diff_summary, executor_agent_id, executor_task_id,
+            executor_test_artifact_id, executor_test_json, prior_failed_checks_json,
+            prior_feedback, user_guidance_json, verifier_agent_id, verifier_task_id,
+            verifier_workspace_path, verifier_checked_out_commit, verdict, verdict_summary,
+            verdict_feedback, blocking_reason, executed_checks_json, failing_cases_json,
+            repro_evidence, verification_artifact_id, attempt_count, verified_at, created, updated
+          ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        `).run(
+          id,
+          workId,
+          runId,
+          values.deliveryId,
+          values.conversationId,
+          values.roundNo,
+          values.originalGoal,
+          values.acceptanceCriteria,
+          values.baseCommit,
+          values.candidateCommit,
+          values.branch,
+          values.diffArtifactId,
+          values.diffSummary,
+          values.executorAgentId,
+          values.executorTaskId,
+          values.executorTestArtifactId,
+          values.executorTestJson,
+          values.priorFailedChecksJson,
+          values.priorFeedback,
+          values.userGuidanceJson,
+          values.verifierAgentId,
+          values.verifierTaskId,
+          values.verifierWorkspacePath,
+          values.verifierCheckedOutCommit,
+          values.verdict,
+          values.verdictSummary,
+          values.verdictFeedback,
+          values.blockingReason,
+          values.executedChecksJson,
+          values.failingCasesJson,
+          values.reproEvidence,
+          values.verificationArtifactId,
+          values.attemptCount,
+          values.verifiedAt,
+          nowIso,
+          nowIso,
+        );
+      }
+      return this.db.prepare('SELECT * FROM sa_handoffs WHERE id=?').get(id);
+    });
+
+    const formatted = this.#formatHandoffRow(row, { includeArtifacts: true });
+    this.#emit({
+      schemaVersion: 1,
+      eventId: randomUUID(),
+      type: 'handoff.updated',
+      conversationId: formatted.conversationId,
+      runId: formatted.runId,
+      timestamp: nowIso,
+      payload: {
+        workId: formatted.workId,
+        roundNo: formatted.roundNo,
+        verdict: formatted.verdict,
+        handoff: formatted,
+      },
+    });
+    return formatted;
+  }
+
+  getHandoffByRun(runId, { includeArtifacts = true } = {}) {
+    if (!runId || typeof runId !== 'string') return null;
+    const row = this.db.prepare('SELECT * FROM sa_handoffs WHERE run_id=?').get(runId);
+    return this.#formatHandoffRow(row, { includeArtifacts });
+  }
+
+  getHandoffByDelivery(deliveryId, { includeArtifacts = true } = {}) {
+    if (!deliveryId || typeof deliveryId !== 'string') return null;
+    const row = this.db.prepare('SELECT * FROM sa_handoffs WHERE delivery_id=?').get(deliveryId);
+    return this.#formatHandoffRow(row, { includeArtifacts });
+  }
+
+  listHandoffsForWork(workId, { includeArtifacts = true } = {}) {
+    if (!workId || typeof workId !== 'string') return [];
+    const rows = this.db
+      .prepare('SELECT * FROM sa_handoffs WHERE work_id=? ORDER BY round_no ASC, created ASC, rowid ASC')
+      .all(workId);
+    return rows.map(r => this.#formatHandoffRow(r, { includeArtifacts }));
+  }
+
+  recordDeliveryDecision(deliveryId, { status, feedback = null, followupRunId = null } = {}) {
+    if (!['accepted', 'changes_requested'].includes(status)) {
+      throw new Error('INVALID_DELIVERY_STATUS');
+    }
+    const cleanFeedback = feedback !== null && feedback !== undefined
+      ? redactSecrets(String(feedback).trim().slice(0, 8000))
+      : null;
+    if (status === 'changes_requested' && !cleanFeedback) {
+      const err = new Error('请填写需要修改的具体缺陷或反馈说明');
+      err.code = 'INVALID_ACCEPTANCE_FEEDBACK';
+      throw err;
+    }
+    const nowIso = new Date().toISOString();
+    const updatedRow = this.transaction(() => {
+      const existing = this.db.prepare('SELECT * FROM sa_deliveries WHERE id=?').get(deliveryId);
+      if (!existing) {
+        const err = new Error('Delivery not found');
+        err.code = 'DELIVERY_NOT_FOUND';
+        throw err;
+      }
+      if (existing.acceptance_status !== 'pending' || existing.followup_run_id) {
+        const err = new Error(`该轮交付已完成验收处理（当前状态：${existing.acceptance_status}）`);
+        err.code = 'DELIVERY_ALREADY_DECIDED';
+        throw err;
+      }
+      const acceptedAt = status === 'accepted' ? nowIso : existing.accepted_at;
+      const nextFollowup = followupRunId ?? existing.followup_run_id;
+      const upd = this.db.prepare(`
+        UPDATE sa_deliveries
+        SET acceptance_status=?,
+            acceptance_feedback=?,
+            accepted_at=?,
+            followup_run_id=?,
+            updated=?
+        WHERE id=? AND acceptance_status='pending' AND followup_run_id IS NULL
+      `).run(status, cleanFeedback, acceptedAt, nextFollowup, nowIso, deliveryId);
+      if (upd.changes !== 1) {
+        const err = new Error('该轮交付已完成验收处理');
+        err.code = 'DELIVERY_ALREADY_DECIDED';
+        throw err;
+      }
+      return this.db.prepare('SELECT * FROM sa_deliveries WHERE id=?').get(deliveryId);
+    });
+
+    const enriched = this.#enrichDelivery(this.#formatDeliveryRow(updatedRow));
+    this.#emit({
+      schemaVersion: 1,
+      eventId: randomUUID(),
+      type: 'delivery.updated',
+      conversationId: enriched.conversationId || this.#resolveRunConversationId(enriched.runId),
+      runId: enriched.runId,
+      timestamp: nowIso,
+      payload: {
+        delivery: enriched,
+        workId: enriched.workId,
+        status: enriched.acceptanceStatus,
+        followupRunId: enriched.followupRunId,
+      },
+    });
+    return enriched;
+  }
+
+  /**
+   * Atomically verifies pending delivery acceptance and unfinished tests/tasks,
+   * transitions acceptance_status to 'accepted', and appends confirmation message
+   * inside one IMMEDIATE transaction; emits events strictly after COMMIT.
+   */
+  acceptDeliveryAtomic({ deliveryId, comment = '' } = {}) {
+    if (!deliveryId || typeof deliveryId !== 'string') throw new Error('DELIVERY_ID_REQUIRED');
+    const cleanComment = comment && String(comment).trim()
+      ? redactSecrets(String(comment).trim().slice(0, 8000))
+      : null;
+    const nowIso = new Date().toISOString();
+    const eventBuffer = [];
+
+    const committed = this.transaction(() => {
+      const existing = this.db.prepare('SELECT * FROM sa_deliveries WHERE id=?').get(deliveryId);
+      if (!existing) {
+        const err = new Error('Delivery not found');
+        err.code = 'DELIVERY_NOT_FOUND';
+        throw err;
+      }
+      if (existing.acceptance_status !== 'pending' || existing.followup_run_id) {
+        const err = new Error(`该轮交付已完成验收处理（当前状态：${existing.acceptance_status}）`);
+        err.code = 'DELIVERY_ALREADY_DECIDED';
+        throw err;
+      }
+      const activeTests = this.listActiveTests(existing.run_id);
+      if (activeTests.length > 0) {
+        const err = new Error(`仍有测试正在运行（${activeTests[0].command || '项目测试'}），请等待测试结束后再验收`);
+        err.code = 'DELIVERY_HAS_UNFINISHED_WORK';
+        throw err;
+      }
+      const pendingTaskRow = this.db.prepare(`
+        SELECT id, plan_key, spec, state FROM sa_tasks
+        WHERE run=? AND state IN ('RUNNING','WAITING_AGENT','CANCEL_REQUESTED','READY','BLOCKED','CREATED','WAITING_APPROVAL')
+        ORDER BY rowid LIMIT 1
+      `).get(existing.run_id);
+      if (pendingTaskRow) {
+        let label = pendingTaskRow.plan_key || pendingTaskRow.id;
+        try {
+          const parsed = JSON.parse(pendingTaskRow.spec || '{}');
+          if (parsed?.objective) label = parsed.objective;
+        } catch {}
+        const err = new Error(`当前交付仍有未结束的子任务（${label}），无法验收通过`);
+        err.code = 'DELIVERY_HAS_UNFINISHED_WORK';
+        throw err;
+      }
+
+      const upd = this.db.prepare(`
+        UPDATE sa_deliveries
+        SET acceptance_status='accepted',
+            acceptance_feedback=?,
+            accepted_at=?,
+            updated=?
+        WHERE id=? AND acceptance_status='pending' AND followup_run_id IS NULL
+      `).run(cleanComment, nowIso, nowIso, deliveryId);
+      if (upd.changes !== 1) {
+        const err = new Error('该轮交付已完成验收处理');
+        err.code = 'DELIVERY_ALREADY_DECIDED';
+        throw err;
+      }
+
+      const updatedRow = this.db.prepare('SELECT * FROM sa_deliveries WHERE id=?').get(deliveryId);
+      const formatted = this.#formatDeliveryRow(updatedRow);
+      const convId = formatted.conversationId || this.#resolveRunConversationId(formatted.runId);
+
+      const wfExisting = this.db.prepare('SELECT * FROM sa_workflow_sessions WHERE work_id=?').get(formatted.workId);
+      let updatedWorkflow = null;
+      if (wfExisting) {
+        this.db.prepare(`
+          UPDATE sa_workflow_sessions
+          SET phase='completed',
+              owner_role='done',
+              owner_label='已完成验收',
+              next_step='用户已确认验收通过',
+              paused=0,
+              pause_reason=NULL,
+              blocking_reason=NULL,
+              updated=?
+          WHERE work_id=?
+        `).run(nowIso, formatted.workId);
+        updatedWorkflow = this.#formatWorkflowSessionRow(
+          this.db.prepare('SELECT * FROM sa_workflow_sessions WHERE work_id=?').get(formatted.workId),
+        );
+      }
+
+      if (convId) {
+        this.addMessage({
+          conversationId: convId,
+          runId: formatted.runId,
+          role: 'assistant',
+          content: `✓ 人工验收通过：第 ${formatted.roundNo} 轮交付已确认验收通过${formatted.acceptanceFeedback ? `（意见：${formatted.acceptanceFeedback}）` : ''}。`,
+          metadata: {
+            kind: 'acceptance_passed',
+            workId: formatted.workId,
+            deliveryId: formatted.id,
+            roundNo: formatted.roundNo,
+          },
+        }, { eventBuffer });
+      }
+
+      return { formatted, convId, updatedWorkflow };
+    });
+
+    const enriched = this.#enrichDelivery(committed.formatted);
+    for (const evt of eventBuffer) {
+      this.#emit(evt);
+    }
+    if (committed.updatedWorkflow) {
+      this.#emitWorkflowUpdated(committed.updatedWorkflow);
+    }
+    this.#emit({
+      schemaVersion: 1,
+      eventId: randomUUID(),
+      type: 'delivery.updated',
+      conversationId: committed.convId,
+      runId: enriched.runId,
+      timestamp: nowIso,
+      payload: {
+        delivery: enriched,
+        workId: enriched.workId,
+        status: enriched.acceptanceStatus,
+        followupRunId: enriched.followupRunId,
+      },
+    });
+    return {
+      delivery: enriched,
+      run: this.getRun(enriched.runId),
+    };
+  }
+
+  /**
+   * Atomically validates that a delivery is still pending, creates ONE follow-up
+   * rework run + repair task(s), records user defect feedback, binds followup_run_id,
+   * and logs the feedback message inside a single IMMEDIATE transaction.
+   * Events are emitted strictly AFTER commit so callers can dispatch safely post-commit.
+   */
+  createReworkRunForDelivery({ deliveryId, feedback, buildPlan } = {}) {
+    if (!deliveryId || typeof deliveryId !== 'string') throw new Error('DELIVERY_ID_REQUIRED');
+    const cleanFeedback = redactSecrets(String(feedback ?? '').trim().slice(0, 8000));
+    if (!cleanFeedback) {
+      const err = new Error('请填写需要修改的具体缺陷或反馈说明');
+      err.code = 'INVALID_ACCEPTANCE_FEEDBACK';
+      throw err;
+    }
+    if (typeof buildPlan !== 'function') {
+      throw new Error('REWORK_PLAN_BUILDER_REQUIRED');
+    }
+
+    const nowIso = new Date().toISOString();
+    const eventBuffer = [];
+
+    let committed;
+    try {
+      committed = this.transaction(() => {
+        const existing = this.db.prepare('SELECT * FROM sa_deliveries WHERE id=?').get(deliveryId);
+        if (!existing) {
+          const err = new Error('Delivery not found');
+          err.code = 'DELIVERY_NOT_FOUND';
+          throw err;
+        }
+        if (existing.acceptance_status !== 'pending' || existing.followup_run_id) {
+          const err = new Error(`该轮交付已完成验收处理（当前状态：${existing.acceptance_status}）`);
+          err.code = 'DELIVERY_ALREADY_DECIDED';
+          throw err;
+        }
+
+        const sourceRunRow = this.db.prepare('SELECT * FROM sa_runs WHERE id=?').get(existing.run_id);
+        if (!sourceRunRow) {
+          const err = new Error('Source run not found');
+          err.code = 'RUN_NOT_FOUND';
+          throw err;
+        }
+
+        const workId = (typeof sourceRunRow.work_id === 'string' && sourceRunRow.work_id.trim())
+          ? sourceRunRow.work_id.trim()
+          : sourceRunRow.id;
+        const maxRoundRow = this.db
+          .prepare("SELECT MAX(delivery_round) AS max_round FROM sa_runs WHERE COALESCE(NULLIF(TRIM(work_id), ''), id)=?")
+          .get(workId);
+        const maxRound = Number(maxRoundRow?.max_round || existing.round_no || 1);
+        const nextRound = Math.max(Number(existing.round_no || 1) + 1, maxRound + 1);
+        const formattedExisting = this.#formatDeliveryRow(existing);
+        const convId = formattedExisting.conversationId || this.#resolveRunConversationId(sourceRunRow.id, sourceRunRow);
+
+        const plan = buildPlan({
+          delivery: formattedExisting,
+          sourceRunRow,
+          workId,
+          nextRound,
+          cleanFeedback,
+        });
+
+        const inserted = this.#insertRunWithPlan(sourceRunRow.goal, plan, null, {
+          conversation: convId,
+          projectRoot: sourceRunRow.project_root ?? null,
+          workId,
+          parentRunId: sourceRunRow.id,
+          deliveryRound: nextRound,
+          workflowMode: sourceRunRow.workflow_mode ?? null,
+          skipUserMessage: true,
+          skipPlanMessage: true,
+        }, eventBuffer);
+
+        const upd = this.db.prepare(`
+          UPDATE sa_deliveries
+          SET acceptance_status='changes_requested',
+              acceptance_feedback=?,
+              followup_run_id=?,
+              updated=?
+          WHERE id=? AND acceptance_status='pending' AND followup_run_id IS NULL
+        `).run(cleanFeedback, inserted.runId, nowIso, deliveryId);
+        if (upd.changes !== 1) {
+          const err = new Error('该轮交付已完成验收处理');
+          err.code = 'DELIVERY_ALREADY_DECIDED';
+          throw err;
+        }
+
+        if (convId) {
+          this.addMessage({
+            conversationId: convId,
+            runId: inserted.runId,
+            role: 'user',
+            content: `【第 ${formattedExisting.roundNo} 轮验收反馈 · 需要修改】${cleanFeedback}`,
+            metadata: {
+              kind: 'acceptance_changes_requested',
+              workId,
+              deliveryId: formattedExisting.id,
+              roundNo: formattedExisting.roundNo,
+              followupRunId: inserted.runId,
+            },
+          }, { eventBuffer });
+        }
+
+        const updatedDeliveryRow = this.db.prepare('SELECT * FROM sa_deliveries WHERE id=?').get(deliveryId);
+        return {
+          updatedDelivery: this.#formatDeliveryRow(updatedDeliveryRow),
+          convId,
+          workId,
+          followupRunId: inserted.runId,
+          roundNo: nextRound,
+          createdTasks: inserted.tasks,
+        };
+      });
+    } catch (err) {
+      if (String(err?.code || '').startsWith('SQLITE_CONSTRAINT') && String(err?.message || '').includes('parent_run_id')) {
+        const dupErr = new Error('该轮交付已创建后续返工运行，不能重复发起');
+        dupErr.code = 'DELIVERY_ALREADY_DECIDED';
+        throw dupErr;
+      }
+      throw err;
+    }
+
+    const previousDelivery = this.#enrichDelivery(committed.updatedDelivery);
+    this.#emit({
+      schemaVersion: 1,
+      eventId: randomUUID(),
+      type: 'delivery.updated',
+      conversationId: committed.convId,
+      runId: previousDelivery.runId,
+      timestamp: nowIso,
+      payload: {
+        delivery: previousDelivery,
+        workId: committed.workId,
+        status: previousDelivery.acceptanceStatus,
+        followupRunId: committed.followupRunId,
+      },
+    });
+    for (const evt of eventBuffer) {
+      this.#emit(evt);
+    }
+
+    return {
+      previousDelivery,
+      followupRunId: committed.followupRunId,
+      followupRun: this.getRun(committed.followupRunId),
+      roundNo: committed.roundNo,
+      workId: committed.workId,
+      createdTasks: committed.createdTasks,
+    };
+  }
+
+  getRun(runId) {
+    const core = this.#loadRunCoreData(runId);
+    if (!core) throw new Error('Run not found');
+    const { row, tasks, rawApprovals, artifacts, workspaces, activeTests } = core;
+    const workId = (typeof row.work_id === 'string' && row.work_id.trim()) ? row.work_id.trim() : row.id;
+    const deliveryRound = Number(row.delivery_round || 1);
     const approvals = rawApprovals.map(ap => {
       const ev = resolveApprovalEvidence(ap, { artifacts, workspaces, tasks });
       return {
@@ -1119,8 +2779,57 @@ export class TaskStore {
     const messages = row.conversation ? this.listMessages(row.conversation) : [];
     const steers = row.conversation ? this.listSteers(row.conversation, runId) : [];
     const queue = row.conversation ? this.getQueueState(row.conversation) : null;
+
+    const rawDeliveryRow = this.db.prepare('SELECT * FROM sa_deliveries WHERE run_id=?').get(runId);
+    const delivery = rawDeliveryRow ? this.#enrichDelivery(this.#formatDeliveryRow(rawDeliveryRow), core) : null;
+    const workDeliveries = this.listDeliveriesForWork(workId, { includeEvidence: true });
+    const legacyFollowupAudits = this.listLegacyFollowupAudits({ workId });
+    const auditByRunId = new Map(legacyFollowupAudits.map(a => [a.runId, a]));
+    const roundRows = this.db
+      .prepare("SELECT * FROM sa_runs WHERE COALESCE(NULLIF(TRIM(work_id), ''), id)=? ORDER BY delivery_round ASC, created ASC, rowid ASC")
+      .all(workId);
+    const workDeliveriesByRun = new Map(workDeliveries.map(d => [d.runId, d]));
+    const workRounds = roundRows.map(rr => {
+      const rrCore = rr.id === runId ? core : this.#loadRunCoreData(rr.id);
+      const rrDelivery = workDeliveriesByRun.get(rr.id) || null;
+      const rrWs = rrCore?.workspaces?.find(w => w.status === 'INTEGRATED' || w.status === 'COMPLETED') || rrCore?.workspaces?.[0] || null;
+      const rrAudit = auditByRunId.get(rr.id) || null;
+      return {
+        runId: rr.id,
+        workId,
+        roundNo: Number(rr.delivery_round || 1),
+        parentRunId: rr.parent_run_id ?? null,
+        originalParentRunId: rrAudit?.originalParentRunId ?? null,
+        isLegacyDuplicate: Boolean(rrAudit),
+        legacyAudit: rrAudit,
+        status: rr.status,
+        goal: rr.goal,
+        created: rr.created,
+        updated: rr.updated,
+        primaryTaskId: rrCore?.tasks?.[0]?.taskId ?? null,
+        branch: rrDelivery?.branch || rrWs?.branch || null,
+        commitSha: rrDelivery?.commitSha || rrWs?.headCommit || null,
+        activeTests: rrCore?.activeTests || [],
+        waitingItems: this.#buildRoundWaitingItems({
+          runId: rr.id,
+          tasks: rrCore?.tasks || [],
+          rawApprovals: rrCore?.rawApprovals || [],
+          activeTests: rrCore?.activeTests || [],
+        }),
+        delivery: rrDelivery,
+      };
+    });
+
+    const workflowSession = this.getWorkflowSession(workId);
+    const handoff = this.getHandoffByRun(runId, { includeArtifacts: true });
+    const workHandoffs = this.listHandoffsForWork(workId, { includeArtifacts: true });
+
     return {
       runId: row.id,
+      workId,
+      parentRunId: row.parent_run_id ?? null,
+      deliveryRound,
+      workflowMode: row.workflow_mode ?? workflowSession?.mode ?? null,
       goal: row.goal,
       conversationId: row.conversation,
       mentions: JSON.parse(row.mentions_json || '[]'),
@@ -1135,6 +2844,15 @@ export class TaskStore {
       approvals,
       artifacts,
       workspaces,
+      activeTests,
+      delivery,
+      workDeliveries,
+      workRounds,
+      workflowSession,
+      handoff,
+      workHandoffs,
+      legacyFollowupAudit: auditByRunId.get(row.id) || null,
+      legacyFollowupAudits,
       usage,
       steers,
       queue,
@@ -1182,7 +2900,10 @@ export class TaskStore {
         .prepare('SELECT run, state FROM sa_requests WHERE conversation=? ORDER BY rowid DESC LIMIT 1')
         .get(conv.id);
       const runId = conv.latest_run_id || latestReq?.run || null;
-      const runRow = runId ? this.db.prepare('SELECT status, project_root FROM sa_runs WHERE id=?').get(runId) : null;
+      const runRow = runId ? this.db.prepare('SELECT status, project_root, work_id, workflow_mode FROM sa_runs WHERE id=?').get(runId) : null;
+      const workflowSession = (runId ? this.getWorkflowSessionByRun(runId) : null)
+        || this.getWorkflowSessionByConversation(conv.id);
+      const delivery = runId ? this.getDeliveryByRun(runId, { includeEvidence: false }) : null;
       return {
         id: conv.id,
         title: conv.title,
@@ -1190,6 +2911,10 @@ export class TaskStore {
         body: conv.title,
         projectRoot: conv.project_root || runRow?.project_root || null,
         runId,
+        workId: runRow?.work_id || workflowSession?.workId || null,
+        workflowMode: runRow?.workflow_mode || workflowSession?.mode || null,
+        workflowSession,
+        delivery,
         runStatus: runRow?.status || null,
         plan: runId ? this.tasks(runId) : [],
         messages: this.listMessages(conv.id),
@@ -1299,7 +3024,7 @@ export class TaskStore {
     const safeMentions = redactSecrets(Array.isArray(mentions) ? mentions : []);
     const safeDirectives = redactSecrets(directives && typeof directives === 'object' ? directives : {});
     const safeTeam = Array.isArray(team) ? team.filter(x => typeof x === 'string') : [];
-    const safeMode = executionMode === 'auto' ? 'auto' : 'step';
+    const safeMode = ['auto', 'agy_codex_accept'].includes(executionMode) ? executionMode : 'step';
 
     const result = this.transaction(() => {
       this.upsertConversation({ id: conversationId, title: clean.slice(0, 120), latestRunId: runId });
@@ -1861,6 +3586,72 @@ export class TaskStore {
     return res.updatedList;
   }
 
+  markCheckpointSteersAppliedForWorkflow({
+    conversationId,
+    workId,
+    roundNo = null,
+    stage = null,
+    targetAgentId = null,
+    targetAgentName = null,
+  } = {}) {
+    if (!conversationId || typeof conversationId !== 'string' || !workId || typeof workId !== 'string') {
+      return [];
+    }
+    const nowIso = new Date().toISOString();
+    const actorLabel = targetAgentName || (stage === 'verifying' ? 'Codex' : '反重力');
+    const detail = redactSecrets(
+      `已送达给 ${actorLabel}${roundNo ? `（第 ${roundNo} 轮${stage === 'verifying' ? '验收' : '开发'}检查点）` : ''}`,
+    );
+    const agentFilter = typeof targetAgentId === 'string' && targetAgentId.trim() ? targetAgentId.trim() : null;
+
+    const res = this.transaction(() => {
+      const pending = this.db.prepare(`
+        SELECT s.*
+        FROM sa_steers s
+        WHERE s.conversation_id=?
+          AND s.delivery_status='queued_for_checkpoint'
+          AND s.applied_at IS NULL
+          AND (? IS NULL OR s.target_agent_id IS NULL OR s.target_agent_id = ? OR s.target_agent_id = 'super-agent')
+          AND (
+            s.run_id IS NULL
+            OR s.run_id = ?
+            OR s.run_id IN (SELECT id FROM sa_runs WHERE id=? OR work_id=?)
+          )
+        ORDER BY s.created ASC, s.rowid ASC
+      `).all(conversationId, agentFilter, agentFilter, workId, workId, workId);
+      if (!pending.length) return null;
+
+      const upd = this.db.prepare(`
+        UPDATE sa_steers
+        SET delivery_status='applied',
+            delivery_detail=?,
+            delivered_at=?,
+            applied_at=?,
+            updated=?
+        WHERE id=?
+      `);
+      const updated = [];
+      for (const row of pending) {
+        upd.run(detail, nowIso, nowIso, nowIso, row.id);
+        updated.push(this.#formatSteerRow(this.db.prepare('SELECT * FROM sa_steers WHERE id=?').get(row.id)));
+      }
+      return { updated, steers: this.listSteers(conversationId) };
+    });
+    if (!res) return [];
+
+    const latest = res.updated.at(-1) || null;
+    this.#emit({
+      schemaVersion: 1,
+      eventId: randomUUID(),
+      type: 'steer.updated',
+      conversationId,
+      runId: latest?.runId ?? null,
+      timestamp: nowIso,
+      payload: { steer: latest, steers: res.steers },
+    });
+    return res.updated;
+  }
+
   cancelPendingSteersForRun(runId, detail = '目标运行已手动停止，未投递的引导已终止') {
     if (!runId || typeof runId !== 'string') return 0;
     const nowIso = new Date().toISOString();
@@ -1919,6 +3710,7 @@ export class TaskStore {
         projectName: '',
         conversations: [],
         tasks: [],
+        works: [],
       };
     }
 
@@ -1929,6 +3721,7 @@ export class TaskStore {
         projectName: targetProjectRoot ? path.basename(targetProjectRoot) : '',
         conversations: [],
         tasks: [],
+        works: [],
       };
     }
 
@@ -1949,6 +3742,10 @@ export class TaskStore {
         r.conversation AS run_conversation,
         r.status,
         r.project_root AS run_project_root,
+        r.work_id,
+        r.parent_run_id,
+        r.delivery_round,
+        r.workflow_mode,
         r.created,
         r.updated,
         COALESCE(
@@ -1964,8 +3761,27 @@ export class TaskStore {
     const firstMatchedRunByConv = new Map();
     const tasks = [];
     const seenTaskIds = new Set();
+    const workGroupMap = new Map();
+    const auditByRunId = new Map(this.listLegacyFollowupAudits().map(a => [a.runId, a]));
+    const workflowSessionByWorkId = new Map(
+      this.db.prepare('SELECT * FROM sa_workflow_sessions').all()
+        .map(r => this.#formatWorkflowSessionRow(r))
+        .filter(Boolean)
+        .map(s => [s.workId, s]),
+    );
+    const handoffByRunId = new Map();
+    const handoffsByWorkId = new Map();
+    for (const hRow of this.db.prepare('SELECT * FROM sa_handoffs ORDER BY round_no ASC, created ASC, rowid ASC').all()) {
+      const h = this.#formatHandoffRow(hRow, { includeArtifacts: false });
+      if (!h) continue;
+      handoffByRunId.set(h.runId, h);
+      const list = handoffsByWorkId.get(h.workId) || [];
+      list.push(h);
+      handoffsByWorkId.set(h.workId, list);
+    }
 
-    for (const run of runRows) {
+    for (let runIdx = 0; runIdx < runRows.length; runIdx++) {
+      const run = runRows[runIdx];
       const resolvedConvId = run.resolved_conversation_id
         ? String(run.resolved_conversation_id).trim()
         : null;
@@ -2000,8 +3816,20 @@ export class TaskStore {
         || run.id;
       const isLatestRun = resolvedConvId ? (run.id === latestRunIdForConv) : true;
 
+      const workId = (typeof run.work_id === 'string' && run.work_id.trim()) ? run.work_id.trim() : run.id;
+      const deliveryRound = Number(run.delivery_round || 1);
+      const parentRunId = run.parent_run_id ?? null;
+
       const runTasks = this.tasks(run.id);
       const pendingApprovals = this.listApprovals(run.id).filter(ap => ap.decision === 'pending');
+      const activeTests = this.listActiveTests(run.id);
+      const runDelivery = this.getDeliveryByRun(run.id, { includeEvidence: true });
+      const waitingItems = this.#buildRoundWaitingItems({
+        runId: run.id,
+        tasks: runTasks,
+        rawApprovals: pendingApprovals,
+        activeTests,
+      });
 
       if (resolvedConvId && !matchedConvMap.has(resolvedConvId)) {
         matchedConvMap.set(resolvedConvId, {
@@ -2018,6 +3846,108 @@ export class TaskStore {
         });
       }
 
+      let wg = workGroupMap.get(workId);
+      if (!wg) {
+        wg = { workId, rounds: [], minOrder: runIdx };
+        workGroupMap.set(workId, wg);
+      }
+      wg.minOrder = Math.min(wg.minOrder, runIdx);
+
+      const primaryTask = runTasks.find(t => ['repair', 'execute'].includes(t.kind)) || runTasks[0] || null;
+      const pendingApSummary = pendingApprovals[0]
+        ? {
+            id: pendingApprovals[0].id,
+            kind: pendingApprovals[0].kind,
+            title: pendingApprovals[0].title,
+            description: pendingApprovals[0].description,
+            targetBranch: pendingApprovals[0].payload?.targetBranch || null,
+            branch: pendingApprovals[0].payload?.integrationBranch || pendingApprovals[0].payload?.branch || null,
+            expectedHeadCommit: pendingApprovals[0].payload?.expectedHeadCommit || null,
+          }
+        : null;
+
+      const runAudit = auditByRunId.get(run.id) || null;
+      const runHandoff = handoffByRunId.get(run.id) || null;
+      wg.rounds.push({
+        runId: run.id,
+        workId,
+        roundNo: deliveryRound,
+        parentRunId,
+        workflowMode: run.workflow_mode ?? null,
+        originalParentRunId: runAudit?.originalParentRunId ?? null,
+        isLegacyDuplicate: Boolean(runAudit),
+        legacyAudit: runAudit,
+        handoff: runHandoff
+          ? {
+              id: runHandoff.id,
+              roundNo: runHandoff.roundNo,
+              baseCommit: runHandoff.baseCommit,
+              candidateCommit: runHandoff.candidateCommit,
+              branch: runHandoff.branch,
+              verdict: runHandoff.verdict,
+              verdictSummary: runHandoff.verdictSummary,
+              verdictFeedback: runHandoff.verdictFeedback,
+              blockingReason: runHandoff.blockingReason,
+              verifierCheckedOutCommit: runHandoff.verifierCheckedOutCommit,
+              executedChecks: runHandoff.executedChecks,
+              failingCases: runHandoff.failingCases,
+              reproEvidence: runHandoff.reproEvidence,
+              attemptCount: runHandoff.attemptCount,
+              verifiedAt: runHandoff.verifiedAt,
+            }
+          : null,
+        status: run.status || null,
+        goal: run.goal || '',
+        created: run.created || null,
+        updated: run.updated || null,
+        isLatestRun,
+        conversationId: resolvedConvId,
+        conversationTitle: conv?.title || run.goal || '未关联会话',
+        conversationManualTitle: Boolean(conv?.manual_title),
+        projectRoot: rawRunProjectRoot,
+        primaryTaskId: primaryTask?.taskId || null,
+        tasks: runTasks.map(t => ({
+          taskId: t.taskId,
+          planKey: t.planKey,
+          kind: t.kind,
+          state: t.state,
+          acceptanceState: t.acceptanceState,
+          roleName: t.roleName ?? null,
+          agent: t.agent ?? null,
+          agentId: t.agentId ?? null,
+          objective: t.objective ?? '',
+          waitingReason: t.waitingReason ?? null,
+          latestTool: t.latestTool ?? null,
+          result: t.result ? String(t.result).slice(0, 600) : null,
+        })),
+        pendingApproval: pendingApSummary,
+        activeTests,
+        waitingItems,
+        delivery: runDelivery
+          ? {
+              id: runDelivery.id,
+              workId: runDelivery.workId,
+              runId: runDelivery.runId,
+              roundNo: runDelivery.roundNo,
+              title: runDelivery.title,
+              summary: runDelivery.summary,
+              branch: runDelivery.branch,
+              commitSha: runDelivery.commitSha,
+              acceptanceStatus: runDelivery.acceptanceStatus,
+              acceptanceFeedback: runDelivery.acceptanceFeedback,
+              acceptedAt: runDelivery.acceptedAt,
+              followupRunId: runDelivery.followupRunId,
+              mergeApproval: runDelivery.evidence?.mergeApproval || null,
+              hasDiff: Boolean(runDelivery.evidence?.diff),
+              hasTest: Boolean(runDelivery.evidence?.test),
+              testOk: runDelivery.evidence?.test ? runDelivery.evidence.test.ok : null,
+              testCommand: runDelivery.evidence?.test?.command || null,
+              hasReview: Boolean(runDelivery.evidence?.review),
+            }
+          : null,
+        _runOrder: runIdx,
+      });
+
       for (const task of runTasks) {
         if (!task?.taskId || seenTaskIds.has(task.taskId)) continue;
         seenTaskIds.add(task.taskId);
@@ -2029,6 +3959,9 @@ export class TaskStore {
         tasks.push({
           taskId: task.taskId,
           runId: run.id,
+          workId,
+          parentRunId,
+          deliveryRound,
           runGoal: run.goal || '',
           runStatus: run.status || null,
           runCreated: run.created || null,
@@ -2050,6 +3983,7 @@ export class TaskStore {
           acceptance: task.acceptance ?? '',
           waitingReason: task.waitingReason ?? null,
           latestTool: task.latestTool ?? null,
+          activeTests,
           result: task.result ? String(task.result).slice(0, 600) : null,
           created: task.created,
           updated: task.updated,
@@ -2070,6 +4004,53 @@ export class TaskStore {
       }
     }
 
+    const works = [...workGroupMap.values()]
+      .sort((a, b) => a.minOrder - b.minOrder)
+      .map(wg => {
+        const orderedRounds = [...wg.rounds].sort((a, b) => {
+          if (a.roundNo !== b.roundNo) return a.roundNo - b.roundNo;
+          if (a.isLegacyDuplicate !== b.isLegacyDuplicate) return a.isLegacyDuplicate ? -1 : 1;
+          return b._runOrder - a._runOrder;
+        }).map(({ _runOrder, ...r }) => r);
+        const canonicalRounds = orderedRounds.filter(r => !r.isLegacyDuplicate);
+        const latestCanonicalRound = canonicalRounds[canonicalRounds.length - 1] || null;
+        const latestRound = latestCanonicalRound || orderedRounds[orderedRounds.length - 1];
+        const currentRoundDelivery = latestRound?.delivery || null;
+        const latestDelivery = currentRoundDelivery
+          || [...canonicalRounds].reverse().find(r => r.delivery)?.delivery
+          || [...orderedRounds].reverse().find(r => r.delivery)?.delivery
+          || null;
+        const hasDelivery = orderedRounds.some(r => Boolean(r.delivery));
+        const legacyFollowupAudits = orderedRounds.map(r => r.legacyAudit).filter(Boolean);
+        const workflowSession = workflowSessionByWorkId.get(wg.workId) || null;
+        const handoffs = handoffsByWorkId.get(wg.workId) || [];
+        return {
+          workId: wg.workId,
+          conversationId: latestRound?.conversationId || workflowSession?.conversationId || null,
+          conversationTitle: latestRound?.conversationTitle || '未关联会话',
+          conversationManualTitle: Boolean(latestRound?.conversationManualTitle),
+          projectRoot: latestRound?.projectRoot || workflowSession?.projectRoot || null,
+          goal: orderedRounds[0]?.goal || workflowSession?.originalGoal || latestRound?.goal || '',
+          workflowMode: workflowSession?.mode || latestRound?.workflowMode || null,
+          workflowSession,
+          handoffs,
+          latestRunId: latestRound?.runId || wg.workId,
+          latestRoundNo: latestRound?.roundNo || 1,
+          latestRunStatus: latestRound?.status || null,
+          isLatestRun: Boolean(latestRound?.isLatestRun),
+          roundCount: canonicalRounds.length || orderedRounds.length,
+          legacyDuplicateCount: orderedRounds.length - canonicalRounds.length,
+          legacyFollowupAudits,
+          hasDelivery,
+          currentRoundDelivery,
+          latestDelivery,
+          pendingApproval: latestRound?.pendingApproval || null,
+          activeTests: latestRound?.activeTests || [],
+          waitingItems: latestRound?.waitingItems || [],
+          rounds: orderedRounds,
+        };
+      });
+
     const conversations = [...matchedConvMap.values()]
       .sort((a, b) => a._order - b._order)
       .map(({ _order, ...summary }) => summary);
@@ -2080,6 +4061,7 @@ export class TaskStore {
       projectName: targetProjectRoot ? path.basename(targetProjectRoot) : '',
       conversations,
       tasks,
+      works,
     };
   }
 

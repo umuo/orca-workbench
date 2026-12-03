@@ -1,4 +1,4 @@
-# Super Agent 技术设计文档（TDD）
+# Orca 技术设计文档（TDD）
 
 > 开源优先的多 Agent 桌面协作工作台 · V0.1
 
@@ -55,11 +55,11 @@
 
 ```text
 Agent          = Loop(Model, Harness, Context)
-Super Agent    = Loop(Model, Harness, Context(AgentRefs))
+Orca    = Loop(Model, Harness, Context(AgentRefs))
 Personal Agent = Loop(Model, Harness, Context(SuperAgentRefs))
 ```
 
-这里是产品抽象，而不是 Mastra API 定义。每个 Agent 都拥有独立 Loop 和会话。AgentRefs 是可发现、可授权、可委派的资源引用，不意味着复制其他 Agent 全部上下文。Super Agent 是具备委派权限的 Agent，而不是另一套独立 Harness。
+这里是产品抽象，而不是 Mastra API 定义。每个 Agent 都拥有独立 Loop 和会话。AgentRefs 是可发现、可授权、可委派的资源引用，不意味着复制其他 Agent 全部上下文。Orca 是具备委派权限的 Agent，而不是另一套独立 Harness。
 
 ### 2.2 智能决策与确定性执行分离
 

@@ -163,13 +163,26 @@ export async function dispatch(store, id, options = {}) {
   let cwd;
   let tempDir = null;
   let workspaceRecord = null;
+  const isVerifierWorkspace = options.isVerifierWorkspace === true && Boolean(options.verifyWorktree?.rootPath);
   try {
-    if (isWriteMode) {
+    if (isVerifierWorkspace) {
+      cwd = options.verifyWorktree.rootPath;
+      workspaceRecord = store.recordWorkspace({
+        runId: task.runId,
+        taskId: id,
+        projectRoot: options.verifyWorktree.projectRoot || projectRoot || cwd,
+        rootPath: cwd,
+        branch: null,
+        baseCommit: options.verifyWorktree.baseCommit ?? null,
+        headCommit: options.verifyWorktree.headCommit ?? null,
+        status: 'VERIFICATION',
+      });
+    } else if (isWriteMode) {
       const wt = await createTaskWorktree({
         projectRoot,
         runId: task.runId,
         planKey: task.planKey || task.id,
-        baseCommit: options.baseCommit ?? null,
+        baseCommit: options.baseCommit ?? task.baseCommit ?? null,
         worktreeBaseDir: options.worktreeBaseDir,
       });
       cwd = wt.rootPath;
@@ -244,6 +257,11 @@ export async function dispatch(store, id, options = {}) {
           store.event(id, attempt, message.phase === 'started' ? 'tool.started' : 'tool.finished', {
             toolName: message.toolName,
           });
+        } else if (message.type === 'permission_auto_approved') {
+          store.event(id, attempt, 'permission.auto_approved', {
+            optionId: message.optionId ?? null,
+            toolName: message.toolCall?.title || message.toolCall?.toolName || message.toolCall?.kind || null,
+          });
         } else if (message.type === 'permission_request') {
           // Bidirectional ACP Permission Bridge (T3 Code pattern):
           // Pause task in WAITING_APPROVAL, create signed sa_approvals card, await user decision.
@@ -287,7 +305,7 @@ export async function dispatch(store, id, options = {}) {
         }
       } catch {
         // Task/conversation may have been deleted concurrently while worker was winding down
-        if (!['session', 'activity', 'tool', 'permission_request'].includes(message.type)) {
+        if (!['session', 'activity', 'tool', 'permission_request', 'permission_auto_approved'].includes(message.type)) {
           reply = message;
         }
       }
@@ -368,12 +386,16 @@ export async function dispatch(store, id, options = {}) {
               },
             });
 
-            if (workspaceRecord?.branch && workspaceRecord?.baseCommit) {
+            if (isVerifierWorkspace) {
+              if (workspaceRecord) {
+                store.updateWorkspace(workspaceRecord.id, { status: 'VERIFICATION_DONE' });
+              }
+            } else if (workspaceRecord?.branch && workspaceRecord?.baseCommit) {
               try {
                 const diff = await commitAndCollectWorktreeDiff({
                   worktreePath: workspaceRecord.rootPath,
                   baseCommit: workspaceRecord.baseCommit,
-                  commitMessage: `Super Agent [${task.planKey || task.id}]: ${task.objective.slice(0, 60)}`,
+                  commitMessage: `Orca [${task.planKey || task.id}]: ${task.objective.slice(0, 60)}`,
                 });
                 store.updateWorkspace(workspaceRecord.id, {
                   headCommit: diff.headCommit,
@@ -403,7 +425,9 @@ export async function dispatch(store, id, options = {}) {
               }
             }
           } else if (workspaceRecord) {
-            store.updateWorkspace(workspaceRecord.id, { status: finalState });
+            store.updateWorkspace(workspaceRecord.id, {
+              status: isVerifierWorkspace ? 'VERIFICATION_FAILED' : finalState,
+            });
           }
 
           store.complete(id, attempt, finalState, finalResult);
@@ -441,6 +465,9 @@ export async function dispatch(store, id, options = {}) {
       context,
       mode: effectiveMode,
       enablePermissionBridge: options.enablePermissionBridge === true,
+      promptText: typeof options.promptText === 'string' ? options.promptText : null,
+      sessionMode: typeof options.sessionMode === 'string' ? options.sessionMode : null,
+      autoApprovePermissions: options.autoApprovePermissions === true,
     });
 
     return {

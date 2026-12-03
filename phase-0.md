@@ -32,4 +32,4 @@
 | T12 | ✅ 已验 | `tests/orchestration.test.mjs` 用量不可得时返回 `null`（UI 显示「未知」），无伪造进度条 |
 | T13 | ✅ 已验 | `tests/orchestration.test.mjs` 密钥脱敏 + Electron `sandbox: true` / `contextIsolation: true` / 最小 preload |
 | T14 | ✅ 已验 | `tests/orchestration.test.mjs` & `npm run audit:licenses`（170 个运行依赖全部通过审计，无 `ee/` 目录，生成 `THIRD_PARTY_NOTICES.md`） |
-| T15 | ✅ 已验 | `tests/production-hardening.test.mjs` 实测旧版 v1 SQLite 向前兼容升级无数据丢失；`npm run package:mac` 构建 `dist/mac-arm64/Super Agent.app` 与 `dist/Super Agent-0.1.0-arm64.dmg`（186.0 MB）；`scripts/smoke-packaged-app.mjs` 实测打包版 `.app` 启动、沙箱隔离、文件树、脱敏日志与真实 `codex-acp` ACP v1 握手全部通过；`tests/electron-e2e.test.mjs` 实测真实 Electron 桌面全链路交互零异常 |
+| T15 | ✅ 已验 | `tests/production-hardening.test.mjs` 实测旧版 v1 SQLite 向前兼容升级无数据丢失；`npm run package:mac` 构建 `dist/mac-arm64/Orca.app` 与 `dist/Orca-0.1.0-arm64.dmg`（186.0 MB）；`scripts/smoke-packaged-app.mjs` 实测打包版 `.app` 启动、沙箱隔离、文件树、脱敏日志与真实 `codex-acp` ACP v1 握手全部通过；`tests/electron-e2e.test.mjs` 实测真实 Electron 桌面全链路交互零异常 |

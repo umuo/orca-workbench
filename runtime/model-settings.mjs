@@ -114,7 +114,7 @@ async function getElectronSafeStorage() {
 
 async function promptMacKeychainDialog(providerLabel) {
   const safeLabel = String(providerLabel || '主 Agent').replace(/["\\]/g, '');
-  const script = `text returned of (display dialog "输入 ${safeLabel} 的 API Key" with title "Super Agent" default answer "" with hidden answer buttons {"取消", "保存"} default button "保存" cancel button "取消")`;
+  const script = `text returned of (display dialog "输入 ${safeLabel} 的 API Key" with title "Orca" default answer "" with hidden answer buttons {"取消", "保存"} default button "保存" cancel button "取消")`;
   try {
     return (await exec('/usr/bin/osascript', ['-e', script], { timeout: 180000, maxBuffer: 8192 })).stdout.trim();
   } catch {

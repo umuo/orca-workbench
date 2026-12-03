@@ -102,9 +102,22 @@ contextBridge.exposeInMainWorld('desktop', {
   evaluateReview: reviewTaskId => ipcRenderer.invoke('tasks:evaluate_review', reviewTaskId),
   requestMerge: (runId, targetBranch) => ipcRenderer.invoke('tasks:merge', runId, targetBranch),
 
-  // Approvals & Event Replay
+  // Approvals, Deliveries & Event Replay
   resolveApproval: (approvalId, decision, actionDigest) =>
     ipcRenderer.invoke('approval:resolve', approvalId, decision, actionDigest),
+  ensureDelivery: (runId, opts) =>
+    ipcRenderer.invoke('delivery:ensure', runId, opts),
+  acceptDelivery: payload =>
+    ipcRenderer.invoke('delivery:accept', payload),
+  requestDeliveryChanges: payload =>
+    ipcRenderer.invoke('delivery:request_changes', payload),
+  listWorkDeliveries: workId =>
+    ipcRenderer.invoke('delivery:list_work', workId),
+  pauseWorkflow: workId => ipcRenderer.invoke('workflow:pause', workId),
+  resumeWorkflow: workId => ipcRenderer.invoke('workflow:resume', workId),
+  retryWorkflowVerification: workId => ipcRenderer.invoke('workflow:retry_verify', workId),
+  addWorkflowGuidance: payload => ipcRenderer.invoke('workflow:add_guidance', payload),
+  listWorkflowHandoffs: workId => ipcRenderer.invoke('workflow:handoffs', workId),
   replayEvents: (runId, afterSeq, limit) =>
     ipcRenderer.invoke('events:replay', runId, afterSeq, limit),
 

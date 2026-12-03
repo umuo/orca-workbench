@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' sa-plugin:; style-src 'self' sa-plugin:; connect-src 'none'; object-src 'none'">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Super Agent</title>
+  <title>Orca</title>
   <link rel="stylesheet" href="./style.css">
   <script src="./markdown.js" defer></script>
   <script src="./sidebar-model.js" defer></script>
@@ -14,8 +14,8 @@
   <!-- LEFT SIDEBAR: Conversation Threads & Project Context (Codex Desktop style) -->
   <aside class="sidebar">
     <header class="brand">
-      <span class="logo" aria-hidden="true">◆</span>
-      <span class="brand-name">Super Agent</span>
+      <span class="logo" aria-hidden="true"></span>
+      <span class="brand-name">Orca</span>
       <button id="collapse-sidebar" class="icon-btn sidebar-collapse-btn" title="折叠左侧栏 (⌘B)" aria-label="折叠左侧栏">◧</button>
     </header>
 
@@ -28,7 +28,7 @@
       <button id="pick-project" class="workspace-pill" title="点击切换本地工作空间目录">
         <span class="ws-icon" aria-hidden="true">◫</span>
         <span class="ws-text">
-          <strong id="project-name">super-agent</strong>
+          <strong id="project-name">工作空间</strong>
           <small id="project-meta">读取 Git 状态…</small>
         </span>
         <span class="ws-switch">切换</span>
@@ -67,7 +67,7 @@
     <header class="topbar">
       <div class="breadcrumb">
         <button id="toggle-sidebar" class="icon-btn topbar-sidebar-btn" title="展开/折叠左侧栏 (⌘B)" aria-label="切换左侧栏" aria-expanded="true">◧</button>
-        <span id="crumb-project" class="muted">super-agent</span>
+        <span id="crumb-project" class="muted">工作空间</span>
         <span class="sep">/</span>
         <strong id="title">新对话</strong>
         <span id="run-status-pill" class="pill hidden"></span>
@@ -88,8 +88,8 @@
         <div class="timeline-inner">
           <!-- Empty State (Personal AI Chief-of-Staff welcome) -->
           <div id="hero" class="hero-empty">
-            <div class="hero-emblem" aria-hidden="true">◆</div>
-            <h1>你好，有什么我可以帮你？</h1>
+            <div class="hero-emblem" aria-hidden="true"></div>
+            <h1>Orca · 多 Agent 协作工作台</h1>
             <p>我是你的私人 AI 管家——随时陪你聊思路、答疑与查进度；需要落地工程任务时，我会为你调动手下的执行 Agent 并行完成。支持 <code>/goal</code> 持续目标、<code>/</code> 技能命令与 <code>@</code> 指派。</p>
             <div class="starter-chips">
               <button type="button" class="starter-chip" data-prompt="帮我梳理一下当前项目的架构和最值得优先改进的 3 个点。">
@@ -120,10 +120,14 @@
                   <span id="plan-summary" class="exec-summary-text"></span>
                 </div>
                 <div id="exec-inline-alerts" class="exec-inline-alerts hidden"></div>
-                <button type="button" id="btn-toggle-exec-detail" class="exec-toggle-btn" aria-expanded="false" aria-controls="exec-detail-body">
-                  <span id="exec-toggle-label">查看详情</span>
-                  <span class="exec-toggle-caret" aria-hidden="true">▾</span>
-                </button>
+                <div class="exec-summary-controls">
+                  <span id="exec-cta-slot" class="exec-cta-slot hidden"></span>
+                  <button type="button" id="btn-stop-turn" class="exec-stop-btn hidden" title="停止当前运行（保留队列）">停止</button>
+                  <button type="button" id="btn-toggle-exec-detail" class="exec-toggle-btn" aria-expanded="false" aria-controls="exec-detail-body">
+                    <span id="exec-toggle-label">查看详情</span>
+                    <span class="exec-toggle-caret" aria-hidden="true">▾</span>
+                  </button>
+                </div>
               </div>
 
               <div id="historical-run-banner" class="historical-run-banner hidden" role="status">
@@ -135,12 +139,15 @@
               <!-- Dedicated Approval Action Row(s) directly under Summary Bar -->
               <div id="exec-approval-rows" class="exec-approval-rows hidden" aria-label="待审批操作"></div>
 
+              <!-- Engineering Delivery Summary & Human Acceptance Panel (separate from Git Merge Approval) -->
+              <div id="delivery-summary-panel" class="delivery-summary-panel hidden" aria-label="工程交付摘要与验收"></div>
+
               <div id="exec-detail-body" class="exec-detail-body hidden">
                 <div class="agent-turn-head">
-                  <span class="turn-avatar sa-av" aria-hidden="true">◆</span>
+                  <span class="turn-avatar sa-av" aria-hidden="true"></span>
                   <strong>委派执行详情</strong>
                   <div id="run-controls" class="run-controls hidden">
-                    <button id="btn-run-auto" class="btn-primary small" title="唤醒常驻 Super Agent 监督循环：并行执行 → 跑测试 → 独立审查 → 定向修复 → 合并审批">⚡ 监督全流程</button>
+                    <button id="btn-run-auto" class="btn-primary small" title="唤醒常驻 Orca 监督循环：并行执行 → 跑测试 → 独立审查 → 定向修复 → 合并审批">⚡ 监督全流程</button>
                     <button id="btn-run-parallel" class="btn-secondary small">并行执行就绪任务</button>
                     <button id="btn-run-tests" class="btn-secondary small" title="在当前工作空间/Worktree 中运行项目测试并保存为审查证据">运行测试</button>
                     <button id="btn-request-review" class="btn-secondary small">发起独立审查</button>
@@ -183,6 +190,7 @@
       <div class="composer-dock">
         <div class="composer-dock-inner">
           <div id="steer-conflict-bar" class="steer-conflict-bar hidden" role="alert"></div>
+          <div id="enqueue-failed-bar" class="steer-conflict-bar enqueue-failed-bar hidden" role="alert"></div>
           <div id="steer-status-bar" class="steer-status-bar hidden" role="status" aria-live="polite"></div>
           <section id="queue-panel" class="queue-panel hidden" aria-label="待发送消息队列">
             <div class="queue-panel-head">
@@ -239,13 +247,13 @@
                 <button type="button" id="composer-settings-btn" class="meta-pill composer-settings-btn" aria-expanded="false" aria-controls="composer-settings-popover" title="来源、思考深度、加速与执行模式">
                   <span>⚙ 选项</span>
                 </button>
+                <button type="button" id="composer-agy-codex-pill" class="meta-pill composer-agy-codex-pill" aria-pressed="false" title="可选工作模式：反重力开发 · Codex 独立验收">反重力·Codex验收</button>
                 <button type="button" id="composer-slash-btn" class="meta-pill" title="插入 /goal、ACP 原生命令与 Skills">/ 技能</button>
                 <button type="button" id="composer-at-btn" class="meta-pill" title="插入 @职位 或 @Agent">@ 指派</button>
                 <span id="saved" class="saved-hint" role="status" aria-live="polite"></span>
               </div>
               <div class="composer-actions">
-                <button type="button" id="btn-stop-turn" class="composer-stop-btn hidden" title="手动停止当前任务（保留队列）">停止</button>
-                <button type="button" id="btn-steer" class="composer-steer-btn hidden" title="引导当前任务">引导当前任务</button>
+                <button type="button" id="btn-steer" class="composer-steer-btn hidden" title="显式引导当前任务">下一检查点引导</button>
                 <button id="assign" class="send-btn" title="发送 (⌘↵)">
                   <span id="assign-label">发送</span>
                   <span class="send-arrow" aria-hidden="true">↑</span>
@@ -581,7 +589,7 @@
             <div class="setting-row">
               <div class="setting-info">
                 <strong>禁止自动执行 git push</strong>
-                <span>安全基线约束：Super Agent 仅做本地合并，推送始终交由用户。</span>
+                <span>安全基线约束：Orca 仅做本地合并，推送始终交由用户。</span>
               </div>
               <span class="pill success">强制启用</span>
             </div>

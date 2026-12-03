@@ -103,13 +103,13 @@ export async function createTaskWorktree({
 export async function commitAndCollectWorktreeDiff({
   worktreePath,
   baseCommit,
-  commitMessage = 'Super Agent task output',
+  commitMessage = 'Orca task output',
 }) {
   const { stdout: statusOut } = await git(worktreePath, ['status', '--porcelain']);
   if (statusOut) {
     await git(worktreePath, ['add', '-A']);
     await git(worktreePath, [
-      '-c', 'user.name=Super Agent',
+      '-c', 'user.name=Orca',
       '-c', 'user.email=super-agent@local',
       'commit', '-m', commitMessage,
     ]);
@@ -153,7 +153,7 @@ export async function integrateBranches({
   for (const branch of branches) {
     try {
       await git(integrationPath, [
-        '-c', 'user.name=Super Agent',
+        '-c', 'user.name=Orca',
         '-c', 'user.email=super-agent@local',
         'merge', '--no-ff', '-m', `Integrate ${branch}`, branch,
       ]);
@@ -231,9 +231,9 @@ export async function applyApprovedMerge({
   }
 
   await git(repo.rootPath, [
-    '-c', 'user.name=Super Agent',
+    '-c', 'user.name=Orca',
     '-c', 'user.email=super-agent@local',
-    'merge', '--no-ff', '-m', `Super Agent approved merge: ${integrationBranch}`, integrationBranch,
+    'merge', '--no-ff', '-m', `Orca approved merge: ${integrationBranch}`, integrationBranch,
   ]);
   const { stdout: mergedCommit } = await git(repo.rootPath, ['rev-parse', 'HEAD']);
   return {
@@ -455,4 +455,71 @@ export async function cleanupCompletedWorktrees(projectRoot, workspaces = [], { 
     if (removed) cleaned.push(ws.id);
   }
   return { cleaned, preserved };
+}
+
+/**
+ * Create an isolated detached Git worktree checked out at an exact candidate commit SHA
+ * for an independent verifier (e.g., Codex). Never creates a product branch or mutates main.
+ */
+export async function createDetachedVerificationWorktree({
+  projectRoot,
+  runId,
+  roundNo = 1,
+  commitSha,
+  worktreeBaseDir = path.join(tmpdir(), 'super-agent-worktrees'),
+}) {
+  if (!commitSha || typeof commitSha !== 'string') {
+    const err = new Error('VERIFICATION_COMMIT_REQUIRED');
+    err.code = 'VERIFICATION_COMMIT_REQUIRED';
+    throw err;
+  }
+  const repo = await inspectRepository(projectRoot);
+  if (!repo.isGit || !repo.rootPath) {
+    throw new Error('NOT_A_GIT_REPOSITORY');
+  }
+  const shortRun = String(runId || randomUUIDLike()).slice(0, 8);
+  const suffix = Math.random().toString(36).slice(2, 6);
+  const runDir = path.join(worktreeBaseDir, shortRun);
+  await mkdir(runDir, { recursive: true });
+  const verifyPath = path.join(runDir, `verify-r${Number(roundNo || 1)}-${suffix}`);
+
+  await git(repo.rootPath, ['worktree', 'add', '--detach', verifyPath, commitSha]);
+  const { stdout: checkedOutHead } = await git(verifyPath, ['rev-parse', 'HEAD']);
+  const { stdout: expectedFull } = await git(repo.rootPath, ['rev-parse', commitSha]);
+  if (!checkedOutHead || checkedOutHead !== expectedFull) {
+    await git(repo.rootPath, ['worktree', 'remove', '--force', verifyPath]).catch(() => {});
+    await rm(verifyPath, { recursive: true, force: true }).catch(() => {});
+    const err = new Error(`Verification checkout HEAD mismatch: expected ${expectedFull}, got ${checkedOutHead}`);
+    err.code = 'VERIFICATION_CHECKOUT_MISMATCH';
+    throw err;
+  }
+
+  return {
+    isGit: true,
+    projectRoot: repo.rootPath,
+    rootPath: verifyPath,
+    branch: null,
+    baseCommit: expectedFull,
+    headCommit: checkedOutHead,
+  };
+}
+
+/**
+ * Safely remove a detached verification worktree and prune stale worktree metadata.
+ */
+export async function removeVerificationWorktree({ projectRoot, worktreePath } = {}) {
+  if (!worktreePath) return false;
+  const repo = projectRoot ? await inspectRepository(projectRoot).catch(() => ({ isGit: false })) : { isGit: false };
+  if (repo.isGit && repo.rootPath) {
+    await git(repo.rootPath, ['worktree', 'remove', '--force', worktreePath]).catch(() => {});
+    await rm(worktreePath, { recursive: true, force: true }).catch(() => {});
+    await git(repo.rootPath, ['worktree', 'prune']).catch(() => {});
+  } else {
+    await rm(worktreePath, { recursive: true, force: true }).catch(() => {});
+  }
+  return true;
+}
+
+function randomUUIDLike() {
+  return Math.random().toString(16).slice(2, 10);
 }

@@ -1,5 +1,5 @@
 /**
- * Pure-DOM, zero-innerHTML Markdown renderer for Super Agent assistant replies.
+ * Pure-DOM, zero-innerHTML Markdown renderer for Orca assistant replies.
  * Safe against XSS by construction: every text node uses textContent only.
  */
 (function attachSafeMarkdown() {

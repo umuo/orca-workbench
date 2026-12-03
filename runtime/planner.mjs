@@ -334,10 +334,10 @@ export async function planWithSession(goal, team, model, options = {}) {
 
   const supervisor = new Agent({
     id: 'super-agent',
-    name: 'Super Agent',
+    name: 'Orca',
     model,
     instructions:
-      '你是 Super Agent 主协调器，负责拆解目标并制定结构化任务计划。' +
+      '你是 Orca 主协调器，负责拆解目标并制定结构化任务计划。' +
       '先调用 list_agents 查看本次授权成员与职位，再调用 create_plan 提交结构化任务列表（包含 id、agentId、可选 roleId/kind/mode、具体目标 objective、验收标准 acceptance 与依赖 dependsOn）。' +
       '独立任务应不互相依赖以便并行执行；需要前置规划/接口契约的任务用 dependsOn 串联；仅分配给本次授权成员。提交计划后结束。' +
       mentionPrompt,
@@ -480,7 +480,7 @@ export async function followUpWithSession({
     `- [${t.planKey}] owner=${t.agentId}${t.roleName ? ` (@${t.roleName})` : ''} kind=${t.kind} state=${t.state} acceptance=${t.acceptanceState} objective="${t.objective.slice(0, 120)}"${t.result ? ` result="${String(t.result).slice(0, 160)}"` : ''}`
   ).join('\n');
 
-  const recentHistory = messages.slice(-8).map(m => `${m.role === 'user' ? '用户' : 'Super Agent'}: ${m.content.slice(0, 300)}`).join('\n');
+  const recentHistory = messages.slice(-8).map(m => `${m.role === 'user' ? '用户' : 'Orca'}: ${m.content.slice(0, 300)}`).join('\n');
   const mentionHint = resolvedMentions.length
     ? `\n本次用户明确指派（禁止静默替换）：${resolvedMentions.map(m => `${m.label} -> agentId="${m.agentId}"${m.roleId ? ` (roleId="${m.roleId}")` : ''}`).join('；')}。`
     : '';
@@ -491,10 +491,10 @@ export async function followUpWithSession({
 
   const supervisor = new Agent({
     id: 'super-agent-followup',
-    name: 'Super Agent',
+    name: 'Orca',
     model,
     instructions:
-      '你是用户的私人 AI 管家（Super Agent），正在多轮对话中随时响应用户并帮用户管理手底下的执行 Agent（你自己不亲自写代码干活）：\n' +
+      '你是用户的私人 AI 管家（Orca），正在多轮对话中随时响应用户并帮用户管理手底下的执行 Agent（你自己不亲自写代码干活）：\n' +
       '1. 日常追问、进度汇报、结果总结、思路讨论：直接用自然简洁的中文答复，不要强行调用写工具。\n' +
       '2. 需要新增工作或调整方案：调用 add_tasks 追加不重名的新子任务（可用 dependsOn 依赖已有 planKey）。\n' +
       '3. 需要给手下已有任务传话/补充指令：调用 send_task_instruction。\n' +

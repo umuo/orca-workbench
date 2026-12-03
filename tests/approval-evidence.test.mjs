@@ -439,7 +439,7 @@ test('Backend post-merge conversation summary matches frontend ap.evidence using
     const mergeTask = store.addTaskToRun(runId, {
       id: 'merge-pinned',
       agentId: 'super-agent',
-      agent: 'Super Agent',
+      agent: 'Orca',
       kind: 'merge',
       mode: 'read-only',
       objective: 'merge pinned',

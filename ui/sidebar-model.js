@@ -56,10 +56,13 @@
 
   function deriveTaskActionVerb(task) {
     if (task?.state === 'CANCEL_REQUESTED') return '正在停止任务';
-    const toolName = String(task?.latestTool || '');
+    const toolName = String(task?.latestTool || '').trim();
     const objLabel = deriveTaskActionLabel(task);
     if (TEST_TOOL_RE.test(toolName) || TEST_OBJ_RE.test(objLabel)) {
       return '正在跑测试';
+    }
+    if (toolName) {
+      return `正在执行 ${toolName.slice(0, 18)}`;
     }
     if (task?.kind === 'review') return '正在审查变更';
     if (task?.kind === 'merge') return '正在准备合并';
@@ -98,6 +101,138 @@
     return '等待你的审批';
   }
 
+  function isBlankUnsentDraft(draft) {
+    if (!draft) return true;
+    const hasMessages = Array.isArray(draft.messages) && draft.messages.length > 0;
+    const hasPlan = Array.isArray(draft.plan) && draft.plan.length > 0;
+    const hasQueue = Boolean(draft.queue?.items?.length);
+    const hasSteers = Boolean(draft.steers?.length);
+    const hasWorkflow = Boolean(draft.workflowSession);
+    const hasBody = Boolean(String(draft.body || '').trim());
+    const hasFollowUp = Boolean(String(draft.followUpText || '').trim());
+    return !hasMessages && !hasPlan && !hasQueue && !hasSteers && !hasWorkflow && !hasBody && !hasFollowUp && !draft.runId && !draft.isReplying;
+  }
+
+  function withQueueSuffix(subtitle, queuedCount) {
+    const base = String(subtitle || '').trim();
+    if (!queuedCount || queuedCount <= 0) return base;
+    if (!base) return `${queuedCount} 条排队`;
+    if (base.includes('排队')) return base;
+    return `${base} · ${queuedCount} 条排队`;
+  }
+
+  function deriveWorkflowThreadState(draft, wf, { title, plan, pendingApprovals, waitingApprovalTasks, failedTasks, runningTasks, queuedCount }) {
+    const roundNo = Number(wf.currentRoundNo || 1);
+
+    if (pendingApprovals.length > 0 || waitingApprovalTasks.length > 0) {
+      return {
+        group: 'attention',
+        title,
+        subtitle: withQueueSuffix(deriveAttentionSubtitle(pendingApprovals, waitingApprovalTasks), queuedCount),
+        dot: 'waiting',
+        badge: '待审批',
+        badgeTone: 'warn',
+        hasTasks: plan.length > 0,
+        runningCount: runningTasks.length,
+        pendingApprovalCount: Math.max(pendingApprovals.length, waitingApprovalTasks.length),
+      };
+    }
+
+    if (wf.phase === 'waiting_user_confirmation') {
+      return {
+        group: 'attention',
+        title,
+        subtitle: withQueueSuffix('Codex 已通过 · 等你确认', queuedCount),
+        dot: 'waiting',
+        badge: '待确认',
+        badgeTone: 'warn',
+        hasTasks: plan.length > 0,
+        runningCount: runningTasks.length,
+        pendingApprovalCount: 0,
+      };
+    }
+
+    if (wf.phase === 'blocked') {
+      return {
+        group: 'attention',
+        title,
+        subtitle: withQueueSuffix('验收受阻 · 待处理', queuedCount),
+        dot: 'failed',
+        badge: '需处理',
+        badgeTone: 'danger',
+        hasTasks: plan.length > 0,
+        runningCount: runningTasks.length,
+        pendingApprovalCount: 0,
+      };
+    }
+
+    if (wf.paused) {
+      return {
+        group: 'attention',
+        title,
+        subtitle: withQueueSuffix('流程已暂停', queuedCount),
+        dot: 'waiting',
+        badge: '已暂停',
+        badgeTone: 'warn',
+        hasTasks: plan.length > 0,
+        runningCount: runningTasks.length,
+        pendingApprovalCount: 0,
+      };
+    }
+
+    if (failedTasks.length > 0 && draft?.runStatus !== 'COMPLETED') {
+      return {
+        group: 'attention',
+        title,
+        subtitle: withQueueSuffix('执行失败 · 待处理', queuedCount),
+        dot: 'failed',
+        badge: '需处理',
+        badgeTone: 'danger',
+        hasTasks: plan.length > 0,
+        runningCount: runningTasks.length,
+        pendingApprovalCount: 0,
+      };
+    }
+
+    if (['developing', 'handoff_ready', 'verifying', 'reworking'].includes(wf.phase)) {
+      let stageSub;
+      if (wf.phase === 'verifying' || wf.phase === 'handoff_ready') {
+        stageSub = roundNo > 1 ? 'Codex 复验中' : 'Codex 验收中';
+      } else if (wf.phase === 'reworking') {
+        stageSub = '反重力修复中';
+      } else {
+        stageSub = '反重力开发中';
+      }
+      return {
+        group: 'active',
+        title,
+        subtitle: withQueueSuffix(stageSub, queuedCount),
+        dot: 'running pulse',
+        badge: '',
+        badgeTone: '',
+        hasTasks: plan.length > 0,
+        runningCount: Math.max(runningTasks.length, 1),
+        pendingApprovalCount: 0,
+      };
+    }
+
+    if (wf.phase === 'completed' || draft?.delivery?.acceptanceStatus === 'accepted') {
+      return {
+        group: 'recent',
+        title,
+        subtitle: roundNo > 1 ? `已完成验收 · 共 ${roundNo} 轮` : '已完成验收',
+        dot: '',
+        badge: '',
+        badgeTone: '',
+        hasTasks: plan.length > 0,
+        runningCount: 0,
+        pendingApprovalCount: 0,
+      };
+    }
+
+    return null;
+  }
+
   function deriveThreadState(draft, { replyingIds = new Set() } = {}) {
     const plan = Array.isArray(draft?.plan) ? draft.plan : [];
     const approvals = Array.isArray(draft?.approvals) ? draft.approvals : [];
@@ -105,18 +240,33 @@
     const runningTasks = plan.filter(t => RUNNING_TASK_STATES.has(t?.state));
     const waitingApprovalTasks = plan.filter(t => t?.state === 'WAITING_APPROVAL');
     const failedTasks = plan.filter(t => t?.state === 'FAILED' || t?.state === 'INTERRUPTED');
+    const queuedCount = Array.isArray(draft?.queue?.items) ? draft.queue.items.length : 0;
     const isReplying = Boolean(
       (draft?.id && replyingIds && typeof replyingIds.has === 'function' && replyingIds.has(draft.id)) ||
       draft?.isReplying,
     );
     const title = deriveThreadTitle(draft);
 
+    const wf = draft?.workflowSession || null;
+    if (wf && wf.mode === 'agy_codex_accept') {
+      const wfState = deriveWorkflowThreadState(draft, wf, {
+        title,
+        plan,
+        pendingApprovals,
+        waitingApprovalTasks,
+        failedTasks,
+        runningTasks,
+        queuedCount,
+      });
+      if (wfState) return wfState;
+    }
+
     // Priority 1: Needs Attention ("需要处理") — even if agents are still running
     if (pendingApprovals.length > 0 || waitingApprovalTasks.length > 0) {
       return {
         group: 'attention',
         title,
-        subtitle: deriveAttentionSubtitle(pendingApprovals, waitingApprovalTasks),
+        subtitle: withQueueSuffix(deriveAttentionSubtitle(pendingApprovals, waitingApprovalTasks), queuedCount),
         dot: 'waiting',
         badge: '待审批',
         badgeTone: 'warn',
@@ -138,7 +288,7 @@
       return {
         group: 'attention',
         title,
-        subtitle,
+        subtitle: withQueueSuffix(subtitle, queuedCount),
         dot: 'failed',
         badge: '需处理',
         badgeTone: 'danger',
@@ -163,7 +313,7 @@
       return {
         group: 'active',
         title,
-        subtitle,
+        subtitle: withQueueSuffix(subtitle, queuedCount),
         dot: 'running pulse',
         badge: '',
         badgeTone: '',
@@ -177,7 +327,7 @@
       return {
         group: 'active',
         title,
-        subtitle: plan.length === 0 ? '正在回复' : '正在协调任务',
+        subtitle: withQueueSuffix(plan.length === 0 ? '正在回复' : '正在协调任务', queuedCount),
         dot: 'running pulse',
         badge: '',
         badgeTone: '',
@@ -187,16 +337,31 @@
       };
     }
 
-    const queuedCount = plan.filter(t => t?.state === 'READY' || t?.state === 'BLOCKED').length;
-    if (draft?.runStatus === 'RUNNING' && queuedCount > 0) {
+    const readyQueuedCount = plan.filter(t => t?.state === 'READY' || t?.state === 'BLOCKED').length;
+    if (draft?.runStatus === 'RUNNING' && readyQueuedCount > 0) {
       return {
         group: 'active',
         title,
-        subtitle: `${queuedCount} 项任务准备执行`,
+        subtitle: withQueueSuffix(`${readyQueuedCount} 项任务准备执行`, queuedCount),
         dot: 'running pulse',
         badge: '',
         badgeTone: '',
         hasTasks: true,
+        runningCount: 0,
+        pendingApprovalCount: 0,
+      };
+    }
+
+    // Pending human acceptance (with zero running tasks/approvals)
+    if (draft?.delivery?.acceptanceStatus === 'pending') {
+      return {
+        group: 'attention',
+        title,
+        subtitle: withQueueSuffix('交付已就绪 · 等你验收', queuedCount),
+        dot: 'waiting',
+        badge: '待验收',
+        badgeTone: 'warn',
+        hasTasks: plan.length > 0,
         runningCount: 0,
         pendingApprovalCount: 0,
       };
@@ -217,7 +382,7 @@
     return {
       group: 'recent',
       title,
-      subtitle,
+      subtitle: withQueueSuffix(subtitle, queuedCount),
       dot: '',
       badge: '',
       badgeTone: '',
@@ -273,7 +438,7 @@
     return 0;
   }
 
-  function groupAndSortThreads(drafts, { query = '', replyingIds = new Set(), previousGroupOrder = null } = {}) {
+  function groupAndSortThreads(drafts, { query = '', replyingIds = new Set(), previousGroupOrder = null, activeId = null } = {}) {
     const list = Array.isArray(drafts) ? drafts : [];
     const normalizedQuery = String(query || '').trim().toLowerCase();
     const seenIds = new Set();
@@ -286,6 +451,11 @@
     for (const draft of list) {
       if (!draft?.id || seenIds.has(draft.id)) continue;
       seenIds.add(draft.id);
+      if (activeId !== null && draft.id !== activeId && isBlankUnsentDraft(draft)) {
+        if (!replyingIds || typeof replyingIds.has !== 'function' || !replyingIds.has(draft.id)) {
+          continue;
+        }
+      }
       const state = deriveThreadState(draft, { replyingIds });
       if (!matchesQuery(draft, state, normalizedQuery)) continue;
       buckets[state.group].push({
@@ -360,12 +530,402 @@
     };
   }
 
+  function trimClause(rawText, maxLen = 28) {
+    const clean = String(rawText || '')
+      .replace(/^第\s*\d+\s*轮(?:返工修复|独立复验|独立验收|修复|开发)\s*[：:]\s*/i, '')
+      .replace(/^@[^\s@]+\s+(?=\S)/, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!clean) return '';
+    const firstPart = clean.split(/[（(。\n；;]/)[0].trim();
+    if (!firstPart) return '';
+    return firstPart.length > maxLen ? `${firstPart.slice(0, maxLen - 1)}…` : firstPart;
+  }
+
+  function extractPriorFailedCount(wf, workHandoffs = [], roundNo = 1) {
+    if (Number.isFinite(wf?.priorFailedCount) && wf.priorFailedCount > 0) {
+      return wf.priorFailedCount;
+    }
+    if (roundNo > 1 && Array.isArray(workHandoffs) && workHandoffs.length > 0) {
+      const prev = workHandoffs.find(h => Number(h?.roundNo) === roundNo - 1) || workHandoffs[workHandoffs.length - 1];
+      const fcCount = Array.isArray(prev?.failingCases) ? prev.failingCases.length : 0;
+      if (fcCount > 0) return fcCount;
+      const failedChks = Array.isArray(prev?.executedChecks) ? prev.executedChecks.filter(c => c && c.ok === false).length : 0;
+      if (failedChks > 0) return failedChks;
+    }
+    return 0;
+  }
+
+  function formatConcreteTaskPhrase(task, ownerName) {
+    if (!task) return `${ownerName}正在执行中`;
+    if (task.state === 'CANCEL_REQUESTED') return `${ownerName}正在停止任务`;
+    const toolName = String(task.latestTool || '').trim();
+    if (toolName) {
+      if (TEST_TOOL_RE.test(toolName)) {
+        return `${ownerName}正在运行测试（${trimClause(toolName, 24)}）`;
+      }
+      const cleanTool = trimClause(toolName, 32);
+      if (cleanTool) return `${ownerName}正在执行 ${cleanTool}`;
+    }
+    const objClause = trimClause(task.objective, 24);
+    if (objClause && !/^(?:子任务|execute|verify|repair|review)$/i.test(objClause)) {
+      if (/^(?:正在|补|修|验|写|查|改|加|测|实)/.test(objClause)) {
+        return objClause.startsWith('正在') ? `${ownerName}${objClause}` : `${ownerName}正在${objClause}`;
+      }
+      return `${ownerName}正在处理「${objClause}」`;
+    }
+    if (task.kind === 'review') return `${ownerName}正在独立审查`;
+    if (task.kind === 'verify') return `${ownerName}正在独立验收`;
+    if (task.kind === 'repair') return `${ownerName}正在修复`;
+    if (task.kind === 'merge') return `${ownerName}正在准备合并`;
+    return `${ownerName}正在执行中`;
+  }
+
+  /**
+   * Produces ONE unified chat progress summary prioritizing responsible owner,
+   * concrete action, round label when helpful, and the single contextual decision CTA.
+   */
+  function deriveLiveRunProgress(draft, runDetail = null, { replying = false } = {}) {
+    const tasks = (Array.isArray(runDetail?.tasks) && runDetail.tasks.length)
+      ? runDetail.tasks
+      : (Array.isArray(draft?.plan) ? draft.plan : []);
+    const totalTasks = tasks.length;
+    const wf = runDetail?.workflowSession?.mode === 'agy_codex_accept'
+      ? runDetail.workflowSession
+      : (draft?.workflowSession?.mode === 'agy_codex_accept' ? draft.workflowSession : null);
+    const workHandoffs = Array.isArray(runDetail?.workHandoffs) ? runDetail.workHandoffs : (Array.isArray(draft?.workHandoffs) ? draft.workHandoffs : []);
+    const activeTests = Array.isArray(runDetail?.activeTests) ? runDetail.activeTests : [];
+    const approvals = Array.isArray(runDetail?.approvals) ? runDetail.approvals : (Array.isArray(draft?.approvals) ? draft.approvals : []);
+    const pendingApprovals = approvals.filter(a => a?.decision === 'pending');
+    const pendingApprovalTasks = tasks.filter(t => t?.state === 'WAITING_APPROVAL');
+    const approvalCnt = Math.max(pendingApprovals.length, pendingApprovalTasks.length);
+    const runningTasks = tasks.filter(t => RUNNING_TASK_STATES.has(t?.state));
+    const failedTasks = tasks.filter(t => t?.state === 'FAILED' || t?.state === 'INTERRUPTED');
+    const readyTasks = tasks.filter(t => t?.state === 'READY' || t?.state === 'BLOCKED');
+    const delivery = runDetail?.delivery || draft?.delivery || null;
+    const deliveryStatus = delivery?.acceptanceStatus || null;
+
+    const roundNo = Number(wf?.currentRoundNo || runDetail?.deliveryRound || (workHandoffs.length ? workHandoffs.at(-1).roundNo : 1) || 1);
+    const showRound = Boolean(wf && (roundNo > 1 || wf.phase === 'verifying' || wf.phase === 'handoff_ready' || wf.phase === 'reworking' || wf.phase === 'waiting_user_confirmation' || wf.phase === 'completed'));
+
+    // Determine single contextual CTA for user decision items
+    let cta = null;
+    const mergeAp = pendingApprovals.find(a => a.kind === 'git_merge' || a.kind === 'merge');
+    const anyPendingAp = mergeAp || pendingApprovals[0] || null;
+    if (anyPendingAp) {
+      cta = {
+        kind: 'approve_merge',
+        approvalId: anyPendingAp.id,
+        label: mergeAp ? '审批合并' : '处理审批',
+      };
+    } else if (pendingApprovalTasks[0]) {
+      cta = { kind: 'approval', taskId: pendingApprovalTasks[0].taskId, label: '去处理审批' };
+    } else if (wf?.phase === 'blocked' || (wf && workHandoffs.some(h => h.verdict === 'changes_requested' && (h.failingCases?.length > 0)))) {
+      const targetHandoff = [...workHandoffs].reverse().find(h => h.verdict === 'changes_requested' || h.verdict === 'blocked');
+      if (wf?.phase === 'blocked') {
+        cta = {
+          kind: targetHandoff?.failingCases?.length ? 'handoff_failures' : 'workflow_retry',
+          roundNo: targetHandoff?.roundNo || roundNo,
+          label: targetHandoff?.failingCases?.length ? '查看失败用例' : '查看阻塞原因',
+        };
+      }
+    } else if (failedTasks.length > 0) {
+      cta = { kind: 'failed_task', taskId: failedTasks[0].taskId, label: '查看失败记录' };
+    } else if (wf?.phase === 'waiting_user_confirmation' || deliveryStatus === 'pending') {
+      if (delivery?.id) {
+        cta = { kind: 'acceptance', deliveryId: delivery.id, label: '去验收确认' };
+      }
+    }
+
+    // If waiting approval / human confirmation / failure / paused / completed: summarize clearly
+    if (approvalCnt > 0) {
+      const mergeTarget = anyPendingAp?.payload?.targetBranch || anyPendingAp?.targetBranch || 'main';
+      const isMergeAp = anyPendingAp?.kind === 'git_merge' || anyPendingAp?.kind === 'merge';
+      const apTitle = isMergeAp
+        ? `等待人工审批合并到 ${mergeTarget}`
+        : `存在 ${approvalCnt} 项待人工审批`;
+      const wfDoneNote = wf?.phase === 'waiting_user_confirmation'
+        ? `Codex 第 ${roundNo} 轮验收已通过 · `
+        : '';
+      const taskCountNote = (!wf && totalTasks > 1) ? ` · ${totalTasks} 个任务` : '';
+      return {
+        owner: '用户确认',
+        ownerKey: 'user:approval',
+        roundNo,
+        headline: `${wfDoneNote}${apTitle}${taskCountNote}`,
+        dotCls: 'roster-dot waiting',
+        pillText: (mergeAp && approvalCnt === 1) ? '待审批合并' : `待审批 (${approvalCnt})`,
+        pillTone: 'warn',
+        stopLabel: '停止',
+        stopTitle: '停止当前运行',
+        canStop: runningTasks.length > 0 || Boolean(wf && !wf.paused && !['completed', 'waiting_user_confirmation', 'blocked'].includes(wf.phase)),
+        cta,
+        totalTasks,
+      };
+    }
+
+    if (wf) {
+      const priorFailedCount = extractPriorFailedCount(wf, workHandoffs, roundNo);
+      if (wf.phase === 'waiting_user_confirmation') {
+        return {
+          owner: '用户确认',
+          ownerKey: `wf:${wf.workId}:user_confirm`,
+          roundNo,
+          headline: `Codex 已通过独立验收 · 第 ${roundNo} 轮 · 等待你确认交付`,
+          dotCls: 'roster-dot waiting',
+          pillText: '待确认交付',
+          pillTone: 'warn',
+          stopLabel: '',
+          stopTitle: '',
+          canStop: false,
+          cta,
+          totalTasks,
+        };
+      }
+      if (wf.phase === 'blocked') {
+        return {
+          owner: '用户排查',
+          ownerKey: `wf:${wf.workId}:blocked`,
+          roundNo,
+          headline: `第 ${roundNo} 轮${wf.blockingReason ? ` · ${trimClause(wf.blockingReason, 38)}` : ' · 验收受阻'}`,
+          dotCls: 'roster-dot failed',
+          pillText: '验收受阻',
+          pillTone: 'danger',
+          stopLabel: '',
+          stopTitle: '',
+          canStop: false,
+          cta,
+          totalTasks,
+        };
+      }
+      if (wf.paused) {
+        return {
+          owner: '已暂停',
+          ownerKey: `wf:${wf.workId}:paused`,
+          roundNo,
+          headline: `第 ${roundNo} 轮已暂停${wf.pauseReason ? ` · ${trimClause(wf.pauseReason, 32)}` : ''}`,
+          dotCls: 'roster-dot waiting',
+          pillText: '已暂停',
+          pillTone: 'warn',
+          stopLabel: '',
+          stopTitle: '',
+          canStop: false,
+          cta: null,
+          totalTasks,
+        };
+      }
+      if (wf.phase === 'completed' || deliveryStatus === 'accepted') {
+        return {
+          owner: '已完成',
+          ownerKey: `wf:${wf.workId}:done`,
+          roundNo,
+          headline: roundNo > 1 ? `已完成验收 · 共 ${roundNo} 轮` : '已完成验收',
+          dotCls: 'roster-dot succeeded',
+          pillText: '已完成验收',
+          pillTone: 'success',
+          stopLabel: '',
+          stopTitle: '',
+          canStop: false,
+          cta: null,
+          totalTasks,
+        };
+      }
+
+      const isVerifierStage = wf.phase === 'verifying' || wf.phase === 'handoff_ready';
+      const owner = isVerifierStage ? 'Codex' : '反重力';
+      const activeTask = runningTasks.find(t => (isVerifierStage ? t.kind === 'verify' : ['execute', 'repair'].includes(t.kind))) || runningTasks[0] || null;
+      let actionPhrase;
+      if (isVerifierStage) {
+        if (roundNo > 1 && priorFailedCount > 0) {
+          actionPhrase = `Codex 正在复验 ${priorFailedCount} 个失败用例`;
+        } else if (activeTask?.latestTool) {
+          actionPhrase = formatConcreteTaskPhrase(activeTask, 'Codex');
+        } else {
+          actionPhrase = wf.phase === 'handoff_ready' ? 'Codex 正在检出待验收提交' : 'Codex 正在独立验收';
+        }
+      } else {
+        if (activeTests.length > 0) {
+          actionPhrase = `反重力正在运行测试（${trimClause(activeTests[0].command || '项目测试', 24)}）`;
+        } else if (activeTask?.latestTool || (activeTask?.objective && wf.phase === 'reworking')) {
+          actionPhrase = formatConcreteTaskPhrase(activeTask, '反重力');
+        } else {
+          actionPhrase = wf.phase === 'reworking' ? '反重力正在按反馈修复' : '反重力正在开发中';
+        }
+      }
+
+      const roundSuffix = (showRound || roundNo > 1) ? ` · 第 ${roundNo} 轮` : '';
+      const activePill = isVerifierStage
+        ? (roundNo > 1 && priorFailedCount > 0 ? '复验中' : '验收中')
+        : (wf.phase === 'reworking' ? '修复中' : '开发中');
+      return {
+        owner,
+        ownerKey: `wf:${wf.workId}:${isVerifierStage ? 'verifier' : 'executor'}:r${roundNo}`,
+        roundNo,
+        headline: `${actionPhrase}${roundSuffix}`,
+        dotCls: 'roster-dot running pulse',
+        pillText: activePill,
+        pillTone: 'info',
+        stopLabel: `停止${owner}`,
+        stopTitle: `停止${owner}当前第 ${roundNo} 轮执行（保留队列）`,
+        canStop: true,
+        cta: (roundNo > 1 && priorFailedCount > 0)
+          ? { kind: 'handoff_failures', roundNo: roundNo - 1, label: '查看失败用例' }
+          : null,
+        totalTasks,
+      };
+    }
+
+    // Non-workflow runs & direct replying
+    if (failedTasks.length > 0) {
+      const f = failedTasks[0];
+      const owner = f.roleName || f.agent || f.agentId || '任务';
+      return {
+        owner,
+        ownerKey: `failed:${f.taskId}`,
+        roundNo,
+        headline: `${owner}${f.state === 'INTERRUPTED' ? '已中断' : '执行失败'}${totalTasks > 1 ? ` · ${totalTasks} 个任务` : ''}`,
+        dotCls: 'roster-dot failed',
+        pillText: `需处理 (${failedTasks.length})`,
+        pillTone: 'danger',
+        stopLabel: '停止',
+        stopTitle: '停止当前任务',
+        canStop: runningTasks.length > 0,
+        cta,
+        totalTasks,
+      };
+    }
+
+    if (runningTasks.length > 0 || activeTests.length > 0) {
+      let headline;
+      let owner;
+      if (activeTests.length > 0 && runningTasks.length === 0) {
+        owner = '测试';
+        headline = `正在运行测试（${trimClause(activeTests[0].command || '项目测试', 26)}）`;
+      } else if (runningTasks.length === 1) {
+        const t = runningTasks[0];
+        owner = t.roleName || t.agent || t.agentId || '执行 Agent';
+        headline = formatConcreteTaskPhrase(t, owner);
+      } else {
+        owner = '并行任务';
+        const first = runningTasks[0];
+        const firstOwner = first.roleName || first.agent || first.agentId || 'Agent';
+        headline = `${formatConcreteTaskPhrase(first, firstOwner)} 等 ${runningTasks.length} 项进行中`;
+      }
+      if (totalTasks > 1) {
+        headline += ` · ${totalTasks} 个任务`;
+      }
+      return {
+        owner,
+        ownerKey: `run:${runningTasks.map(t => t.taskId).join(',')}`,
+        roundNo,
+        headline,
+        dotCls: 'roster-dot running pulse',
+        pillText: activeTests.length > 0 && runningTasks.length === 0 ? '运行测试中' : '进行中',
+        pillTone: 'info',
+        stopLabel: runningTasks.length === 1 ? `停止${owner}` : '停止任务',
+        stopTitle: `手动停止当前执行（保留队列）`,
+        canStop: true,
+        cta: null,
+        totalTasks,
+      };
+    }
+
+    if (replying) {
+      const isAgyCodexDraft = Boolean(draft?.execution?.steering?.targetKind === 'workflow_stage');
+      const owner = isAgyCodexDraft ? (draft.execution.steering.targetAgentName || '反重力') : 'Orca';
+      return {
+        owner,
+        ownerKey: `reply:${draft?.id || 'conv'}`,
+        roundNo,
+        headline: totalTasks > 1 ? `${owner}正在协调 · ${totalTasks} 个任务` : `${owner}正在处理请求`,
+        dotCls: 'roster-dot running pulse',
+        pillText: '处理中',
+        pillTone: 'info',
+        stopLabel: '停止',
+        stopTitle: '手动停止当前响应（保留队列）',
+        canStop: true,
+        cta: null,
+        totalTasks,
+      };
+    }
+
+    if (deliveryStatus === 'pending') {
+      return {
+        owner: '用户确认',
+        ownerKey: 'delivery:pending',
+        roundNo,
+        headline: totalTasks > 1 ? `交付已就绪 · 等待人工验收 · ${totalTasks} 个任务` : '交付已就绪 · 等待人工验收',
+        dotCls: 'roster-dot waiting',
+        pillText: '待人工验收',
+        pillTone: 'warn',
+        stopLabel: '',
+        stopTitle: '',
+        canStop: false,
+        cta,
+        totalTasks,
+      };
+    }
+
+    if (deliveryStatus === 'accepted' || (totalTasks > 0 && tasks.every(t => t.state === 'SUCCEEDED'))) {
+      return {
+        owner: '已完成',
+        ownerKey: 'done',
+        roundNo,
+        headline: totalTasks > 1 ? `全部 ${totalTasks} 个任务已完成` : '任务已完成',
+        dotCls: 'roster-dot succeeded',
+        pillText: deliveryStatus === 'accepted' ? '已验收通过' : '已完成',
+        pillTone: 'success',
+        stopLabel: '',
+        stopTitle: '',
+        canStop: false,
+        cta: null,
+        totalTasks,
+      };
+    }
+
+    if (readyTasks.length > 0) {
+      const first = readyTasks[0];
+      const owner = first.roleName || first.agent || first.agentId || 'Orca';
+      return {
+        owner,
+        ownerKey: `ready:${readyTasks.length}`,
+        roundNo,
+        headline: totalTasks > 1 ? `${totalTasks} 个任务 · ${readyTasks.length} 个待执行（${owner}）` : `待执行（${owner}）`,
+        dotCls: 'roster-dot',
+        pillText: '待执行',
+        pillTone: 'info',
+        stopLabel: '',
+        stopTitle: '',
+        canStop: false,
+        cta: null,
+        totalTasks,
+      };
+    }
+
+    return {
+      owner: 'Orca',
+      ownerKey: 'idle',
+      roundNo,
+      headline: totalTasks > 0 ? `${totalTasks} 个任务` : '',
+      dotCls: 'roster-dot',
+      pillText: '',
+      pillTone: 'info',
+      stopLabel: '',
+      stopTitle: '',
+      canStop: false,
+      cta: null,
+      totalTasks,
+    };
+  }
+
   root.SuperAgentSidebar = Object.freeze({
     SIDEBAR_GROUPS,
+    isBlankUnsentDraft,
     deriveThreadTitle,
     deriveTaskActionLabel,
     deriveTaskActionVerb,
     deriveThreadState,
+    deriveLiveRunProgress,
     partitionSubtasks,
     groupAndSortThreads,
     getConversationDeleteInfo,

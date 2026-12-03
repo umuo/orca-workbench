@@ -1,6 +1,6 @@
 {
-  "name": "super-agent-desktop",
-  "productName": "Super Agent",
+  "name": "orca-workbench",
+  "productName": "Orca",
   "description": "macOS desktop multi-agent supervisor and ACP orchestration workspace",
   "private": true,
   "version": "0.1.0",
@@ -13,10 +13,10 @@
     "icon:build": "node scripts/generate-icon.mjs",
     "package:mac": "npm run audit:licenses && electron-builder --mac dir && node scripts/build-dmg.mjs"
   },
-  "author": "Super Agent Contributors",
+  "author": "Orca Contributors",
   "build": {
     "appId": "dev.superagent.desktop",
-    "productName": "Super Agent",
+    "productName": "Orca",
     "npmRebuild": false,
     "directories": {
       "output": "dist",
@@ -55,7 +55,7 @@
       "identity": null,
       "hardenedRuntime": false,
       "extendInfo": {
-        "NSRemovableVolumesUsageDescription": "Super Agent 需要访问外置磁盘（/Volumes/*）上的代码仓库以及已安装的本地 ACP CLI（如 agy）。"
+        "NSRemovableVolumesUsageDescription": "Orca 需要访问外置磁盘（/Volumes/*）上的代码仓库以及已安装的本地 ACP CLI（如 agy）。"
       },
       "target": [
         {

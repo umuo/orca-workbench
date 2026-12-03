@@ -185,7 +185,7 @@ export async function runSteerableMastraSession({
     ? onRegisterLive({
         driverKind: 'mastra-coordinator',
         targetAgentId: 'super-agent',
-        targetAgentName: '协调 Agent (Super Agent)',
+        targetAgentName: '协调 Agent (Orca)',
         supportsLiveDelivery: true,
         steerFn,
         abortFn,
@@ -355,15 +355,15 @@ export async function handleUserTurn({
     : '';
 
   const historyText = historyMessages.slice(-8)
-    .map(m => `${m.role === 'user' ? '用户' : 'Super Agent'}: ${m.content.slice(0, 400)}`)
+    .map(m => `${m.role === 'user' ? '用户' : 'Orca'}: ${m.content.slice(0, 400)}`)
     .join('\n');
 
   const supervisor = new Agent({
     id: 'super-agent-router',
-    name: 'Super Agent',
+    name: 'Orca',
     model,
     instructions:
-      '你是用户的私人 AI 管家（Super Agent），随时响应用户的对话、咨询、状态查询与团队管理指令。\n' +
+      '你是用户的私人 AI 管家（Orca），随时响应用户的对话、咨询、状态查询与团队管理指令。\n' +
       '重要定位：你本身不是亲自写代码干活的人，而是帮用户管理手底下执行 Agent 的私人主管——不要动不动强行拆任务！\n' +
       (mustDelegate
         ? '本次需要委派手下执行：请先调用 list_agents，再调用 create_plan 生成清晰、可验收的结构化任务计划后结束。'
@@ -450,7 +450,7 @@ export function buildEvidenceDigest(store, runId) {
 /**
  * True Event-Driven Supervisor Loop:
  * Wakes Mastra AgentController on each milestone with real hard evidence (artifacts, diffs, tests)
- * so the Super Agent brain drives dispatch -> await -> test -> review -> targeted repair -> merge approval.
+ * so the Orca brain drives dispatch -> await -> test -> review -> targeted repair -> merge approval.
  */
 export async function superviseRun({
   runId,
@@ -624,10 +624,10 @@ export async function superviseRun({
 
     const supervisor = new Agent({
       id: 'super-agent-supervisor-loop',
-      name: 'Super Agent',
+      name: 'Orca',
       model,
       instructions:
-        '你是常驻 Super Agent 监督主循环（Loop(Model, Harness, Context(AgentRefs))）。\n' +
+        '你是常驻 Orca 监督主循环（Loop(Model, Harness, Context(AgentRefs))）。\n' +
         '根据当前 Run 的真实状态与硬证据自主决定下一步：\n' +
         '1. 有 READY 任务时，调用 dispatch_parallel 执行并等待结果。\n' +
         '2. 执行任务完成后，如有本地代码目录可调用 run_workspace_tests 获取真实测试证据；若测试失败，分析报错并调用 add_tasks 创建精准修复任务。\n' +

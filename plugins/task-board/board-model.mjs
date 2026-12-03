@@ -13,6 +13,7 @@ const KIND_LABELS = Object.freeze({
   plan: '规划',
   execute: '执行',
   review: 'Agent 审查',
+  verify: '独立验收',
   repair: '修复',
   merge: '合并',
 });
@@ -41,7 +42,7 @@ export function formatActorText(task) {
   if (role && agent) return `@${role} · ${agent}`;
   if (role) return `@${role}`;
   if (agent) return agent;
-  return 'Super Agent';
+  return 'Orca';
 }
 
 function deriveRunningAction(task) {
@@ -66,7 +67,7 @@ function deriveRunningAction(task) {
     if (ACTION_VERB_RE.test(clause)) return `正在${clause}`;
     if (!/[a-zA-Z]{5,}/.test(clause)) return `正在处理「${clause}」`;
   }
-  return '正在执行任务';
+  return '';
 }
 
 function deriveApprovalAction(task) {
@@ -94,6 +95,335 @@ function deriveFailureAction(task, isInterrupted) {
   return '执行失败，待人工排查';
 }
 
+function deriveWaitingSummary(waitingItems, tasks) {
+  const testItem = waitingItems.find(w => w.kind === 'test');
+  if (testItem) return testItem.label;
+  const activeTask = tasks.find(t => ['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED'].includes(t.state));
+  if (activeTask) return deriveRunningAction(activeTask);
+  if (waitingItems[0]?.label) return waitingItems[0].label;
+  return '';
+}
+
+export function classifyWorkCard(work) {
+  const workId = work?.workId || work?.latestRunId;
+  const rounds = Array.isArray(work?.rounds) ? work.rounds : [];
+  const latestRound = rounds[rounds.length - 1] || null;
+  const roundTasks = latestRound?.tasks || [];
+  const waitingItems = Array.isArray(work?.waitingItems) ? work.waitingItems : [];
+  const activeTests = Array.isArray(work?.activeTests) ? work.activeTests : [];
+  const currentDelivery = work?.currentRoundDelivery || latestRound?.delivery || null;
+  const latestDelivery = currentDelivery || work?.latestDelivery || null;
+
+  const primaryTask = [...roundTasks].reverse().find(t => ['repair', 'execute'].includes(t.kind))
+    || roundTasks[0]
+    || null;
+  const primaryTaskId = latestRound?.primaryTaskId || primaryTask?.taskId || work.latestRunId;
+  const conversationTitle = cleanConversationTitle(work?.conversationTitle, work?.conversationManualTitle);
+  const objectiveText = oneLine(work?.goal || primaryTask?.objective || '工程交付工作', 180);
+  const actorText = primaryTask ? formatActorText(primaryTask) : 'Orca';
+  const roundCount = Number(work?.roundCount || rounds.length || 1);
+  const latestRoundNo = Number(work?.latestRoundNo || latestRound?.roundNo || 1);
+
+  const baseCard = {
+    cardKey: `work:${workId}`,
+    isWorkCard: true,
+    workId,
+    taskId: primaryTaskId,
+    runId: work.latestRunId || latestRound?.runId || workId,
+    runGoal: oneLine(work?.goal || '', 80),
+    isLatestRun: work?.isLatestRun !== false,
+    conversationId: work?.conversationId || null,
+    conversationTitle,
+    objectiveText,
+    actorText,
+    kindLabel: roundCount > 1 ? `第 ${latestRoundNo}/${roundCount} 轮` : '工程交付',
+    state: latestRound?.status || currentDelivery?.acceptanceStatus || 'ACTIVE',
+    roundCount,
+    latestRoundNo,
+    rounds,
+    waitingItems,
+    activeTests,
+    latestDelivery,
+    latestDeliveryId: latestDelivery?.id || null,
+    acceptanceStatus: latestDelivery?.acceptanceStatus || null,
+    workflowMode: work?.workflowSession?.mode || work?.workflowMode || null,
+    workflowPhase: work?.workflowSession?.phase || null,
+    workflowPaused: Boolean(work?.workflowSession?.paused),
+    workflowOwner: work?.workflowSession?.ownerLabel || null,
+    workflowNextStep: work?.workflowSession?.nextStep || null,
+    handoffs: work?.handoffs || [],
+    isHumanApproval: false,
+    isHumanAcceptance: false,
+    isAgentReview: false,
+    isFailure: false,
+    pendingApprovalId: null,
+  };
+
+  // Dedicated classification for autonomous workflow mode: 「反重力开发 · Codex 独立验收」
+  const wf = work?.workflowSession || null;
+  if (wf && wf.mode === 'agy_codex_accept') {
+    const wfRound = Number(wf.currentRoundNo || latestRoundNo || 1);
+    const pendingApproval = work?.pendingApproval || null;
+    const wfActor = wf.ownerLabel || actorText;
+    const wfNext = wf.nextStep || '推进流程中';
+    const wfBase = {
+      ...baseCard,
+      kindLabel: `反重力·Codex · 第 ${wfRound} 轮`,
+      latestRoundNo: wfRound,
+      actorText: wfActor,
+      actionText: wfNext,
+    };
+
+    if (wf.phase === 'completed' || currentDelivery?.acceptanceStatus === 'accepted') {
+      return {
+        ...wfBase,
+        column: 'done',
+        badgeText: wfRound > 1 ? `已验收通过 · 共 ${wfRound} 轮` : '已验收通过',
+        badgeTone: 'success',
+        actionText: currentDelivery?.acceptanceFeedback
+          ? `已验收：${oneLine(currentDelivery.acceptanceFeedback, 70)}`
+          : '已完成人工验收，交付通过',
+      };
+    }
+
+    if (pendingApproval || roundTasks.some(t => t.state === 'WAITING_APPROVAL')) {
+      const isMerge = pendingApproval?.kind === 'git_merge';
+      return {
+        ...wfBase,
+        column: 'attention',
+        badgeText: isMerge
+          ? `第 ${wfRound} 轮 · Git 合并审批`
+          : `第 ${wfRound} 轮 · 人工审批`,
+        badgeTone: 'warn',
+        isHumanApproval: true,
+        pendingApprovalId: pendingApproval?.id || null,
+        attentionReason: isMerge ? 'Codex 验收通过，等你审批合并分支' : '存在待人工审批操作',
+        primaryActionLabel: isMerge ? '审批合并' : '去审批',
+        openHandoff: false,
+        targetRoundNo: wfRound,
+        actionText: wfNext || deriveApprovalAction({ pendingApproval, waitingReason: primaryTask?.waitingReason }),
+      };
+    }
+
+    if (wf.phase === 'waiting_user_confirmation') {
+      return {
+        ...wfBase,
+        column: 'attention',
+        badgeText: `第 ${wfRound} 轮 · Codex 通过待确认`,
+        badgeTone: 'warn',
+        isHumanAcceptance: true,
+        attentionReason: 'Codex 已验收通过，待你最终确认交付',
+        primaryActionLabel: '去验收确认',
+        openHandoff: false,
+        targetRoundNo: wfRound,
+      };
+    }
+
+    if (wf.phase === 'blocked') {
+      return {
+        ...wfBase,
+        column: 'attention',
+        badgeText: `第 ${wfRound} 轮 · 验收受阻`,
+        badgeTone: 'danger',
+        isFailure: true,
+        attentionReason: oneLine(wf.blockingReason || 'Codex 验收受阻', 80),
+        primaryActionLabel: '查看阻塞并重试',
+        openHandoff: true,
+        targetRoundNo: wfRound,
+        actionText: oneLine(wf.blockingReason || wfNext || '验收受阻，待核查或重试', 110),
+      };
+    }
+
+    if (wf.paused) {
+      return {
+        ...wfBase,
+        column: 'attention',
+        badgeText: `第 ${wfRound} 轮 · 已暂停`,
+        badgeTone: 'warn',
+        attentionReason: oneLine(wf.pauseReason || '流程已暂停', 80),
+        primaryActionLabel: '查看并恢复',
+        openHandoff: false,
+        targetRoundNo: wfRound,
+        actionText: oneLine(wf.pauseReason || wfNext || '流程已暂停', 110),
+      };
+    }
+
+    const isVerifying = wf.phase === 'verifying' || wf.phase === 'handoff_ready';
+    const priorFailedCount = Number(wf.priorFailedCount || 0);
+    const activeTask = roundTasks.find(t => ['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED'].includes(t.state)) || null;
+    const activeBadge = isVerifying
+      ? (wfRound > 1 ? `第 ${wfRound} 轮 · Codex 验收` : 'Codex 验收')
+      : wf.phase === 'reworking'
+        ? (wfRound > 1 ? `第 ${wfRound} 轮 · 反重力返工` : '反重力返工')
+        : (wfRound > 1 ? `第 ${wfRound} 轮` : '');
+
+    let activeAction = '';
+    if (isVerifying) {
+      if (wfRound > 1 && priorFailedCount > 0) {
+        activeAction = activeTask?.latestTool
+          ? `正在复验 ${priorFailedCount} 个失败用例（${oneLine(activeTask.latestTool, 24)}）`
+          : `正在复验 ${priorFailedCount} 个失败用例`;
+      } else if (activeTask) {
+        activeAction = deriveRunningAction(activeTask) || oneLine(wfNext, 110);
+      } else {
+        activeAction = oneLine(wfNext, 110);
+      }
+    } else if (activeTask) {
+      activeAction = deriveRunningAction(activeTask) || oneLine(wfNext, 110);
+    } else {
+      activeAction = oneLine(wfNext, 110);
+    }
+    if (/^(?:正在执行中|正在执行任务)$/.test(activeAction)) activeAction = '';
+
+    return {
+      ...wfBase,
+      column: 'running',
+      badgeText: activeBadge,
+      badgeTone: 'info',
+      actionText: activeAction,
+      isAgentReview: isVerifying,
+    };
+  }
+
+  // 1. Explicit pending approval (Git merge approval or tool permission) takes priority over acceptance
+  const pendingApproval = work?.pendingApproval || null;
+  if (pendingApproval || roundTasks.some(t => t.state === 'WAITING_APPROVAL')) {
+    const isMerge = pendingApproval?.kind === 'git_merge';
+    return {
+      ...baseCard,
+      column: 'attention',
+      badgeText: isMerge ? 'Git 合并审批' : '人工审批',
+      badgeTone: 'warn',
+      isHumanApproval: true,
+      pendingApprovalId: pendingApproval?.id || null,
+      attentionReason: isMerge ? '分支已就绪，等你批准合并' : '存在待人工审批操作',
+      primaryActionLabel: isMerge ? '审批合并' : '去审批',
+      openHandoff: false,
+      targetRoundNo: latestRoundNo,
+      actionText: deriveApprovalAction({ pendingApproval, waitingReason: primaryTask?.waitingReason }),
+    };
+  }
+
+  // 2. Failures or interruptions on current round
+  const failedTasks = roundTasks.filter(t => t.state === 'FAILED' || t.state === 'INTERRUPTED');
+  if (failedTasks.length > 0) {
+    const hasInterrupted = failedTasks.some(t => t.state === 'INTERRUPTED');
+    const firstFailed = failedTasks[0];
+    return {
+      ...baseCard,
+      column: 'attention',
+      badgeText: hasInterrupted ? '中断待核查' : '执行失败',
+      badgeTone: 'danger',
+      isFailure: true,
+      attentionReason: hasInterrupted ? '任务已中断待核查' : '任务执行失败',
+      primaryActionLabel: '查看失败任务',
+      openHandoff: false,
+      targetRoundNo: latestRoundNo,
+      actionText: deriveFailureAction(firstFailed, firstFailed.state === 'INTERRUPTED'),
+    };
+  }
+
+  // 3. Running tests or active/unfinished subtasks: keep out of done/待验收 and list concrete waiting items
+  const hasActiveTests = activeTests.length > 0;
+  const hasRunningTask = roundTasks.some(t => ['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED'].includes(t.state));
+  const hasPendingTask = roundTasks.some(t => ['CREATED', 'READY', 'BLOCKED'].includes(t.state));
+  const hasDoneTask = roundTasks.some(t => t.state === 'SUCCEEDED');
+
+  if (hasActiveTests || hasRunningTask || (hasPendingTask && hasDoneTask)) {
+    const badgeText = hasActiveTests && !hasRunningTask
+      ? (roundCount > 1 ? `第 ${latestRoundNo} 轮 · 运行测试中` : '运行测试中')
+      : (roundCount > 1 ? `第 ${latestRoundNo} 轮` : '');
+    return {
+      ...baseCard,
+      column: 'running',
+      badgeText,
+      badgeTone: 'info',
+      isAgentReview: roundTasks.some(t => ['RUNNING', 'WAITING_AGENT'].includes(t.state) && t.kind === 'review'),
+      actionText: deriveWaitingSummary(waitingItems, roundTasks),
+    };
+  }
+
+  // 4. All tasks on current round are still queued (todo)
+  if (hasPendingTask && !hasDoneTask) {
+    return {
+      ...baseCard,
+      column: 'todo',
+      badgeText: roundCount > 1 ? `第 ${latestRoundNo} 轮 · 待执行` : '待执行',
+      badgeTone: 'neutral',
+      actionText: waitingItems[0]?.label || '等待调度执行',
+    };
+  }
+
+  // 5. Current round delivered and waiting human acceptance (separate from Git merge approval)
+  if (currentDelivery?.acceptanceStatus === 'pending') {
+    const badgeText = roundCount > 1 ? `第 ${latestRoundNo} 轮 · 待人工验收` : '待人工验收';
+    const mergeNote = currentDelivery.mergeApproval?.decision === 'approved'
+      ? `（Git 合并已批准 → ${currentDelivery.mergeApproval.targetBranch || 'main'}）`
+      : '';
+    return {
+      ...baseCard,
+      column: 'attention',
+      badgeText,
+      badgeTone: 'warn',
+      isHumanAcceptance: true,
+      attentionReason: '交付已就绪，待人工验收',
+      primaryActionLabel: '去验收确认',
+      openHandoff: false,
+      targetRoundNo: latestRoundNo,
+      actionText: `交付已就绪，请人工验收${mergeNote}`,
+    };
+  }
+
+  // 6. Human acceptance passed
+  if (currentDelivery?.acceptanceStatus === 'accepted') {
+    return {
+      ...baseCard,
+      column: 'done',
+      badgeText: roundCount > 1 ? `已验收通过 · 共 ${roundCount} 轮` : '已验收通过',
+      badgeTone: 'success',
+      actionText: currentDelivery.acceptanceFeedback
+        ? `已验收：${oneLine(currentDelivery.acceptanceFeedback, 70)}`
+        : '已完成人工验收，交付通过',
+    };
+  }
+
+  // 7. Changes requested (without follow-up run started yet) or cancelled/completed fallback
+  if (currentDelivery?.acceptanceStatus === 'changes_requested') {
+    return {
+      ...baseCard,
+      column: 'attention',
+      badgeText: `第 ${latestRoundNo} 轮 · 需要修改`,
+      badgeTone: 'warn',
+      isHumanAcceptance: true,
+      attentionReason: '验收需要修改',
+      primaryActionLabel: '查看修改反馈',
+      openHandoff: currentDelivery?.workflowMode === 'agy_codex_accept',
+      targetRoundNo: latestRoundNo,
+      actionText: currentDelivery.acceptanceFeedback
+        ? `验收反馈：${oneLine(currentDelivery.acceptanceFeedback, 70)}`
+        : '等待启动下一轮修改',
+    };
+  }
+
+  if (latestRound?.status === 'CANCELLED' || (roundTasks.length > 0 && roundTasks.every(t => t.state === 'CANCELLED'))) {
+    return {
+      ...baseCard,
+      column: 'done',
+      badgeText: '已取消',
+      badgeTone: 'neutral',
+      actionText: '任务已取消',
+    };
+  }
+
+  return {
+    ...baseCard,
+    column: 'done',
+    badgeText: '已完成',
+    badgeTone: 'success',
+    actionText: primaryTask?.result ? oneLine(primaryTask.result, 80) : '任务执行完成',
+  };
+}
+
 /**
  * Classifies one task record into one of the 4 board columns and produces
  * explicit badges distinguishing Agent Review vs Human Approval vs Failure/Interruption.
@@ -104,6 +434,14 @@ export function classifyTaskCard(task) {
   const isReview = kind === 'review';
   const isMerge = kind === 'merge';
   const hasPendingApproval = Boolean(task?.pendingApproval) || state === 'WAITING_APPROVAL';
+  const activeTests = Array.isArray(task?.activeTests) ? task.activeTests : [];
+  const waitingItems = activeTests.map(t => ({
+    kind: 'test',
+    id: t.id,
+    command: t.command || '项目测试',
+    label: `运行测试：${t.command || '项目测试'}`,
+    runId: task.runId,
+  }));
   const objectiveText = oneLine(task?.objective || task?.task || task?.planKey || '未命名任务', 180);
   const conversationTitle = cleanConversationTitle(task?.conversationTitle, task?.conversationManualTitle);
   const actorText = formatActorText(task);
@@ -111,6 +449,9 @@ export function classifyTaskCard(task) {
   const isLatestRun = task?.isLatestRun !== false;
   const runGoal = oneLine(task?.runGoal || '', 80);
   const baseCard = {
+    cardKey: task.taskId,
+    isWorkCard: false,
+    workId: task.workId || task.runId,
     taskId: task.taskId,
     runId: task.runId,
     runGoal,
@@ -121,6 +462,19 @@ export function classifyTaskCard(task) {
     actorText,
     kindLabel,
     state,
+    roundCount: 1,
+    latestRoundNo: Number(task?.deliveryRound || 1),
+    rounds: [],
+    waitingItems,
+    activeTests,
+    latestDelivery: null,
+    latestDeliveryId: null,
+    acceptanceStatus: null,
+    isHumanApproval: false,
+    isHumanAcceptance: false,
+    isAgentReview: isReview,
+    isFailure: false,
+    pendingApprovalId: null,
   };
 
   if (hasPendingApproval) {
@@ -153,7 +507,7 @@ export function classifyTaskCard(task) {
   }
 
   if (state === 'RUNNING' || state === 'WAITING_AGENT' || state === 'CANCEL_REQUESTED') {
-    let badgeText = '执行中';
+    let badgeText = '';
     let badgeTone = 'info';
     if (state === 'CANCEL_REQUESTED') {
       badgeText = '确认停止中';
@@ -174,6 +528,20 @@ export function classifyTaskCard(task) {
       isFailure: false,
       pendingApprovalId: null,
       actionText: deriveRunningAction(task),
+    };
+  }
+
+  if (activeTests.length > 0 && state !== 'CANCELLED') {
+    return {
+      ...baseCard,
+      column: 'running',
+      badgeText: '运行测试中',
+      badgeTone: 'info',
+      isHumanApproval: false,
+      isAgentReview: isReview,
+      isFailure: false,
+      pendingApprovalId: null,
+      actionText: `正在运行测试：${oneLine(activeTests[0].command || '项目测试', 50)}`,
     };
   }
 
@@ -241,25 +609,17 @@ function emptyColumnMap() {
  */
 export function buildBoardViewModel(snapshot, { scope = 'project', activeConversationId = null, swimlane = false } = {}) {
   const rawTasks = Array.isArray(snapshot?.tasks) ? snapshot.tasks : [];
+  const rawWorks = Array.isArray(snapshot?.works) ? snapshot.works : [];
   const rawConvs = Array.isArray(snapshot?.conversations) ? snapshot.conversations : [];
   const convOrder = new Map(rawConvs.map((c, idx) => [c.id, idx]));
 
-  const seenTaskIds = new Set();
   const columns = emptyColumnMap();
   const laneMap = new Map();
   let totalCount = 0;
 
-  for (const task of rawTasks) {
-    if (!task?.taskId || seenTaskIds.has(task.taskId)) continue;
-    seenTaskIds.add(task.taskId);
-    if (scope === 'conversation' && (!activeConversationId || task.conversationId !== activeConversationId)) {
-      continue;
-    }
-
-    const card = classifyTaskCard(task);
+  const pushCard = card => {
     columns[card.column].push(card);
     totalCount += 1;
-
     if (swimlane) {
       const convId = card.conversationId || 'unknown';
       let lane = laneMap.get(convId);
@@ -275,6 +635,35 @@ export function buildBoardViewModel(snapshot, { scope = 'project', activeConvers
       lane.columns[card.column].push(card);
       lane.totalCount += 1;
     }
+  };
+
+  // Consolidate multi-round or delivered works into ONE card preserving full round history.
+  // Single-round works without any delivery stay as individual task cards (full compatibility with existing task-board workflows).
+  const consolidatedWorkIds = new Set();
+  const seenWorkIds = new Set();
+  for (const work of rawWorks) {
+    if (!work?.workId || seenWorkIds.has(work.workId)) continue;
+    seenWorkIds.add(work.workId);
+    if (scope === 'conversation' && (!activeConversationId || work.conversationId !== activeConversationId)) {
+      continue;
+    }
+    if ((work.roundCount || 1) > 1 || work.hasDelivery || (work.rounds?.length || 0) > 1 || work.workflowSession?.mode === 'agy_codex_accept') {
+      consolidatedWorkIds.add(work.workId);
+      pushCard(classifyWorkCard(work));
+    }
+  }
+
+  const seenTaskIds = new Set();
+  for (const task of rawTasks) {
+    if (!task?.taskId || seenTaskIds.has(task.taskId)) continue;
+    seenTaskIds.add(task.taskId);
+    if (scope === 'conversation' && (!activeConversationId || task.conversationId !== activeConversationId)) {
+      continue;
+    }
+    if (task.workId && consolidatedWorkIds.has(task.workId)) {
+      continue;
+    }
+    pushCard(classifyTaskCard(task));
   }
 
   const swimlanes = swimlane

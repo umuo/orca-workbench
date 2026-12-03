@@ -149,7 +149,7 @@ export class TurnQueueCoordinator {
     }
     return {
       agentId: 'super-agent',
-      agentName: '协调 Agent (Super Agent)',
+      agentName: '协调 Agent (Orca)',
       driverKind: 'mastra-coordinator',
       supportsLiveDelivery: false,
     };
@@ -165,11 +165,19 @@ export class TurnQueueCoordinator {
         activeTurnId: null,
         runningTaskCount: 0,
         pendingApprovalCount: 0,
+        activeTestCount: 0,
+        pendingDeliveryCount: 0,
         steering: {
           available: false,
           targetKind: 'coordinator',
           targetAgentId: meta.agentId,
           targetAgentName: meta.agentName,
+          targetPhase: null,
+          targetRoundNo: null,
+          targetTaskId: null,
+          targetExecutorKey: null,
+          targetSummary: '',
+          targetAmbiguous: false,
           driverKind: meta.driverKind,
           supportsLiveDelivery: false,
           deliveryMode: 'unavailable',
@@ -194,11 +202,30 @@ export class TurnQueueCoordinator {
     const approvals = run?.approvals || [];
     const runningTasks = tasks.filter(t => RUNNING_TASK_STATES.has(t.state));
     const pendingApprovals = approvals.filter(a => a.decision === 'pending');
+    const activeTestCount = (latestRunId && typeof this.store.listActiveTests === 'function')
+      ? this.store.listActiveTests(latestRunId).length
+      : 0;
+    const hasPendingDelivery = typeof this.store.hasPendingDeliveryForConversation === 'function'
+      ? this.store.hasPendingDeliveryForConversation(conversationId)
+      : false;
 
-    const isBusy = Boolean(activeTurn || workflowLive || workflowRunning || runningTasks.length > 0);
+    const workflowSession = run?.workflowSession || null;
+    const workflowSessionActive = Boolean(
+      workflowSession &&
+      ['developing', 'handoff_ready', 'verifying', 'reworking'].includes(workflowSession.phase) &&
+      !workflowSession.paused,
+    );
+    const isBusy = Boolean(
+      activeTurn ||
+      workflowLive ||
+      workflowRunning ||
+      workflowSessionActive ||
+      runningTasks.length > 0 ||
+      activeTestCount > 0,
+    );
     const activeRunId = activeTurn?.runId
       || workflowLive?.runId
-      || ((workflowRunning || runningTasks.length > 0) ? latestRunId : null);
+      || ((workflowRunning || workflowSessionActive || runningTasks.length > 0 || activeTestCount > 0) ? (workflowSession?.currentRunId || latestRunId) : null);
     const activeTurnId = activeTurn?.turnId || workflowLive?.turnId || null;
 
     const meta = this.#resolveCoordinatorFallbackMeta();
@@ -217,6 +244,12 @@ export class TurnQueueCoordinator {
         targetKind: 'coordinator',
         targetAgentId: meta.agentId,
         targetAgentName: meta.agentName,
+        targetPhase: null,
+        targetRoundNo: null,
+        targetTaskId: null,
+        targetExecutorKey: null,
+        targetSummary: '',
+        targetAmbiguous: false,
         driverKind: meta.driverKind,
         supportsLiveDelivery: false,
         deliveryMode: 'unavailable',
@@ -225,12 +258,52 @@ export class TurnQueueCoordinator {
         turnId: null,
         activeTaskLabel: null,
       };
+    } else if (workflowSessionActive && workflowSession.mode === 'agy_codex_accept') {
+      const wfRound = Number(workflowSession.currentRoundNo || 1);
+      const isVerifierStage = workflowSession.phase === 'verifying' || workflowSession.phase === 'handoff_ready';
+      const normalizedPhase = isVerifierStage ? 'verifying' : workflowSession.phase;
+      const wfTargetAgentId = isVerifierStage
+        ? (workflowSession.verifierAgentId || 'codex')
+        : (workflowSession.executorAgentId || 'antigravity');
+      const wfTargetAgentName = isVerifierStage ? 'Codex' : '反重力';
+      const stageActionText = isVerifierStage
+        ? (wfRound > 1 ? '复验' : '验收')
+        : (wfRound > 1 ? '修复' : '开发');
+      steering = {
+        available: true,
+        targetKind: 'workflow_stage',
+        targetAgentId: wfTargetAgentId,
+        targetAgentName: wfTargetAgentName,
+        targetPhase: normalizedPhase,
+        targetRoundNo: wfRound,
+        targetTaskId: runningTasks[0]?.taskId || null,
+        targetExecutorKey: `wf:${workflowSession.workId}:r${wfRound}:${normalizedPhase}:${wfTargetAgentId}`,
+        targetSummary: `发给 ${wfTargetAgentName} · 第 ${wfRound} 轮${stageActionText}`,
+        targetAmbiguous: true,
+        driverKind: isVerifierStage ? 'codex-acp' : 'antigravity-acp',
+        supportsLiveDelivery: false,
+        deliveryMode: 'checkpoint',
+        deliveryCapabilityLabel: `将于下一检查点送达 ${wfTargetAgentName}`,
+        runId: activeRunId,
+        turnId: null,
+        activeTaskLabel: runningTasks[0] ? `${wfTargetAgentName}（第 ${wfRound} 轮${stageActionText}）` : null,
+      };
     } else if (liveCandidate) {
+      const tAgentId = liveCandidate.targetAgentId || meta.agentId;
+      const tAgentName = liveCandidate.targetAgentName || meta.agentName;
+      const tTaskId = runningTasks[0]?.taskId || null;
+      const targetAmbiguous = runningTasks.length > 0;
       steering = {
         available: true,
         targetKind: 'coordinator',
-        targetAgentId: liveCandidate.targetAgentId || meta.agentId,
-        targetAgentName: liveCandidate.targetAgentName || meta.agentName,
+        targetAgentId: tAgentId,
+        targetAgentName: tAgentName,
+        targetPhase: 'live',
+        targetRoundNo: Number(run?.deliveryRound || 1),
+        targetTaskId: tTaskId,
+        targetExecutorKey: `turn:${liveCandidate.turnId || ''}:run:${liveCandidate.runId || activeRunId || ''}:agent:${tAgentId}:task:${tTaskId || ''}`,
+        targetSummary: targetAmbiguous ? `发给 ${tAgentName}（当前执行：${activeTaskLabel}）` : '',
+        targetAmbiguous,
         driverKind: liveCandidate.driverKind || meta.driverKind,
         supportsLiveDelivery: true,
         deliveryMode: 'live',
@@ -241,11 +314,21 @@ export class TurnQueueCoordinator {
       };
     } else {
       const refTurn = activeTurn || workflowLive;
+      const tAgentId = refTurn?.targetAgentId || meta.agentId;
+      const tAgentName = refTurn?.targetAgentName || meta.agentName;
+      const tTaskId = runningTasks[0]?.taskId || null;
+      const targetAmbiguous = runningTasks.length > 0;
       steering = {
         available: true,
         targetKind: 'coordinator',
-        targetAgentId: refTurn?.targetAgentId || meta.agentId,
-        targetAgentName: refTurn?.targetAgentName || meta.agentName,
+        targetAgentId: tAgentId,
+        targetAgentName: tAgentName,
+        targetPhase: 'checkpoint',
+        targetRoundNo: Number(run?.deliveryRound || 1),
+        targetTaskId: tTaskId,
+        targetExecutorKey: `turn:${activeTurnId || ''}:run:${activeRunId || ''}:agent:${tAgentId}:task:${tTaskId || ''}`,
+        targetSummary: targetAmbiguous ? `发给 ${tAgentName}（当前执行：${activeTaskLabel}）` : '',
+        targetAmbiguous,
         driverKind: refTurn?.driverKind || meta.driverKind,
         supportsLiveDelivery: false,
         deliveryMode: 'checkpoint',
@@ -263,6 +346,8 @@ export class TurnQueueCoordinator {
       activeTurnId,
       runningTaskCount: runningTasks.length,
       pendingApprovalCount: pendingApprovals.length,
+      activeTestCount,
+      pendingDeliveryCount: hasPendingDelivery ? 1 : 0,
       steering,
     };
   }
@@ -289,7 +374,7 @@ export class TurnQueueCoordinator {
       kind,
       driverKind: fallbackMeta.driverKind || 'mastra-coordinator',
       targetAgentId: fallbackMeta.agentId || 'super-agent',
-      targetAgentName: fallbackMeta.agentName || '协调 Agent (Super Agent)',
+      targetAgentName: fallbackMeta.agentName || '协调 Agent (Orca)',
       supportsLiveDelivery: Boolean(fallbackMeta.supportsLiveDelivery),
       steerFn: null,
       abortFn: null,
@@ -384,7 +469,7 @@ export class TurnQueueCoordinator {
       runId,
       driverKind: live.driverKind || 'mastra-coordinator',
       targetAgentId: live.targetAgentId || 'super-agent',
-      targetAgentName: live.targetAgentName || '协调 Agent (Super Agent)',
+      targetAgentName: live.targetAgentName || '协调 Agent (Orca)',
       supportsLiveDelivery: Boolean(live.supportsLiveDelivery && typeof live.steerFn === 'function'),
       steerFn: typeof live.steerFn === 'function' ? live.steerFn : null,
       abortFn: typeof live.abortFn === 'function' ? live.abortFn : null,
@@ -454,7 +539,51 @@ export class TurnQueueCoordinator {
           this.#pauseQueueIfNonEmpty(convId, 'manual_stop', '当前任务已停止，排队消息已保留；点击「恢复队列」后逐条执行。');
         }
       } else if (state === 'SUCCEEDED') {
+        const exec = this.getExecutionState(convId);
+        const queue = this.store.getQueueState(convId);
+        if (queue.paused && queue.pauseReason === 'waiting_approval' && exec.pendingApprovalCount === 0 && exec.pendingDeliveryCount === 0) {
+          this.store.setQueuePaused(convId, { paused: false });
+        }
         this.#scheduleSettleCheck(convId, evt.runId);
+      }
+      return;
+    }
+
+    if (evt.type === 'test.started') {
+      this.#emitExecutionUpdated(convId);
+      return;
+    }
+
+    if (evt.type === 'test.finished') {
+      this.#emitExecutionUpdated(convId);
+      this.#scheduleSettleCheck(convId, evt.runId);
+      return;
+    }
+
+    if (evt.type === 'delivery.updated') {
+      this.#emitExecutionUpdated(convId);
+      const deliveryStatus = evt.payload?.delivery?.acceptanceStatus || evt.payload?.status;
+      if (deliveryStatus === 'pending') {
+        this.#pauseQueueIfNonEmpty(
+          convId,
+          'waiting_acceptance',
+          '当前工程交付等待人工验收，队列中后续需求已按原顺序保留，验收通过后继续执行。',
+        );
+      } else if (deliveryStatus === 'changes_requested') {
+        this.#pauseQueueIfNonEmpty(
+          convId,
+          'rework_in_progress',
+          '当前工作正在返工修复中，队列中独立需求保持原顺序等待，验收通过后继续执行。',
+        );
+      } else if (deliveryStatus === 'accepted') {
+        const exec = this.getExecutionState(convId);
+        const queue = this.store.getQueueState(convId);
+        if (exec.pendingDeliveryCount === 0 && exec.pendingApprovalCount === 0 && !this.manualStopByConv.has(convId)) {
+          if (queue.paused && ['waiting_acceptance', 'rework_in_progress'].includes(queue.pauseReason)) {
+            this.store.setQueuePaused(convId, { paused: false });
+          }
+          this.#scheduleSettleCheck(convId, evt.runId);
+        }
       }
       return;
     }
@@ -473,7 +602,22 @@ export class TurnQueueCoordinator {
       } else if (decision === 'approved') {
         const exec = this.getExecutionState(convId);
         const queue = this.store.getQueueState(convId);
-        if (exec.pendingApprovalCount === 0 && queue.paused && queue.pauseReason === 'waiting_approval') {
+        if (exec.pendingApprovalCount === 0 && exec.pendingDeliveryCount > 0) {
+          this.#pauseQueueIfNonEmpty(
+            convId,
+            'waiting_acceptance',
+            '当前工程交付等待人工验收，队列中后续需求已按原顺序保留，验收通过后继续执行。',
+          );
+          return;
+        }
+        let stillHasWaitingApprovalTask = false;
+        if (evt.runId) {
+          try {
+            const r = this.store.getRun(evt.runId);
+            stillHasWaitingApprovalTask = Boolean(r?.tasks?.some(t => t.state === 'WAITING_APPROVAL'));
+          } catch {}
+        }
+        if (exec.pendingApprovalCount === 0 && !stillHasWaitingApprovalTask && queue.paused && queue.pauseReason === 'waiting_approval') {
           this.store.setQueuePaused(convId, { paused: false });
         }
         this.#scheduleSettleCheck(convId, evt.runId);
@@ -500,11 +644,61 @@ export class TurnQueueCoordinator {
           this.#pauseQueueIfNonEmpty(convId, 'approval_rejected', '审批已拒绝，排队消息已暂停保留；确认后可手动恢复。');
         }
       } else if (status === 'COMPLETED') {
+        const exec = this.getExecutionState(convId);
         const queue = this.store.getQueueState(convId);
+        if (exec.pendingDeliveryCount > 0) {
+          this.#pauseQueueIfNonEmpty(
+            convId,
+            'waiting_acceptance',
+            '当前工程交付等待人工验收，队列中后续需求已按原顺序保留，验收通过后继续执行。',
+          );
+          return;
+        }
         if (queue.paused && queue.pauseReason === 'waiting_approval') {
           this.store.setQueuePaused(convId, { paused: false });
         }
         this.#scheduleSettleCheck(convId, evt.runId);
+      }
+      return;
+    }
+
+    if (evt.type === 'workflow.updated') {
+      this.#emitExecutionUpdated(convId);
+      const wf = evt.payload?.workflowSession || evt.payload || null;
+      const phase = wf?.phase;
+      if (wf?.paused) {
+        this.#pauseQueueIfNonEmpty(
+          convId,
+          'workflow_paused',
+          wf.pauseReason || '自主开发验收流程已暂停，队列中后续需求已按原顺序保留。',
+        );
+      } else if (phase === 'blocked') {
+        this.#pauseQueueIfNonEmpty(
+          convId,
+          'verification_blocked',
+          wf.blockingReason || 'Codex 独立验收受阻，队列中后续需求已暂停保留；核查或重试通过后继续。',
+        );
+      } else if (phase === 'waiting_user_confirmation') {
+        this.#pauseQueueIfNonEmpty(
+          convId,
+          'waiting_acceptance',
+          'Codex 独立验收已通过，等待用户最终确认；队列中后续需求已按原顺序保留。',
+        );
+      } else if (['verifying', 'reworking', 'rework_pending'].includes(phase)) {
+        this.#pauseQueueIfNonEmpty(
+          convId,
+          'rework_in_progress',
+          '当前工作处于 Codex 独立验收/返工阶段，队列中后续需求保持原顺序等待。',
+        );
+      } else if (phase === 'completed') {
+        const exec = this.getExecutionState(convId);
+        const queue = this.store.getQueueState(convId);
+        if (exec.pendingDeliveryCount === 0 && exec.pendingApprovalCount === 0 && !this.manualStopByConv.has(convId)) {
+          if (queue.paused && ['waiting_acceptance', 'rework_in_progress', 'workflow_paused', 'verification_blocked'].includes(queue.pauseReason)) {
+            this.store.setQueuePaused(convId, { paused: false });
+          }
+          this.#scheduleSettleCheck(convId, evt.runId);
+        }
       }
     }
   }
@@ -526,6 +720,14 @@ export class TurnQueueCoordinator {
       this.#pauseQueueIfNonEmpty(conversationId, 'waiting_approval', '存在待人工审批操作，排队消息已暂停等待审批处理。');
       return;
     }
+    if (exec.pendingDeliveryCount > 0) {
+      this.#pauseQueueIfNonEmpty(
+        conversationId,
+        'waiting_acceptance',
+        '当前工程交付等待人工验收，队列中后续需求已按原顺序保留，验收通过后继续执行。',
+      );
+      return;
+    }
 
     const latestRunId = this.#resolveLatestRunId(conversationId);
     const checkRunId = runId || latestRunId;
@@ -544,6 +746,9 @@ export class TurnQueueCoordinator {
           // Do not auto-drain after a stop/cancel/reject unless user explicitly clicks 恢复队列
           const q = this.store.getQueueState(conversationId);
           if (q.paused) return;
+        }
+        if (run.status === 'WAITING_APPROVAL' || run.tasks.some(t => t.state === 'WAITING_APPROVAL')) {
+          return;
         }
         if (run.status === 'ACTIVE' && run.tasks.some(t => t.state === 'READY' || t.state === 'BLOCKED')) {
           return;
@@ -713,6 +918,49 @@ export class TurnQueueCoordinator {
     };
   }
 
+  #buildTargetChangedResponse({
+    content,
+    conversationId,
+    execState,
+    expectedTargetKey = null,
+    expectedTargetLabel = null,
+    sourceQueueItemId = null,
+  }) {
+    const prevLabel = expectedTargetLabel || '原执行目标';
+    const nextSummary = execState?.steering?.targetSummary || `发给 ${execState?.steering?.targetAgentName || '当前执行器'}`;
+    return {
+      ok: false,
+      code: 'STEER_TARGET_CHANGED',
+      originalText: String(content ?? '').trim(),
+      conversationId,
+      expectedTargetKey: expectedTargetKey ?? null,
+      previousTargetLabel: prevLabel,
+      currentTargetKey: execState?.steering?.targetExecutorKey ?? null,
+      currentTargetName: execState?.steering?.targetAgentName || '协调 Agent',
+      currentTargetSummary: nextSummary,
+      sourceQueueItemId,
+      queue: this.store.getQueueState(conversationId),
+      steers: this.store.listSteers(conversationId),
+      execution: execState,
+      message: `引导目标已变化（${prevLabel} → ${execState?.steering?.targetAgentName || '新执行器'}），已保留原文，避免误发给下一位执行者。`,
+    };
+  }
+
+  #isTargetChanged(execState, { expectedTargetKey = null, expectedAgentId = null, expectedPhase = null } = {}) {
+    if (!execState?.isBusy || !execState.steering) return false;
+    const s = execState.steering;
+    if (expectedTargetKey && s.targetExecutorKey && expectedTargetKey !== s.targetExecutorKey) {
+      return true;
+    }
+    if (expectedAgentId && s.targetAgentId && expectedAgentId !== s.targetAgentId) {
+      return true;
+    }
+    if (expectedPhase && s.targetPhase && expectedPhase !== s.targetPhase) {
+      return true;
+    }
+    return false;
+  }
+
   #isTargetStale(execState, expectedRunId, expectedTurnId, activeTurn) {
     if (!execState.isBusy) return true;
     if (expectedRunId && (!execState.activeRunId || execState.activeRunId !== expectedRunId)) {
@@ -731,6 +979,10 @@ export class TurnQueueCoordinator {
     content,
     expectedRunId = null,
     expectedTurnId = null,
+    expectedTargetKey = null,
+    expectedAgentId = null,
+    expectedPhase = null,
+    expectedTargetLabel = null,
     sourceQueueItemId = null,
   } = {}) {
     if (!conversationId || typeof conversationId !== 'string') throw new Error('INVALID_CONVERSATION_ID');
@@ -739,6 +991,39 @@ export class TurnQueueCoordinator {
 
     const execState = this.getExecutionState(conversationId);
     const activeTurn = this.activeTurns.get(conversationId) || this.workflowLiveByConv.get(conversationId) || null;
+
+    if (!execState.isBusy) {
+      return this.#buildStaleTargetResponse({
+        content: clean,
+        conversationId,
+        expectedRunId,
+        expectedTurnId,
+        targetAgentName: execState.steering.targetAgentName,
+        sourceQueueItemId,
+      });
+    }
+
+    if (expectedTurnId && this.#isTargetStale(execState, null, expectedTurnId, activeTurn)) {
+      return this.#buildStaleTargetResponse({
+        content: clean,
+        conversationId,
+        expectedRunId,
+        expectedTurnId,
+        targetAgentName: execState.steering.targetAgentName,
+        sourceQueueItemId,
+      });
+    }
+
+    if (this.#isTargetChanged(execState, { expectedTargetKey, expectedAgentId, expectedPhase })) {
+      return this.#buildTargetChangedResponse({
+        content: clean,
+        conversationId,
+        execState,
+        expectedTargetKey,
+        expectedTargetLabel,
+        sourceQueueItemId,
+      });
+    }
 
     if (this.#isTargetStale(execState, expectedRunId, expectedTurnId, activeTurn)) {
       return this.#buildStaleTargetResponse({
@@ -872,20 +1157,33 @@ export class TurnQueueCoordinator {
     }
 
     // Case 2: Current driver / child worker does not support mid-turn live injection -> bind strictly to current run for next checkpoint
-    const targetName = target.targetAgentName || '协调 Agent (Super Agent)';
-    const taskHint = target.activeTaskLabel ? `（当前正在等待 ${target.activeTaskLabel}，将在下一检查点由 ${targetName} 接收）` : '（当前执行驱动不支持运行中即时注入，将在下一检查点投递）';
+    let workflowGuidanceApplied = false;
+    if (runIdForRecord && typeof this.store.getWorkflowSessionByRun === 'function' && typeof this.orchestrator?.addAgyCodexGuidance === 'function') {
+      try {
+        const wf = this.store.getWorkflowSessionByRun(runIdForRecord);
+        if (wf && wf.mode === 'agy_codex_accept' && !['completed'].includes(wf.phase)) {
+          this.orchestrator.addAgyCodexGuidance(wf.workId, clean);
+          workflowGuidanceApplied = true;
+        }
+      } catch {}
+    }
+
+    const targetName = target.targetAgentName || '协调 Agent (Orca)';
     const steer = this.store.createSteerRecord({
       conversationId,
       runId: runIdForRecord,
       turnId: execState.activeTurnId,
-      targetKind: 'coordinator',
+      targetKind: target.targetKind || 'coordinator',
       targetAgentId: target.targetAgentId,
       targetAgentName: targetName,
+      targetTaskId: target.targetTaskId ?? null,
       driverKind: target.driverKind,
       supportsLiveDelivery: false,
       content: clean,
       deliveryStatus: 'queued_for_checkpoint',
-      deliveryDetail: `已绑定当前运行，待下一检查点投递给 ${targetName}${taskHint}`,
+      deliveryDetail: workflowGuidanceApplied
+        ? `待投递：将在下一检查点随交接或复验指令送达 ${targetName}`
+        : `待投递：将在下一检查点送达 ${targetName}`,
       sourceQueueItemId,
       deliveredAt: null,
       appliedAt: null,
@@ -905,6 +1203,10 @@ export class TurnQueueCoordinator {
     itemId,
     expectedRunId = null,
     expectedTurnId = null,
+    expectedTargetKey = null,
+    expectedAgentId = null,
+    expectedPhase = null,
+    expectedTargetLabel = null,
   } = {}) {
     if (!conversationId || typeof conversationId !== 'string') throw new Error('INVALID_CONVERSATION_ID');
     const items = this.store.listQueuedMessages(conversationId);
@@ -917,6 +1219,38 @@ export class TurnQueueCoordinator {
 
     const execState = this.getExecutionState(conversationId);
     const activeTurn = this.activeTurns.get(conversationId) || this.workflowLiveByConv.get(conversationId) || null;
+    if (!execState.isBusy || (expectedTurnId && this.#isTargetStale(execState, null, expectedTurnId, activeTurn))) {
+      return {
+        ...this.#buildStaleTargetResponse({
+          content: targetItem.content,
+          conversationId,
+          expectedRunId,
+          expectedTurnId,
+          targetAgentName: execState.steering.targetAgentName,
+          sourceQueueItemId: targetItem.id,
+        }),
+        restoredToQueue: true,
+        originalPosition: targetItem.position,
+        queue: this.store.getQueueState(conversationId),
+      };
+    }
+
+    if (this.#isTargetChanged(execState, { expectedTargetKey, expectedAgentId, expectedPhase })) {
+      return {
+        ...this.#buildTargetChangedResponse({
+          content: targetItem.content,
+          conversationId,
+          execState,
+          expectedTargetKey,
+          expectedTargetLabel,
+          sourceQueueItemId: targetItem.id,
+        }),
+        restoredToQueue: true,
+        originalPosition: targetItem.position,
+        queue: this.store.getQueueState(conversationId),
+      };
+    }
+
     if (this.#isTargetStale(execState, expectedRunId, expectedTurnId, activeTurn)) {
       return {
         ...this.#buildStaleTargetResponse({
@@ -947,6 +1281,10 @@ export class TurnQueueCoordinator {
         content: promoting.content,
         expectedRunId,
         expectedTurnId,
+        expectedTargetKey,
+        expectedAgentId,
+        expectedPhase,
+        expectedTargetLabel,
         sourceQueueItemId: promoting.id,
       });
     } catch (err) {
@@ -997,7 +1335,7 @@ export class TurnQueueCoordinator {
       };
     }
 
-    if (result?.code === 'STEER_TARGET_ENDED') {
+    if (result?.code === 'STEER_TARGET_ENDED' || result?.code === 'STEER_TARGET_CHANGED') {
       const restored = this.store.restorePromotedQueuedMessage(conversationId, promoting.id, promoting.position);
       return {
         ...result,
@@ -1115,8 +1453,17 @@ export class TurnQueueCoordinator {
 
   onMessageEnqueued(conversationId) {
     if (!conversationId || typeof conversationId !== 'string') return;
-    const queue = this.store.getQueueState(conversationId);
     const exec = this.getExecutionState(conversationId);
+    if (exec.pendingApprovalCount > 0) {
+      this.#pauseQueueIfNonEmpty(conversationId, 'waiting_approval', '存在待人工审批操作，排队消息已暂停等待审批处理。');
+    } else if (exec.pendingDeliveryCount > 0) {
+      this.#pauseQueueIfNonEmpty(
+        conversationId,
+        'waiting_acceptance',
+        '当前工程交付等待人工验收，队列中后续需求已按原顺序保留，验收通过后继续执行。',
+      );
+    }
+    const queue = this.store.getQueueState(conversationId);
     this.#emitExecutionUpdated(conversationId);
     if (!queue.paused && queue.items.length > 0 && !exec.isBusy && !this.manualStopByConv.has(conversationId)) {
       this.#scheduleSettleCheck(conversationId, null);

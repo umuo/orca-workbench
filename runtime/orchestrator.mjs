@@ -3,6 +3,8 @@ import { dispatch, dispatchParallel, cancel, cancelRun, awaitTasks, resolvePermi
 import { inspectRepository, integrateBranches, applyApprovedMerge } from './workspace.mjs';
 import { redactText } from './policy.mjs';
 import { resolveApprovalEvidence } from './approval-evidence.mjs';
+import { runWorkspaceTests } from './test-runner.mjs';
+import { AgyCodexWorkflowRunner } from './agy-codex-workflow.mjs';
 
 const REVIEW_FAIL_RE = /\b(REVIEW_FAILED|REJECTED|REJECT|FAILED_REVIEW)\b|审查未通过|验收不通过/i;
 
@@ -14,10 +16,31 @@ export class Orchestrator {
     this.taskTimeoutMs = options.taskTimeoutMs ?? 120000;
     this.cancelGraceMs = options.cancelGraceMs ?? 5000;
     this.activeWorkflows = new Set();
+    this.agyCodexWorkflow = new AgyCodexWorkflowRunner({ store: this.store, orchestrator: this });
   }
 
   isWorkflowRunning(runId) {
-    return this.activeWorkflows.has(runId);
+    return this.activeWorkflows.has(runId) || this.agyCodexWorkflow.isRunRunning(runId);
+  }
+
+  startAgyCodexWorkflow(options = {}) {
+    return this.agyCodexWorkflow.start(options);
+  }
+
+  pauseAgyCodexWorkflow(workId, reason) {
+    return this.agyCodexWorkflow.pause(workId, reason);
+  }
+
+  resumeAgyCodexWorkflow(workId, options = {}) {
+    return this.agyCodexWorkflow.resume(workId, options);
+  }
+
+  retryAgyCodexVerification(workId, options = {}) {
+    return this.agyCodexWorkflow.retryVerification(workId, options);
+  }
+
+  addAgyCodexGuidance(workId, content) {
+    return this.agyCodexWorkflow.addGuidance(workId, content);
   }
 
   startAutomatedWorkflow(runId, options = {}) {
@@ -355,8 +378,20 @@ export class Orchestrator {
 
     if (!integrationWs) {
       const taskBranches = sourceWorkspaces.map(w => w.branch);
-      if (!taskBranches.length) throw new Error('NO_BRANCHES_TO_MERGE');
-      const baseCommit = run.workspaces.find(w => w.baseCommit)?.baseCommit ?? repo.headCommit;
+      if (!taskBranches.length) {
+        const hasDiffError = run.workspaces.some(w => w.status === 'DIFF_ERROR');
+        const readOnlyOnly = run.tasks.length > 0 && run.tasks.every(t => t.mode === 'read-only');
+        const reason = hasDiffError
+          ? 'NO_BRANCHES_TO_MERGE: 工作区提交失败 (DIFF_ERROR)，无法生成可合并分支'
+          : (readOnlyOnly
+              ? 'NO_BRANCHES_TO_MERGE: 当前任务运行于只读模式 (read-only)，未创建可合并的 Git 工作区分支'
+              : 'NO_BRANCHES_TO_MERGE: 当前运行尚未产生已完成的可合并工作区分支');
+        const err = new Error(reason);
+        err.code = 'NO_BRANCHES_TO_MERGE';
+        err.details = { hasDiffError, readOnlyOnly, workspaceCount: run.workspaces.length };
+        throw err;
+      }
+      const baseCommit = options.baseCommit ?? sourceWorkspaces.find(w => w.baseCommit)?.baseCommit ?? repo.headCommit;
       const integrated = await integrateBranches({
         projectRoot: run.projectRoot,
         runId,
@@ -416,7 +451,7 @@ export class Orchestrator {
     const mergeTask = this.store.addTaskToRun(runId, {
       id: `merge-${mergeIndex}`,
       agentId: 'super-agent',
-      agent: 'Super Agent',
+      agent: 'Orca',
       kind: 'merge',
       mode: 'read-only',
       objective: `合并集成分支 ${integrationWs.branch} 到 ${targetBranch}（不自动推送）`,
@@ -487,6 +522,22 @@ export class Orchestrator {
         integrationBranch: resolved.payload.integrationBranch,
         expectedHeadCommit: resolved.payload.expectedHeadCommit,
       });
+      let delivery = null;
+      let preRun = null;
+      let preEv = null;
+      try {
+        preRun = this.store.getRun(resolved.runId);
+        preEv = resolveApprovalEvidence(resolved, preRun);
+        delivery = this.store.ensureDeliveryForRun(resolved.runId, {
+          commitSha: result.mergedCommit,
+          branch: result.targetBranch,
+          mergeApprovalId: resolved.id,
+          diffArtifactId: preEv.matchingDiff?.id ?? null,
+          testArtifactId: preEv.testArt?.id ?? null,
+          reviewTaskId: preEv.reviewTask?.taskId ?? null,
+        });
+      } catch {}
+
       if (resolved.taskId) {
         this.store.transitionTask(resolved.taskId, 'SUCCEEDED');
         this.store.db.prepare('UPDATE sa_tasks SET result=? WHERE id=?').run(
@@ -497,12 +548,12 @@ export class Orchestrator {
       }
       this.store.setRunStatus(resolved.runId, 'COMPLETED');
       try {
-        const run = this.store.getRun(resolved.runId);
+        const run = preRun || this.store.getRun(resolved.runId);
+        const ev = preEv || resolveApprovalEvidence(resolved, run);
+        const diffSummaryText = ev.diff?.summary || ev.matchingWs?.diffSummary || '';
+        const latestTest = ev.testArt;
+        const latestReview = ev.reviewTask?.state === 'SUCCEEDED' ? ev.reviewTask : null;
         if (run?.conversationId) {
-          const ev = resolveApprovalEvidence(resolved, run);
-          const diffSummaryText = ev.diff?.summary || ev.matchingWs?.diffSummary || '';
-          const latestTest = ev.testArt;
-          const latestReview = ev.reviewTask?.state === 'SUCCEEDED' ? ev.reviewTask : null;
           const lines = [
             `✓ 已完成本地合并：将 \`${result.sourceBranch}\` 合并到 \`${result.targetBranch}\`（提交号 \`${result.mergedCommit.slice(0, 8)}\`，未自动推送）。`,
           ];
@@ -533,10 +584,210 @@ export class Orchestrator {
           });
         }
       } catch {}
-      return { approval: resolved, executed: true, mergeResult: result };
+      return { approval: resolved, executed: true, mergeResult: result, delivery };
     }
 
     return { approval: resolved, executed: true };
+  }
+
+  acceptDelivery({ deliveryId, comment = '' } = {}) {
+    const { delivery, run } = this.store.acceptDeliveryAtomic({ deliveryId, comment });
+    return {
+      ok: true,
+      delivery,
+      run,
+    };
+  }
+
+  async requestDeliveryChanges({
+    deliveryId,
+    feedback,
+    autoDispatch = true,
+    autoRunTests = undefined,
+    testCommand = null,
+    autoRequestMerge = false,
+    targetBranch = null,
+    agents = null,
+  } = {}) {
+    if (!deliveryId || typeof deliveryId !== 'string') throw new Error('DELIVERY_ID_REQUIRED');
+    const cleanFeedback = String(feedback ?? '').trim();
+    if (!cleanFeedback) {
+      const err = new Error('请填写需要修改的具体缺陷或反馈内容');
+      err.code = 'INVALID_ACCEPTANCE_FEEDBACK';
+      throw err;
+    }
+
+    const delivery = this.store.getDelivery(deliveryId, { includeEvidence: true });
+    if (!delivery) {
+      const err = new Error('Delivery not found');
+      err.code = 'DELIVERY_NOT_FOUND';
+      throw err;
+    }
+    if (delivery.acceptanceStatus !== 'pending' || delivery.followupRunId) {
+      const err = new Error(`该轮交付已完成验收处理（当前状态：${delivery.acceptanceStatus}）`);
+      err.code = 'DELIVERY_ALREADY_DECIDED';
+      throw err;
+    }
+
+    const sourceRun = this.store.getRun(delivery.runId);
+    const availableAgents = agents ?? await this.getAgents();
+    const prevWorkerTask = [...(sourceRun.tasks || [])].reverse().find(t => ['execute', 'repair'].includes(t.kind))
+      || sourceRun.tasks?.[0]
+      || null;
+    const matchedAgent = (prevWorkerTask?.agentId
+      ? availableAgents.find(a => a.id === prevWorkerTask.agentId && a.canExecute)
+      : null)
+      || availableAgents.find(a => a.canExecute)
+      || null;
+
+    const mode = sourceRun.projectRoot ? 'workspace-write' : (prevWorkerTask?.mode || 'read-only');
+    // If Round N was not merged via Git merge approval and has an unmerged headCommit, branch Round N+1 from it cleanly.
+    const unmergedBaseCommit = (!delivery.mergeApprovalId && delivery.commitSha && sourceRun.workspaces?.some(w => w.headCommit === delivery.commitSha))
+      ? delivery.commitSha
+      : null;
+
+    // Single SQLite IMMEDIATE transaction validates pending acceptance, creates follow-up run + task(s),
+    // binds defect feedback & followup_run_id on sa_deliveries, and logs the feedback message.
+    const committed = this.store.createReworkRunForDelivery({
+      deliveryId,
+      feedback: cleanFeedback,
+      buildPlan: ({ workId, nextRound, cleanFeedback: safeFeedback }) => {
+        const evidenceContext = [
+          `你正在执行同一件工作的第 ${nextRound} 轮返工修复（Work ID: ${workId}）。`,
+          `原始任务目标：${sourceRun.goal}`,
+          `上一轮（第 ${delivery.roundNo} 轮）交付标识：${delivery.branch || '工作区'}${delivery.commitSha ? ` (${delivery.commitSha.slice(0, 8)})` : ''}`,
+          delivery.evidence?.diff?.summary ? `上一轮变更摘要：${delivery.evidence.diff.summary}` : null,
+          delivery.evidence?.test ? `上一轮测试结果：${delivery.evidence.test.ok ? '通过' : '未通过'} (${delivery.evidence.test.command || '项目测试'})` : null,
+          `第 ${delivery.roundNo} 轮人工验收意见（需要修改）：${safeFeedback}`,
+          '请基于最新代码直接定位并修复用户指出的问题，补充或更新相应验证逻辑。',
+        ].filter(Boolean);
+
+        return [{
+          id: `rework-r${nextRound}`,
+          agentId: matchedAgent?.id || prevWorkerTask?.agentId || 'codex',
+          agent: matchedAgent?.name || prevWorkerTask?.agent || matchedAgent?.id || 'Worker',
+          roleId: prevWorkerTask?.roleId || 'backend',
+          roleName: prevWorkerTask?.roleName || '研发工程师',
+          kind: 'repair',
+          mode,
+          objective: `第 ${nextRound} 轮返工修复：${safeFeedback.slice(0, 140)}`,
+          acceptance: `修复第 ${delivery.roundNo} 轮验收问题：${safeFeedback.slice(0, 140)}`,
+          dependsOn: [],
+          instructions: evidenceContext,
+          baseCommit: unmergedBaseCommit,
+          parentRunId: sourceRun.runId,
+          sourceDeliveryId: delivery.id,
+        }];
+      },
+    });
+
+    const { previousDelivery, followupRunId, roundNo: nextRound, workId } = committed;
+
+    // Dispatch ONLY after the DB transaction has committed cleanly.
+    if (autoDispatch && followupRunId) {
+      await this.dispatchAllReady(followupRunId, { agents: availableAgents, baseCommit: unmergedBaseCommit });
+      const prevTestCmd = testCommand || delivery.evidence?.test?.command || null;
+      this.#watchReworkRunToDelivery(followupRunId, {
+        roundNo: nextRound,
+        workId,
+        prevTestCommand: prevTestCmd,
+        autoRunTests,
+        autoRequestMerge,
+        targetBranch: targetBranch || delivery.mergeApproval?.targetBranch || 'main',
+      });
+    }
+
+    return {
+      ok: true,
+      previousDelivery,
+      followupRunId,
+      followupRun: followupRunId ? this.store.getRun(followupRunId) : null,
+      roundNo: nextRound,
+    };
+  }
+
+  #watchReworkRunToDelivery(runId, {
+    roundNo,
+    workId,
+    prevTestCommand = null,
+    autoRunTests = undefined,
+    autoRequestMerge = false,
+    targetBranch = 'main',
+  } = {}) {
+    if (!runId || this.activeWorkflows.has(runId)) return;
+    this.activeWorkflows.add(runId);
+    void (async () => {
+      try {
+        const taskIds = this.store.tasks(runId).map(t => t.taskId);
+        if (!taskIds.length) return;
+        await this.awaitTasks(taskIds, { timeoutMs: Math.max(this.taskTimeoutMs * 2, 120000) });
+
+        const runAfter = this.store.getRun(runId);
+        if (['CANCELLED', 'CANCELLING', 'APPROVAL_REJECTED'].includes(runAfter.status)) return;
+        if (!runAfter.tasks.every(t => t.state === 'SUCCEEDED')) return;
+
+        const completedWs = [...(runAfter.workspaces || [])].reverse().find(w => w.status === 'COMPLETED' || w.status === 'INTEGRATED')
+          || runAfter.workspaces?.[0]
+          || null;
+        const primaryTask = runAfter.tasks.find(t => t.kind === 'repair' || t.kind === 'execute') || runAfter.tasks[0] || null;
+        const testCwd = completedWs?.rootPath || runAfter.projectRoot || null;
+        const shouldRunTests = autoRunTests !== false && Boolean(testCwd);
+
+        if (shouldRunTests && (prevTestCommand || autoRunTests === true || completedWs?.rootPath)) {
+          await runWorkspaceTests({
+            cwd: testCwd,
+            command: prevTestCommand || null,
+            store: this.store,
+            runId,
+            taskId: primaryTask?.taskId ?? null,
+            workspaceId: completedWs?.id ?? null,
+            branch: completedWs?.branch ?? null,
+            headCommit: completedWs?.headCommit ?? null,
+          }).catch(() => null);
+        }
+
+        const settled = this.store.getRun(runId);
+        if (['CANCELLED', 'CANCELLING', 'APPROVAL_REJECTED'].includes(settled.status)) return;
+        if (!settled.tasks.every(t => t.state === 'SUCCEEDED')) return;
+
+        if (autoRequestMerge && settled.projectRoot && settled.workspaces.some(w => w.taskId && w.branch && w.status === 'COMPLETED')) {
+          await this.requestMerge(runId, { targetBranch });
+          return;
+        }
+
+        const nextDelivery = this.store.ensureDeliveryForRun(runId);
+        this.store.setRunStatus(runId, 'COMPLETED');
+        if (settled.conversationId) {
+          this.store.addMessage({
+            conversationId: settled.conversationId,
+            runId,
+            role: 'assistant',
+            content: `✓ 第 ${roundNo} 轮返工修复已完成，请核对新的交付摘要与证据并决定「验收通过」或「需要修改」。`,
+            metadata: {
+              kind: 'delivery_ready',
+              workId,
+              deliveryId: nextDelivery?.id ?? null,
+              roundNo,
+            },
+          });
+        }
+      } catch (err) {
+        try {
+          const run = this.store.getRun(runId);
+          if (run?.conversationId) {
+            this.store.addMessage({
+              conversationId: run.conversationId,
+              runId,
+              role: 'assistant',
+              content: `第 ${roundNo} 轮返工流程中断：${err?.message || '未知错误'}`,
+              metadata: { kind: 'rework_error', workId, roundNo },
+            });
+          }
+        } catch {}
+      } finally {
+        this.activeWorkflows.delete(runId);
+      }
+    })();
   }
 
   /**
@@ -595,8 +846,13 @@ export class Orchestrator {
     }
 
     const finalRun = this.store.getRun(runId);
-    if (finalRun.status === 'ACTIVE' && finalRun.tasks.length > 0 && finalRun.tasks.every(t => t.state === 'SUCCEEDED')) {
-      this.store.setRunStatus(runId, 'COMPLETED');
+    if ((finalRun.status === 'ACTIVE' || finalRun.status === 'COMPLETED') && finalRun.tasks.length > 0 && finalRun.tasks.every(t => t.state === 'SUCCEEDED')) {
+      if (!finalRun.delivery) {
+        this.store.ensureDeliveryForRun(runId);
+      }
+      if (finalRun.status !== 'COMPLETED') {
+        this.store.setRunStatus(runId, 'COMPLETED');
+      }
       return this.store.getRun(runId);
     }
     return finalRun;

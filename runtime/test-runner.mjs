@@ -130,80 +130,94 @@ export async function runWorkspaceTests({
   let exitCode = 0;
   let stdout = '';
   let stderr = '';
+  let artifact = null;
+  const activeTest = (store && runId && typeof store.beginTestRun === 'function')
+    ? store.beginTestRun({ runId, taskId, command: parsed.display, cwd })
+    : null;
 
   try {
-    const res = await execFileAsync(parsed.bin, parsed.args, {
-      cwd,
-      timeout: timeoutMs,
-      maxBuffer: 4 * 1024 * 1024,
-      shell: false,
-      env: allowlistedEnv(process.env, { CI: '1', FORCE_COLOR: '0' }),
-    });
-    ok = true;
-    exitCode = 0;
-    stdout = res.stdout ?? '';
-    stderr = res.stderr ?? '';
-  } catch (err) {
-    ok = false;
-    exitCode = typeof err?.code === 'number' ? err.code : 1;
-    stdout = err?.stdout ?? '';
-    stderr = err?.stderr ?? (err?.message || 'Test execution failed');
-  }
-
-  const durationMs = Date.now() - started;
-  const combined = redactText([stdout.trim(), stderr.trim()].filter(Boolean).join('\n--- stderr ---\n')).slice(-24000);
-
-  let artifact = null;
-  if (store && runId) {
-    let resolvedWorkspaceId = workspaceId;
-    let resolvedBranch = branch;
-    let resolvedHeadCommit = headCommit;
-    let matchedWs = null;
     try {
-      const run = store.getRun(runId);
-      const normCwd = path.resolve(cwd);
-      matchedWs = [...(run.workspaces || [])].reverse().find(w => w.rootPath && path.resolve(w.rootPath) === normCwd) || null;
-      if (matchedWs) {
-        if (!resolvedWorkspaceId) resolvedWorkspaceId = matchedWs.id ?? null;
-        if (!resolvedBranch) resolvedBranch = matchedWs.branch ?? null;
-        if (!resolvedHeadCommit) resolvedHeadCommit = matchedWs.headCommit ?? null;
-      }
-    } catch {}
-
-    if (!resolvedBranch || !resolvedHeadCommit) {
-      const gitMeta = await resolveGitMetaBestEffort(cwd);
-      if (!resolvedBranch) resolvedBranch = gitMeta.branch;
-      if (!resolvedHeadCommit) resolvedHeadCommit = gitMeta.headCommit;
+      const res = await execFileAsync(parsed.bin, parsed.args, {
+        cwd,
+        timeout: timeoutMs,
+        maxBuffer: 4 * 1024 * 1024,
+        shell: false,
+        env: allowlistedEnv(process.env, { CI: '1', FORCE_COLOR: '0' }),
+      });
+      ok = true;
+      exitCode = 0;
+      stdout = res.stdout ?? '';
+      stderr = res.stderr ?? '';
+    } catch (err) {
+      ok = false;
+      exitCode = typeof err?.code === 'number' ? err.code : 1;
+      stdout = err?.stdout ?? '';
+      stderr = err?.stderr ?? (err?.message || 'Test execution failed');
     }
 
-    const targetTaskId = taskId || matchedWs?.taskId || store.tasks(runId)[0]?.taskId || null;
-    if (targetTaskId) {
-      artifact = store.recordArtifact({
-        runId,
-        taskId: targetTaskId,
-        kind: 'test_output',
-        uri: cwd,
-        content: combined || (ok ? 'Tests passed (no output)' : 'Tests failed (no output)'),
-        metadata: {
-          command: parsed.display,
-          ok,
-          exitCode,
-          durationMs,
-          workspaceId: resolvedWorkspaceId ?? null,
-          branch: resolvedBranch ?? null,
-          headCommit: resolvedHeadCommit ?? null,
-        },
+    const durationMs = Date.now() - started;
+    const combined = redactText([stdout.trim(), stderr.trim()].filter(Boolean).join('\n--- stderr ---\n')).slice(-24000);
+
+    if (store && runId) {
+      let resolvedWorkspaceId = workspaceId;
+      let resolvedBranch = branch;
+      let resolvedHeadCommit = headCommit;
+      let matchedWs = null;
+      try {
+        const run = store.getRun(runId);
+        const normCwd = path.resolve(cwd);
+        matchedWs = [...(run.workspaces || [])].reverse().find(w => w.rootPath && path.resolve(w.rootPath) === normCwd) || null;
+        if (matchedWs) {
+          if (!resolvedWorkspaceId) resolvedWorkspaceId = matchedWs.id ?? null;
+          if (!resolvedBranch) resolvedBranch = matchedWs.branch ?? null;
+          if (!resolvedHeadCommit) resolvedHeadCommit = matchedWs.headCommit ?? null;
+        }
+      } catch {}
+
+      if (!resolvedBranch || !resolvedHeadCommit) {
+        const gitMeta = await resolveGitMetaBestEffort(cwd);
+        if (!resolvedBranch) resolvedBranch = gitMeta.branch;
+        if (!resolvedHeadCommit) resolvedHeadCommit = gitMeta.headCommit;
+      }
+
+      const targetTaskId = taskId || matchedWs?.taskId || store.tasks(runId)[0]?.taskId || null;
+      if (targetTaskId) {
+        artifact = store.recordArtifact({
+          runId,
+          taskId: targetTaskId,
+          kind: 'test_output',
+          uri: cwd,
+          content: combined || (ok ? 'Tests passed (no output)' : 'Tests failed (no output)'),
+          metadata: {
+            command: parsed.display,
+            ok,
+            exitCode,
+            durationMs,
+            workspaceId: resolvedWorkspaceId ?? null,
+            branch: resolvedBranch ?? null,
+            headCommit: resolvedHeadCommit ?? null,
+          },
+        });
+      }
+    }
+
+    return {
+      ok,
+      skipped: false,
+      exitCode,
+      durationMs,
+      command: parsed.display,
+      output: combined,
+      artifact,
+    };
+  } finally {
+    if (activeTest && typeof store?.endTestRun === 'function') {
+      store.endTestRun(runId, activeTest.id, {
+        ok,
+        exitCode,
+        artifactId: artifact?.id ?? null,
+        command: parsed.display,
       });
     }
   }
-
-  return {
-    ok,
-    skipped: false,
-    exitCode,
-    durationMs,
-    command: parsed.display,
-    output: combined,
-    artifact,
-  };
 }

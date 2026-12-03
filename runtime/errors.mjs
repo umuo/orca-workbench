@@ -41,7 +41,7 @@ export function formatUserError(error) {
   if (code === 'ACP_SUPERVISOR_INVALID_RESPONSE') return raw;
   if (raw.includes('ACP_AUTH_UNAVAILABLE')) return '所选本地 ACP CLI 账号未授权或额度不可用，请检查对应官方 CLI 登录态。';
   if (code === 'ACP_EXTERNAL_VOLUME_TIMEOUT' || raw.includes('ACP_EXTERNAL_VOLUME_TIMEOUT')) {
-    return '启动位于外置磁盘（/Volumes/*）的本地 ACP CLI 超时：请在 macOS 系统弹窗中点击「允许」，或前往「系统设置 → 隐私与安全性 → 文件与文件夹 → Super Agent」开启「外置宗卷」权限后重试。';
+    return '启动位于外置磁盘（/Volumes/*）的本地 ACP CLI 超时：请在 macOS 系统弹窗中点击「允许」，或前往「系统设置 → 隐私与安全性 → 文件与文件夹 → Orca」开启「外置宗卷」权限后重试。';
   }
 
   if (/\b401\b|unauthorized|invalid.*api.?key|authentication/i.test(raw)) {

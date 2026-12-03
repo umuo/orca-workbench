@@ -195,7 +195,7 @@ test('Per-conversation queue persists across SQLite restart, supports CRUD/reord
         runId: null,
         turnId: 't1',
         targetAgentId: 'super-agent',
-        targetAgentName: '协调 Agent (Super Agent)',
+        targetAgentName: '协调 Agent (Orca)',
         driverKind: 'mastra-coordinator',
         supportsLiveDelivery: true,
         content: '先检查缓存',
@@ -248,7 +248,7 @@ test('TurnQueueCoordinator consumes strictly 1 message at a time, never guesses 
     },
     resolveCoordinatorMeta: () => ({
       agentId: 'super-agent',
-      agentName: '协调 Agent (Super Agent)',
+      agentName: '协调 Agent (Orca)',
       driverKind: 'mastra-coordinator',
       supportsLiveDelivery: true,
     }),
@@ -430,7 +430,7 @@ test('Real Mastra AgentController live steering delivers immediately once and ne
     store,
     resolveCoordinatorMeta: () => ({
       agentId: 'super-agent',
-      agentName: '协调 Agent (Super Agent)',
+      agentName: '协调 Agent (Orca)',
       driverKind: 'mastra-coordinator',
       supportsLiveDelivery: true,
     }),
@@ -480,7 +480,7 @@ test('Real Mastra AgentController live steering delivers immediately once and ne
     assert.equal(exec.isBusy, true);
     assert.equal(exec.steering.supportsLiveDelivery, true);
     assert.equal(exec.steering.deliveryMode, 'live');
-    assert.equal(exec.steering.targetAgentName, '协调 Agent (Super Agent)');
+    assert.equal(exec.steering.targetAgentName, '协调 Agent (Orca)');
 
     // Queue a follow-up item and send live steer while request #1 is open
     store.enqueueMessage({ conversationId: convId, content: '补文档' });
@@ -492,7 +492,7 @@ test('Real Mastra AgentController live steering delivers immediately once and ne
     });
     assert.equal(steerRes.ok, true);
     assert.equal(steerRes.steer.deliveryStatus, 'delivered_live');
-    assert.equal(steerRes.steer.targetAgentName, '协调 Agent (Super Agent)');
+    assert.equal(steerRes.steer.targetAgentName, '协调 Agent (Orca)');
 
     await firstAbortedPromise;
     const turnOut = await turnPromise;
@@ -624,7 +624,7 @@ test('Regression 1: Live driver rejection preserves text, restores original queu
     store,
     resolveCoordinatorMeta: () => ({
       agentId: 'super-agent',
-      agentName: '协调 Agent (Super Agent)',
+      agentName: '协调 Agent (Orca)',
       driverKind: 'mastra-coordinator',
       supportsLiveDelivery: true,
     }),
@@ -644,7 +644,7 @@ test('Regression 1: Live driver rejection preserves text, restores original queu
     tPromote.registerLiveSession({
       driverKind: 'mastra-coordinator',
       targetAgentId: 'super-agent',
-      targetAgentName: '协调 Agent (Super Agent)',
+      targetAgentName: '协调 Agent (Orca)',
       supportsLiveDelivery: true,
       steerFn: async () => {
         if (rejectLive) {
@@ -715,7 +715,7 @@ test('Regression 1: Live driver rejection preserves text, restores original queu
     tDirect.registerLiveSession({
       driverKind: 'mastra-coordinator',
       targetAgentId: 'super-agent',
-      targetAgentName: '协调 Agent (Super Agent)',
+      targetAgentName: '协调 Agent (Orca)',
       supportsLiveDelivery: true,
       steerFn: async () => ({ ok: false, accepted: false, reason: '当前步骤禁止注入' }),
     });
@@ -864,7 +864,7 @@ test('Regression 3: Unknown delivery outcome on connection drop (live, checkpoin
     store,
     resolveCoordinatorMeta: () => ({
       agentId: 'super-agent',
-      agentName: '协调 Agent (Super Agent)',
+      agentName: '协调 Agent (Orca)',
       driverKind: 'mastra-coordinator',
       supportsLiveDelivery: false,
     }),
@@ -889,7 +889,7 @@ test('Regression 3: Unknown delivery outcome on connection drop (live, checkpoin
     activeA.registerLiveSession({
       driverKind: 'mastra-coordinator',
       targetAgentId: 'super-agent',
-      targetAgentName: '协调 Agent (Super Agent)',
+      targetAgentName: '协调 Agent (Orca)',
       supportsLiveDelivery: true,
       steerFn: async () => {
         const netErr = new Error('socket hang up');
@@ -1000,6 +1000,155 @@ test('Regression 3: Unknown delivery outcome on connection drop (live, checkpoin
     } finally {
       reopened.db.close();
     }
+  } finally {
+    turnQueue.destroy();
+    cleanup();
+  }
+});
+
+test('Regression: STEER_TARGET_CHANGED blocks stale handoff target and preserves draft/queue, and agy_codex_accept checkpoint steer stays 待投递 until injected', async () => {
+  const { store, cleanup } = makeTempStore();
+  const convId = randomUUID();
+  store.upsertConversation({ id: convId, title: '切换目标引导保护', workflowMode: 'agy_codex_accept' });
+  const reqId = randomUUID();
+  store.reserve(reqId, convId, '边界修复任务', ['antigravity', 'codex']);
+  const [execTask] = store.record(
+    '边界修复任务',
+    [{ id: 't1', agentId: 'antigravity', roleId: 'executor', roleName: '反重力开发', kind: 'execute', mode: 'workspace-write', objective: '修复边界条件', acceptance: 'ok', dependsOn: [] }],
+    reqId,
+    { conversation: convId, workId: reqId, workflowMode: 'agy_codex_accept', roundNo: 1 },
+  );
+  store.createWorkflowSession({
+    workId: reqId,
+    conversationId: convId,
+    originalGoal: '边界修复任务',
+    currentRunId: execTask.runId,
+    currentRoundNo: 1,
+    phase: 'developing',
+    ownerRole: 'executor',
+    ownerLabel: '反重力',
+    nextStep: '反重力开发中',
+  });
+  store.db.prepare("UPDATE sa_tasks SET state='RUNNING' WHERE id=?").run(execTask.taskId);
+
+  const turnQueue = new TurnQueueCoordinator({
+    store,
+    resolveCoordinatorMeta: () => ({
+      agentId: 'super-agent',
+      agentName: '协调 Agent (Orca)',
+      driverKind: 'mastra-coordinator',
+      supportsLiveDelivery: false,
+    }),
+  });
+
+  try {
+    const codingExec = turnQueue.getExecutionState(convId);
+    assert.equal(codingExec.steering.targetAmbiguous, true);
+    assert.equal(codingExec.steering.targetAgentId, 'antigravity');
+    assert.equal(codingExec.steering.targetPhase, 'developing');
+    assert.match(codingExec.steering.targetSummary, /发给 反重力 · 第 1 轮/);
+
+    // 1. Steer while Antigravity is running -> queued_for_checkpoint (not immediately applied!)
+    const steerAgy = await turnQueue.steerConversation({
+      conversationId: convId,
+      content: '反重力注意空数组返回',
+      expectedRunId: codingExec.activeRunId,
+      expectedTurnId: codingExec.activeTurnId,
+      expectedTargetKey: codingExec.steering.targetExecutorKey,
+      expectedAgentId: 'antigravity',
+      expectedPhase: 'developing',
+      expectedTargetLabel: '反重力',
+    });
+    assert.equal(steerAgy.ok, true);
+    assert.equal(steerAgy.steer.deliveryStatus, 'queued_for_checkpoint');
+    assert.equal(steerAgy.steer.deliveredAt, null);
+    assert.equal(steerAgy.steer.appliedAt, null);
+
+    // Also enqueue one queued item before target transitions to Codex
+    const queued = store.enqueueMessage({
+      conversationId: convId,
+      runId: execTask.runId,
+      content: '不要误发给 Codex 的引导',
+      workflowMode: 'agy_codex_accept',
+    });
+
+    // 2. Handoff transitions to Codex verifier (verifying stage)
+    store.db.prepare("UPDATE sa_tasks SET state='SUCCEEDED' WHERE id=?").run(execTask.taskId);
+    const [verifyTask] = store.record(
+      '边界修复任务',
+      [{ id: 'tv1', agentId: 'codex', roleId: 'verifier', roleName: 'Codex 验收', kind: 'verify', mode: 'read-only', objective: '独立验收', acceptance: 'ok', dependsOn: [] }],
+      reqId,
+      { conversation: convId, workId: reqId, workflowMode: 'agy_codex_accept', roundNo: 1 },
+    );
+    store.updateWorkflowSession(reqId, {
+      currentRunId: verifyTask.runId,
+      currentRoundNo: 1,
+      phase: 'verifying',
+      ownerRole: 'verifier',
+      ownerLabel: 'Codex',
+      nextStep: 'Codex 第 1 轮独立验收中',
+    });
+    store.db.prepare("UPDATE sa_tasks SET state='RUNNING' WHERE id=?").run(verifyTask.taskId);
+
+    const verifyingExec = turnQueue.getExecutionState(convId);
+    assert.equal(verifyingExec.steering.targetAgentId, 'codex');
+    assert.equal(verifyingExec.steering.targetPhase, 'verifying');
+    assert.match(verifyingExec.steering.targetSummary, /发给 Codex · 第 1 轮验收/);
+
+    // 3. Stale direct steer targeting Antigravity must return STEER_TARGET_CHANGED & NOT deliver to Codex
+    const staleDirect = await turnQueue.steerConversation({
+      conversationId: convId,
+      content: '原本给反重力的提示',
+      expectedRunId: codingExec.activeRunId,
+      expectedTurnId: codingExec.activeTurnId,
+      expectedTargetKey: codingExec.steering.targetExecutorKey,
+      expectedAgentId: 'antigravity',
+      expectedPhase: 'developing',
+      expectedTargetLabel: '反重力',
+    });
+    assert.equal(staleDirect.ok, false);
+    assert.equal(staleDirect.code, 'STEER_TARGET_CHANGED');
+    assert.equal(staleDirect.originalText, '原本给反重力的提示');
+    assert.equal(staleDirect.currentTargetName, 'Codex');
+
+    // 4. Stale promoteQueuedToSteer targeting Antigravity must also restore queue item & reject
+    const stalePromote = await turnQueue.promoteQueuedToSteer({
+      conversationId: convId,
+      itemId: queued.item.id,
+      expectedRunId: codingExec.activeRunId,
+      expectedTurnId: codingExec.activeTurnId,
+      expectedTargetKey: codingExec.steering.targetExecutorKey,
+      expectedAgentId: 'antigravity',
+      expectedPhase: 'developing',
+      expectedTargetLabel: '反重力',
+    });
+    assert.equal(stalePromote.ok, false);
+    assert.equal(stalePromote.code, 'STEER_TARGET_CHANGED');
+    assert.equal(stalePromote.restoredToQueue, true);
+    assert.equal(store.getQueueState(convId).items.length, 1);
+
+    // 5. Mark checkpoint steers applied strictly per target agent (Codex injection does NOT mark Antigravity's steer!)
+    store.markCheckpointSteersAppliedForWorkflow({
+      conversationId: convId,
+      workId: reqId,
+      roundNo: 1,
+      stage: 'verifying',
+      targetAgentId: 'codex',
+      targetAgentName: 'Codex',
+    });
+    assert.equal(store.listSteers(convId).find(s => s.id === steerAgy.steer.id)?.deliveryStatus, 'queued_for_checkpoint');
+
+    store.markCheckpointSteersAppliedForWorkflow({
+      conversationId: convId,
+      workId: reqId,
+      roundNo: 2,
+      stage: 'reworking',
+      targetAgentId: 'antigravity',
+      targetAgentName: '反重力',
+    });
+    const appliedRec = store.listSteers(convId).find(s => s.id === steerAgy.steer.id);
+    assert.equal(appliedRec?.deliveryStatus, 'applied');
+    assert.ok(appliedRec?.appliedAt);
   } finally {
     turnQueue.destroy();
     cleanup();

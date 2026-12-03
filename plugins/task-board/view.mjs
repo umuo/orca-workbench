@@ -33,7 +33,8 @@ export async function mount(container, hostApi) {
   let pendingRefresh = false;
   let destroyed = false;
 
-  const cardNodesByTaskId = new Map();
+  const cardNodesByKey = new Map();
+  const expandedWorkIds = new Set();
   const columnNodes = new Map();
   const swimlaneNodesByConvId = new Map();
 
@@ -148,13 +149,246 @@ export async function mount(container, hostApi) {
   root.append(header, body);
   container.replaceChildren(root);
 
+  function roundStatusMeta(round) {
+    const h = round?.handoff;
+    if (h?.verdict === 'changes_requested') return { text: 'Codex: 需要修改', tone: 'warn' };
+    if (h?.verdict === 'blocked') return { text: 'Codex: 验收受阻', tone: 'danger' };
+    if (h?.verdict === 'passed') {
+      return round?.delivery?.acceptanceStatus === 'accepted'
+        ? { text: '已验收通过', tone: 'success' }
+        : { text: 'Codex: 通过', tone: 'success' };
+    }
+    const d = round?.delivery;
+    const tasks = round?.tasks || [];
+    if (round?.pendingApproval) return { text: 'Git 合并审批中', tone: 'warn' };
+    if (tasks.some(t => t.state === 'FAILED' || t.state === 'INTERRUPTED')) return { text: '失败 / 中断', tone: 'danger' };
+    if ((round?.activeTests?.length || 0) > 0 || tasks.some(t => ['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED'].includes(t.state))) {
+      return { text: '执行中', tone: 'info' };
+    }
+    if (d?.acceptanceStatus === 'changes_requested') return { text: '需要修改', tone: 'warn' };
+    if (d?.acceptanceStatus === 'accepted') return { text: '已验收通过', tone: 'success' };
+    if (d?.acceptanceStatus === 'pending') return { text: '待人工验收', tone: 'warn' };
+    if (tasks.some(t => ['READY', 'BLOCKED', 'CREATED'].includes(t.state))) return { text: '待执行', tone: 'neutral' };
+    return { text: round?.status === 'CANCELLED' ? '已取消' : '已完成', tone: 'neutral' };
+  }
+
+  function syncWaitingList(listEl, waitingItems) {
+    const items = Array.isArray(waitingItems) ? waitingItems : [];
+    const sig = JSON.stringify(items.map(i => [i.kind, i.id || i.taskId || '', i.label]));
+    if (listEl.dataset.sig === sig) return;
+    listEl.dataset.sig = sig;
+    if (!items.length) {
+      listEl.classList.add('hidden');
+      if (listEl.childNodes.length) listEl.replaceChildren();
+      return;
+    }
+    listEl.classList.remove('hidden');
+    const nodes = items.slice(0, 4).map(item => {
+      const row = document.createElement('div');
+      row.className = `tb-waiting-item kind-${item.kind || 'task'}`;
+      const tag = document.createElement('span');
+      tag.className = 'tb-waiting-tag';
+      tag.textContent = item.kind === 'test' ? '测试等待' : (item.kind === 'approval' ? '审批等待' : '子任务');
+      const txt = document.createElement('span');
+      txt.className = 'tb-waiting-text';
+      txt.textContent = item.label || '';
+      row.append(tag, txt);
+      return row;
+    });
+    if (items.length > 4) {
+      const more = document.createElement('div');
+      more.className = 'tb-waiting-more';
+      more.textContent = `另有 ${items.length - 4} 项等待中…`;
+      nodes.push(more);
+    }
+    listEl.replaceChildren(...nodes);
+  }
+
+  function syncRoundsSection(card, cardModel) {
+    const section = card._roundsSection;
+    const toggleBtn = card._roundsToggleEl;
+    const drawer = card._roundsDrawerEl;
+    const rounds = Array.isArray(cardModel.rounds) ? cardModel.rounds : [];
+    if (!cardModel.isWorkCard || !rounds.length) {
+      section.classList.add('hidden');
+      drawer.classList.add('hidden');
+      return;
+    }
+
+    section.classList.remove('hidden');
+    const isExpanded = expandedWorkIds.has(cardModel.workId);
+    const sig = JSON.stringify([
+      isExpanded,
+      cardModel.workId,
+      cardModel.conversationId || '',
+      rounds.map(r => [
+        r.runId,
+        r.roundNo,
+        r.status,
+        r.commitSha || '',
+        r.handoff?.verdict || '',
+        r.handoff?.candidateCommit || '',
+        r.delivery?.id || '',
+        r.delivery?.acceptanceStatus || '',
+        r.delivery?.acceptanceFeedback || '',
+        r.delivery?.mergeApproval?.decision || '',
+        r.activeTests?.length || 0,
+      ]),
+    ]);
+    if (section.dataset.sig === sig) return;
+    section.dataset.sig = sig;
+
+    toggleBtn.setAttribute('aria-expanded', String(isExpanded));
+    setTextIfChanged(
+      toggleBtn,
+      `历史轮次 (${rounds.length})${isExpanded ? ' ▴' : ' ▾'}`,
+    );
+
+    drawer.classList.toggle('hidden', !isExpanded);
+    if (!isExpanded) {
+      if (drawer.childNodes.length) drawer.replaceChildren();
+      return;
+    }
+
+    const roundNodes = rounds.map(round => {
+      const item = document.createElement('div');
+      item.className = 'tb-round-item';
+      item.dataset.roundNo = String(round.roundNo);
+      item.dataset.runId = round.runId;
+
+      const rHead = document.createElement('div');
+      rHead.className = 'tb-round-head';
+      const rNum = document.createElement('span');
+      rNum.className = 'tb-round-num';
+      rNum.textContent = `第 ${round.roundNo} 轮`;
+      const st = roundStatusMeta(round);
+      const rBadge = document.createElement('span');
+      rBadge.className = `tb-badge tb-round-badge ${st.tone}`;
+      rBadge.textContent = st.text;
+      rHead.append(rNum, rBadge);
+
+      const commitSha = round.delivery?.commitSha || round.commitSha || null;
+      if (commitSha) {
+        const shaEl = document.createElement('code');
+        shaEl.className = 'tb-round-sha';
+        shaEl.textContent = commitSha.slice(0, 8);
+        rHead.append(shaEl);
+      }
+      if (round.delivery?.mergeApproval?.decision === 'approved') {
+        const mergeTag = document.createElement('span');
+        mergeTag.className = 'tb-round-merge-tag';
+        mergeTag.textContent = `已合并到 ${round.delivery.mergeApproval.targetBranch || 'main'}`;
+        rHead.append(mergeTag);
+      }
+      item.append(rHead);
+
+      if (round.delivery?.acceptanceFeedback) {
+        const fb = document.createElement('div');
+        fb.className = 'tb-round-feedback';
+        fb.textContent = `${round.delivery.acceptanceStatus === 'changes_requested' ? '修改意见' : '验收说明'}：${round.delivery.acceptanceFeedback}`;
+        item.append(fb);
+      } else if (round.delivery?.summary) {
+        const sumEl = document.createElement('div');
+        sumEl.className = 'tb-round-meta';
+        sumEl.textContent = round.delivery.summary;
+        item.append(sumEl);
+      }
+
+      const rActions = document.createElement('div');
+      rActions.className = 'tb-round-actions';
+      if (round.delivery) {
+        const evBtn = document.createElement('button');
+        evBtn.type = 'button';
+        evBtn.className = 'tb-round-btn primary';
+        evBtn.dataset.action = 'open-round-evidence';
+        evBtn.dataset.roundNo = String(round.roundNo);
+        evBtn.dataset.deliveryId = round.delivery.id;
+        evBtn.textContent = '查看证据 →';
+        evBtn.onclick = e => {
+          e.stopPropagation();
+          if (typeof hostApi.navigateToDelivery === 'function') {
+            void hostApi.navigateToDelivery({
+              conversationId: cardModel.conversationId,
+              runId: round.runId,
+              deliveryId: round.delivery.id,
+              evidenceTab: 'diff',
+            });
+          } else {
+            void hostApi.navigateToTask({
+              conversationId: cardModel.conversationId,
+              runId: round.runId,
+              taskId: round.primaryTaskId,
+            });
+          }
+        };
+        rActions.append(evBtn);
+      }
+      if (round.primaryTaskId) {
+        const taskBtn = document.createElement('button');
+        taskBtn.type = 'button';
+        taskBtn.className = 'tb-round-btn';
+        taskBtn.dataset.action = 'open-round-task';
+        taskBtn.dataset.roundNo = String(round.roundNo);
+        taskBtn.textContent = '查看任务';
+        taskBtn.onclick = e => {
+          e.stopPropagation();
+          void hostApi.navigateToTask({
+            conversationId: cardModel.conversationId,
+            runId: round.runId,
+            taskId: round.primaryTaskId,
+          });
+        };
+        rActions.append(taskBtn);
+      }
+      if (rActions.childNodes.length > 0) {
+        item.append(rActions);
+      }
+      return item;
+    });
+    drawer.replaceChildren(...roundNodes);
+  }
+
+  function triggerCardPrimaryNavigation(cardModel) {
+    if (!cardModel) return;
+    if (cardModel.openHandoff && typeof hostApi.navigateToDelivery === 'function') {
+      void hostApi.navigateToDelivery({
+        conversationId: cardModel.conversationId,
+        runId: cardModel.runId,
+        deliveryId: cardModel.latestDeliveryId || null,
+        openHandoff: true,
+        targetRoundNo: cardModel.targetRoundNo || cardModel.latestRoundNo || null,
+      });
+    } else if (cardModel.isHumanApproval) {
+      void hostApi.navigateToApproval({
+        conversationId: cardModel.conversationId,
+        runId: cardModel.runId,
+        taskId: cardModel.taskId,
+        approvalId: cardModel.pendingApprovalId,
+      });
+    } else if ((cardModel.isHumanAcceptance || (cardModel.isWorkCard && cardModel.latestDeliveryId)) && typeof hostApi.navigateToDelivery === 'function') {
+      void hostApi.navigateToDelivery({
+        conversationId: cardModel.conversationId,
+        runId: cardModel.runId,
+        deliveryId: cardModel.latestDeliveryId,
+        targetRoundNo: cardModel.targetRoundNo || cardModel.latestRoundNo || null,
+      });
+    } else {
+      void hostApi.navigateToTask({
+        conversationId: cardModel.conversationId,
+        runId: cardModel.runId,
+        taskId: cardModel.taskId,
+      });
+    }
+  }
+
   function getOrCreateCardNode(cardModel) {
-    let card = cardNodesByTaskId.get(cardModel.taskId);
+    const cacheKey = cardModel.cardKey || cardModel.taskId;
+    let card = cardNodesByKey.get(cacheKey);
     if (!card) {
-      card = document.createElement('button');
-      card.type = 'button';
+      card = document.createElement('div');
       card.className = 'tb-card';
-      card.dataset.taskId = cardModel.taskId;
+      card.setAttribute('role', 'button');
+      card.tabIndex = 0;
 
       const topRow = document.createElement('div');
       topRow.className = 'tb-card-top';
@@ -190,63 +424,135 @@ export async function mount(container, hostApi) {
 
       meta.append(actorLine, actionLine);
 
+      const waitingList = document.createElement('div');
+      waitingList.className = 'tb-waiting-list hidden';
+
+      const roundsSection = document.createElement('div');
+      roundsSection.className = 'tb-rounds-section hidden';
+      const roundsToggle = document.createElement('button');
+      roundsToggle.type = 'button';
+      roundsToggle.className = 'tb-rounds-toggle';
+      roundsToggle.dataset.action = 'toggle-rounds';
+      const roundsDrawer = document.createElement('div');
+      roundsDrawer.className = 'tb-rounds-drawer hidden';
+      roundsSection.append(roundsToggle, roundsDrawer);
+
+      roundsToggle.onclick = e => {
+        e.stopPropagation();
+        const m = card._cardModel;
+        if (!m?.workId) return;
+        if (expandedWorkIds.has(m.workId)) expandedWorkIds.delete(m.workId);
+        else expandedWorkIds.add(m.workId);
+        syncRoundsSection(card, m);
+      };
+
       const foot = document.createElement('div');
       foot.className = 'tb-card-foot';
       const jumpHint = document.createElement('span');
       jumpHint.className = 'tb-card-jump';
-      foot.append(jumpHint);
+      const ctaBtn = document.createElement('button');
+      ctaBtn.type = 'button';
+      ctaBtn.className = 'tb-card-cta-btn hidden';
+      ctaBtn.dataset.action = 'card-primary-cta';
+      ctaBtn.onclick = e => {
+        e.stopPropagation();
+        triggerCardPrimaryNavigation(card._cardModel);
+      };
+      foot.append(ctaBtn, jumpHint);
 
-      card.append(topRow, obj, meta, foot);
+      card.append(topRow, obj, meta, waitingList, roundsSection, foot);
       card._badgeEl = badge;
       card._convEl = convTag;
       card._objEl = obj;
+      card._actorLabelEl = actorLbl;
       card._actorEl = actorVal;
+      card._actionLineEl = actionLine;
+      card._actionLabelEl = actionLbl;
       card._actionEl = actionVal;
+      card._waitingListEl = waitingList;
+      card._roundsSection = roundsSection;
+      card._roundsToggleEl = roundsToggle;
+      card._roundsDrawerEl = roundsDrawer;
+      card._ctaBtn = ctaBtn;
       card._jumpEl = jumpHint;
 
-      card.onclick = () => {
-        const m = card._cardModel;
-        if (!m) return;
-        if (m.isHumanApproval) {
-          void hostApi.navigateToApproval({
-            conversationId: m.conversationId,
-            runId: m.runId,
-            taskId: m.taskId,
-            approvalId: m.pendingApprovalId,
-          });
-        } else {
-          void hostApi.navigateToTask({
-            conversationId: m.conversationId,
-            runId: m.runId,
-            taskId: m.taskId,
-          });
+      card.onclick = e => {
+        if (e.target.closest('button')) return;
+        triggerCardPrimaryNavigation(card._cardModel);
+      };
+      card.onkeydown = e => {
+        if (e.target !== card) return;
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          triggerCardPrimaryNavigation(card._cardModel);
         }
       };
 
-      cardNodesByTaskId.set(cardModel.taskId, card);
+      cardNodesByKey.set(cacheKey, card);
     }
 
+    const prevColumn = card.dataset.column || '';
+    const movedColumn = Boolean(prevColumn && prevColumn !== cardModel.column);
+
     card._cardModel = cardModel;
+    card.dataset.cardKey = cacheKey;
+    card.dataset.taskId = cardModel.taskId || '';
+    card.dataset.workId = cardModel.workId || '';
+    card.dataset.roundCount = String(cardModel.roundCount || 1);
     card.dataset.conversationId = cardModel.conversationId || '';
     card.dataset.runId = cardModel.runId || '';
     card.dataset.historicalRun = cardModel.isLatestRun ? 'false' : 'true';
     card.dataset.column = cardModel.column;
-    card.dataset.state = cardModel.state;
+    card.dataset.state = cardModel.state || '';
     card.dataset.approval = cardModel.isHumanApproval ? 'human' : (cardModel.isAgentReview ? 'agent-review' : '');
+    card.dataset.acceptance = cardModel.isHumanAcceptance ? 'pending' : (cardModel.acceptanceStatus || '');
 
     setClassIfChanged(
       card,
-      `tb-card tone-${cardModel.badgeTone || 'neutral'}${cardModel.isHumanApproval ? ' is-human-approval' : ''}${cardModel.isFailure ? ' is-failure' : ''}`,
+      `tb-card tone-${cardModel.badgeTone || 'neutral'}${cardModel.isHumanApproval ? ' is-human-approval' : ''}${cardModel.isHumanAcceptance ? ' is-human-acceptance' : ''}${cardModel.isFailure ? ' is-failure' : ''}`,
     );
-    setClassIfChanged(card._badgeEl, `tb-badge ${cardModel.badgeTone || 'neutral'}`);
-    setTextIfChanged(card._badgeEl, cardModel.badgeText);
+    if (movedColumn && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      card.classList.remove('tb-card-moved');
+      void card.offsetWidth;
+      card.classList.add('tb-card-moved');
+      clearTimeout(card._moveTimer);
+      card._moveTimer = setTimeout(() => card.classList.remove('tb-card-moved'), 450);
+    }
+
+    const badgeText = cardModel.badgeText || '';
+    setClassIfChanged(card._badgeEl, `tb-badge ${cardModel.badgeTone || 'neutral'}${badgeText ? '' : ' hidden'}`);
+    setTextIfChanged(card._badgeEl, badgeText);
     setTextIfChanged(card._convEl, cardModel.conversationTitle);
     setTextIfChanged(card._objEl, cardModel.objectiveText);
+    const isWf = cardModel.workflowMode === 'agy_codex_accept';
+    setTextIfChanged(card._actorLabelEl, isWf ? '当前责任方' : '执行者');
     setTextIfChanged(card._actorEl, cardModel.actorText);
-    setTextIfChanged(card._actionEl, cardModel.actionText);
+
+    const actionText = String(cardModel.actionText || '').trim();
+    const isRunningCol = cardModel.column === 'running';
+    if (card._actionLineEl) {
+      card._actionLineEl.classList.toggle('hidden', !actionText);
+    }
+    card._actionLabelEl.classList.toggle('hidden', isRunningCol);
+    setTextIfChanged(card._actionLabelEl, isWf ? '下一步' : '当前动作');
+    setTextIfChanged(card._actionEl, actionText);
+    syncWaitingList(card._waitingListEl, cardModel.waitingItems);
+    syncRoundsSection(card, cardModel);
+
+    const showAttentionCta = Boolean(cardModel.column === 'attention' && cardModel.primaryActionLabel);
+    if (card._ctaBtn) {
+      card._ctaBtn.classList.toggle('hidden', !showAttentionCta);
+      setTextIfChanged(card._ctaBtn, showAttentionCta ? cardModel.primaryActionLabel : '');
+    }
+
     const jumpText = cardModel.isHumanApproval
       ? (cardModel.isLatestRun ? '进入审批 →' : '进入该轮审批 →')
-      : (cardModel.isLatestRun ? '定位原任务 →' : '查看该轮任务 →');
+      : cardModel.isHumanAcceptance
+        ? '进入验收 →'
+        : (cardModel.isWorkCard && cardModel.latestDeliveryId)
+          ? '查看交付摘要 →'
+          : (cardModel.isLatestRun ? '定位原任务 →' : '查看该轮任务 →');
+    card._jumpEl.classList.toggle('hidden', showAttentionCta);
     setTextIfChanged(card._jumpEl, jumpText);
     return card;
   }
@@ -323,14 +629,14 @@ export async function mount(container, hostApi) {
     setTextIfChanged(subline, `${scopeSummary} · 共 ${model.totalCount} 项任务`);
 
     // Remove card nodes no longer present in the rendered view
-    const liveTaskIds = new Set();
+    const liveCardKeys = new Set();
     for (const colDef of BOARD_COLUMNS) {
-      for (const c of model.columns[colDef.id]) liveTaskIds.add(c.taskId);
+      for (const c of model.columns[colDef.id]) liveCardKeys.add(c.cardKey || c.taskId);
     }
-    for (const [tid, node] of cardNodesByTaskId.entries()) {
-      if (!liveTaskIds.has(tid)) {
+    for (const [k, node] of cardNodesByKey.entries()) {
+      if (!liveCardKeys.has(k)) {
         node.remove();
-        cardNodesByTaskId.delete(tid);
+        cardNodesByKey.delete(k);
       }
     }
 
@@ -448,6 +754,11 @@ export async function mount(container, hostApi) {
       'task.updated',
       'approval.requested',
       'approval.resolved',
+      'delivery.updated',
+      'workflow.updated',
+      'handoff.updated',
+      'test.started',
+      'test.finished',
       'run.updated',
       'conversation.updated',
       'conversation.deleted',
@@ -472,7 +783,8 @@ export async function mount(container, hostApi) {
       clearTimeout(refreshTimer);
       refreshTimer = null;
       try { unsubscribe(); } catch {}
-      cardNodesByTaskId.clear();
+      cardNodesByKey.clear();
+      expandedWorkIds.clear();
       columnNodes.clear();
       swimlaneNodesByConvId.clear();
       container.replaceChildren();

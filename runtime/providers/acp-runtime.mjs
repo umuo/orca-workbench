@@ -86,6 +86,36 @@ export async function applyAcpSessionModel(connection, sessionId, modelId) {
 }
 
 /**
+ * Apply a chosen ACP session mode (e.g., `auto`, `workspace-write`, `read-only`),
+ * falling back cleanly across `session/set_mode` and `session/set_config_option`.
+ */
+export async function applyAcpSessionMode(connection, sessionId, modeId) {
+  if (!connection || !sessionId || !modeId || typeof modeId !== 'string') return false;
+  const cleanMode = modeId.trim();
+  if (!cleanMode) return false;
+  if (typeof connection.setSessionMode === 'function') {
+    try {
+      await connection.setSessionMode({
+        sessionId,
+        modeId: cleanMode,
+      });
+      return true;
+    } catch {}
+  }
+  if (typeof connection.setSessionConfigOption === 'function') {
+    try {
+      await connection.setSessionConfigOption({
+        sessionId,
+        configId: 'mode',
+        value: cleanMode,
+      });
+      return true;
+    } catch {}
+  }
+  return false;
+}
+
+/**
  * Apply model + arbitrary ACP configOptions (reasoning_effort, fast-mode, collaboration_mode, etc.)
  * on a live ACP session cleanly, ignoring unsupported options gracefully.
  */

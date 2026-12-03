@@ -17,7 +17,7 @@ export function resolveApprovalEvidence(approval, { artifacts = [], workspaces =
   const sourceCommits = new Set(Array.isArray(payload.sourceCommits) ? payload.sourceCommits.filter(Boolean) : []);
   const sourceTaskIds = new Set(Array.isArray(payload.sourceTaskIds) ? payload.sourceTaskIds.filter(Boolean) : []);
 
-  const reversedWs = [...workspaces].reverse();
+  const reversedWs = [...workspaces].filter(w => !String(w.status || '').startsWith('VERIFICATION')).reverse();
   const matchingWs = reversedWs.find(w => {
     if (targetBranch && w.branch && w.branch !== targetBranch) return false;
     if (targetCommit && w.headCommit !== targetCommit) return false;
@@ -157,7 +157,26 @@ export function resolveApprovalEvidence(approval, { artifacts = [], workspaces =
     artifacts.filter(a => DIFF_KINDS.has(a.kind)).map(a => a.id),
   );
 
+  const verificationByTaskId = new Map();
+  for (const a of artifacts) {
+    if (a.kind === 'independent_verification' && a.taskId) {
+      verificationByTaskId.set(a.taskId, a);
+    }
+  }
+
   const matchesScopedReview = t => {
+    if (t.kind === 'verify') {
+      if (explicitArtifactInvalid) return false;
+      const verArt = verificationByTaskId.get(t.taskId);
+      const verCommit = verArt?.metadata?.candidateCommit || verArt?.metadata?.checkedOutCommit || null;
+      if (verCommit && sourceCommits.size > 0) {
+        return sourceCommits.has(verCommit) || verCommit === effectiveCommit;
+      }
+      if (verCommit && effectiveCommit) {
+        return verCommit === effectiveCommit;
+      }
+      return Boolean(verArt);
+    }
     if (t.kind !== 'review') return false;
     if (explicitArtifactInvalid) return false;
 
@@ -210,7 +229,7 @@ export function resolveApprovalEvidence(approval, { artifacts = [], workspaces =
         taskId: reviewTask.taskId,
         state: reviewTask.state,
         acceptanceState: reviewTask.acceptanceState || 'pending',
-        roleName: reviewTask.roleName || '审查官',
+        roleName: reviewTask.roleName || (reviewTask.kind === 'verify' ? 'Codex 独立验收' : '审查官'),
         agent: reviewTask.agent || reviewTask.agentId || '',
         planKey: reviewTask.planKey || reviewTask.id || '',
         result: reviewTask.result || '',
@@ -248,6 +267,162 @@ export function resolveApprovalEvidence(approval, { artifacts = [], workspaces =
     diff,
     test,
     review,
+    sig,
+  };
+}
+
+/**
+ * Resolves immutable evidence for a single engineering delivery round (`sa_deliveries` row),
+ * strictly scoped to that round's own `run` data (`artifacts`, `workspaces`, `tasks`, `approvals`)
+ * so Round N and Round N+1 evidence never cross-bleed.
+ */
+export function resolveDeliveryEvidence(delivery, { artifacts = [], workspaces = [], tasks = [], approvals = [] } = {}) {
+  const targetBranch = delivery?.branch || null;
+  const targetCommit = delivery?.commitSha || null;
+  const reversedArts = [...artifacts].reverse();
+  const reversedWs = [...workspaces].filter(w => !String(w.status || '').startsWith('VERIFICATION')).reverse();
+  const reversedTasks = [...tasks].reverse();
+
+  const matchingWs = reversedWs.find(w => {
+    if (targetCommit && w.headCommit && w.headCommit === targetCommit) return true;
+    if (targetBranch && w.branch && w.branch === targetBranch) return true;
+    return false;
+  }) || reversedWs.find(w => w.status === 'INTEGRATED' || w.status === 'COMPLETED') || reversedWs[0] || null;
+
+  const effectiveCommit = targetCommit || matchingWs?.headCommit || null;
+  const effectiveBranch = targetBranch || matchingWs?.branch || null;
+
+  // 1. Diff strictly from this run
+  let matchingDiff = delivery?.diffArtifactId
+    ? (artifacts.find(a => a.id === delivery.diffArtifactId && DIFF_KINDS.has(a.kind)) || null)
+    : null;
+  if (!matchingDiff && effectiveCommit) {
+    matchingDiff = reversedArts.find(a =>
+      DIFF_KINDS.has(a.kind) && a.content && a.metadata?.headCommit === effectiveCommit
+    ) || null;
+  }
+  if (!matchingDiff) {
+    matchingDiff =
+      reversedArts.find(a => (a.kind === 'integration_diff' || a.kind === 'merge_conflict') && a.content) ||
+      reversedArts.find(a => a.kind === 'git_diff' && a.content) ||
+      null;
+  }
+
+  const diffContent = matchingDiff?.content || '';
+  const diffSummary = matchingDiff?.metadata?.diffSummary || matchingWs?.diffSummary || '';
+  const changedFiles = matchingDiff?.metadata?.changedFiles || [];
+  const diff = (diffContent || diffSummary)
+    ? {
+        artifactId: matchingDiff?.id ?? null,
+        branch: effectiveBranch || matchingDiff?.metadata?.integrationBranch || matchingDiff?.metadata?.branch || '',
+        headCommit: effectiveCommit || matchingDiff?.metadata?.headCommit || null,
+        summary: diffSummary,
+        changedFiles,
+        content: diffContent,
+      }
+    : null;
+
+  // 2. Test strictly from this run
+  let testArt = delivery?.testArtifactId
+    ? (artifacts.find(a => a.id === delivery.testArtifactId && a.kind === 'test_output') || null)
+    : null;
+  if (!testArt && effectiveCommit) {
+    testArt = reversedArts.find(a => a.kind === 'test_output' && a.metadata?.headCommit === effectiveCommit) || null;
+  }
+  if (!testArt && effectiveBranch) {
+    testArt = reversedArts.find(a => a.kind === 'test_output' && (a.metadata?.integrationBranch === effectiveBranch || a.metadata?.branch === effectiveBranch)) || null;
+  }
+  if (!testArt) {
+    testArt = reversedArts.find(a => a.kind === 'test_output') || null;
+  }
+
+  const test = testArt
+    ? {
+        artifactId: testArt.id,
+        ok: testArt.metadata?.ok === true,
+        command: testArt.metadata?.command || '',
+        exitCode: testArt.metadata?.exitCode ?? null,
+        durationMs: testArt.metadata?.durationMs ?? null,
+        headCommit: testArt.metadata?.headCommit ?? null,
+        output: testArt.content || '',
+      }
+    : null;
+
+  // 3. Review strictly from this run
+  let reviewTask = delivery?.reviewTaskId
+    ? (tasks.find(t => t.taskId === delivery.reviewTaskId) || null)
+    : null;
+  if (!reviewTask) {
+    reviewTask =
+      reversedTasks.find(t => t.kind === 'review' && t.state === 'SUCCEEDED') ||
+      reversedTasks.find(t => t.kind === 'review') ||
+      null;
+  }
+  const review = reviewTask
+    ? {
+        taskId: reviewTask.taskId,
+        state: reviewTask.state,
+        acceptanceState: reviewTask.acceptanceState || 'pending',
+        roleName: reviewTask.roleName || '审查官',
+        agent: reviewTask.agent || reviewTask.agentId || '',
+        planKey: reviewTask.planKey || reviewTask.id || '',
+        result: reviewTask.result || '',
+      }
+    : null;
+
+  // 4. Separate Git merge approval link (if any)
+  const rawMergeAp = delivery?.mergeApprovalId
+    ? (approvals.find(a => a.id === delivery.mergeApprovalId) || null)
+    : (reversedTasks && approvals.find(a => a.kind === 'git_merge' && a.decision === 'approved')) || null;
+  const mergeApproval = rawMergeAp
+    ? {
+        id: rawMergeAp.id,
+        kind: rawMergeAp.kind,
+        title: rawMergeAp.title,
+        decision: rawMergeAp.decision,
+        targetBranch: rawMergeAp.payload?.targetBranch || null,
+        branch: rawMergeAp.payload?.integrationBranch || rawMergeAp.payload?.branch || null,
+        expectedHeadCommit: rawMergeAp.payload?.expectedHeadCommit || null,
+        resolvedAt: rawMergeAp.resolvedAt || null,
+      }
+    : null;
+
+  const commitRef = effectiveCommit || diff?.headCommit || null;
+  const branchRef = effectiveBranch || diff?.branch || null;
+  const versionLabel = branchRef && commitRef
+    ? `${branchRef} (${commitRef.slice(0, 8)})`
+    : (branchRef || (commitRef ? commitRef.slice(0, 8) : `第 ${delivery?.roundNo || 1} 轮`));
+
+  const hasAny = Boolean(diff || test || review);
+  const sig = JSON.stringify([
+    delivery?.id || '',
+    delivery?.roundNo || 1,
+    delivery?.acceptanceStatus || 'pending',
+    delivery?.acceptanceFeedback || '',
+    versionLabel,
+    diff?.artifactId || '',
+    diff?.summary || '',
+    diff?.content?.length || 0,
+    test?.artifactId || '',
+    test?.ok ?? null,
+    test?.command || '',
+    test?.output?.length || 0,
+    review?.taskId || '',
+    review?.state || '',
+    review?.acceptanceState || '',
+    review?.result?.length || 0,
+    mergeApproval?.id || '',
+    mergeApproval?.decision || '',
+  ]);
+
+  return {
+    versionLabel,
+    isMergeLike: true,
+    hasAny,
+    diff,
+    test,
+    review,
+    mergeApproval,
     sig,
   };
 }

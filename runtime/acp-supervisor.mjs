@@ -283,7 +283,7 @@ export async function planWithAcpSupervisor(goal, team, model, {
     : '';
 
   const initialPrompt = [
-    '你是 Super Agent 主协调器。请仅做任务拆解，不要调用本地写文件工具，只返回严格 JSON。',
+    '你是 Orca 主协调器。请仅做任务拆解，不要调用本地写文件工具，只返回严格 JSON。',
     `可用执行团队与职位绑定：\n${formatTeamCatalog(team, roles)}`,
     mentionHint,
     `用户目标：\n${goal}`,
@@ -361,11 +361,11 @@ export async function handleUserTurnWithAcp({
     ? '\n【/goal 持续自治目标模式】用户期望彻底达成目标：请拆解为可验证、可闭环执行的清晰子任务（含实现与验收），不要半途而废。'
     : '';
   const historyText = historyMessages.slice(-8)
-    .map(m => `${m.role === 'user' ? '用户' : 'Super Agent'}: ${m.content.slice(0, 400)}`)
+    .map(m => `${m.role === 'user' ? '用户' : 'Orca'}: ${m.content.slice(0, 400)}`)
     .join('\n');
 
   const initialPrompt = [
-    '你是用户的私人 AI 管家（Super Agent），随时响应用户的对话、咨询与团队管理需求。你本身不是亲自写代码干活的人，而是负责理解意图、识别任务类型、自然沟通，并在需要工程落地时调度手底下的执行 Agent 去干活。不要直接修改磁盘文件。',
+    '你是用户的私人 AI 管家（Orca），随时响应用户的对话、咨询与团队管理需求。你本身不是亲自写代码干活的人，而是负责理解意图、识别任务类型、自然沟通，并在需要工程落地时调度手底下的执行 Agent 去干活。不要直接修改磁盘文件。',
     team.length ? `你手底下当前可用的执行团队与职位绑定：\n${formatTeamCatalog(team, roles)}` : '当前暂无可用手下执行 Agent（请直接作为私人 AI 回答用户）。',
     mustDelegate
       ? '本次需要委派手下执行：请返回 action="create_plan" 及合法 tasks 数组（每个子任务目标清晰、验收明确）。'
@@ -463,7 +463,7 @@ export async function followUpWithAcpSupervisor({
     `- [${t.planKey}] owner=${t.agentId}${t.roleName ? ` (@${t.roleName})` : ''} kind=${t.kind} state=${t.state} acceptance=${t.acceptanceState} objective="${t.objective.slice(0, 120)}"${t.result ? ` result="${String(t.result).slice(0, 160)}"` : ''}`
   ).join('\n');
   const recentHistory = messages.slice(-8)
-    .map(m => `${m.role === 'user' ? '用户' : 'Super Agent'}: ${m.content.slice(0, 300)}`)
+    .map(m => `${m.role === 'user' ? '用户' : 'Orca'}: ${m.content.slice(0, 300)}`)
     .join('\n');
   const mentionHint = resolvedMentions.length
     ? `\n本次用户明确指派（禁止静默替换）：${resolvedMentions.map(m => `${m.label} -> agentId="${m.agentId}"${m.roleId ? ` (roleId="${m.roleId}")` : ''}`).join('；')}。`
@@ -474,7 +474,7 @@ export async function followUpWithAcpSupervisor({
   const goalHint = goalMode ? '\n【/goal 持续目标模式】请补充完整可验收的子任务以便持续自治闭环完成目标。' : '';
 
   const initialPrompt = [
-    '你是用户的私人 AI 管家（Super Agent），正在多轮对话中随时响应用户并帮用户管理手底下的执行 Agent。不要直接修改磁盘文件，仅返回一个 ```json 决策块。',
+    '你是用户的私人 AI 管家（Orca），正在多轮对话中随时响应用户并帮用户管理手底下的执行 Agent。不要直接修改磁盘文件，仅返回一个 ```json 决策块。',
     `可用执行团队：\n${formatTeamCatalog(team, roles)}`,
     `已有 planKey 列表（新增任务 id 不可重名，dependsOn 可引用它们）：${JSON.stringify(existingKeys)}`,
     `【当前 Run 任务状态】\n${taskSummary || '(无任务)'}`,
@@ -595,7 +595,7 @@ export async function superviseRunWithAcp({
     const existingKeys = run.tasks.map(t => t.planKey);
     const digest = buildEvidenceDigest(store, runId) + steerNote;
     const decisionPrompt = [
-      '你是常驻 Super Agent 监督主循环（ACP 驱动）。根据下方真实运行状态与硬证据，仅输出一个下一步动作 ```json 块：',
+      '你是常驻 Orca 监督主循环（ACP 驱动）。根据下方真实运行状态与硬证据，仅输出一个下一步动作 ```json 块：',
       `可用执行团队：\n${formatTeamCatalog(team, roles)}`,
       `\n${digest}`,
       '',
