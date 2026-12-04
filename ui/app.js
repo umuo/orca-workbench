@@ -2955,12 +2955,19 @@ async function submitApprovalDecision(ap, decision, buttons = [], rowNode = null
     }
   }
   try {
-    await window.desktop.resolveApproval(ap.id, decision, ap.actionDigest);
+    const res = await window.desktop.resolveApproval(ap.id, decision, ap.actionDigest);
     if (ap.isDirect && ap.conversationId) {
       const prev = pendingDirectApprovalsByConv.get(ap.conversationId) || [];
       const next = prev.filter(item => item.id !== ap.id);
       if (next.length) pendingDirectApprovalsByConv.set(ap.conversationId, next);
       else pendingDirectApprovalsByConv.delete(ap.conversationId);
+    }
+    if (res?.expired) {
+      const cur = currentDraft();
+      if (cur) renderComposerApprovalBar(cur, getDisplayedRunTasks(cur), getDisplayedRunId(cur));
+      showSaveStatus('审批已随任务结束关闭', { duration: 1800 });
+      await refreshActiveRun();
+      return;
     }
     const runKey = ap.runId || activeRunDetail?.runId || currentDraft()?.runId || '';
     if (runKey) {
@@ -2985,8 +2992,22 @@ async function submitApprovalDecision(ap, decision, buttons = [], rowNode = null
     await refreshActiveRun();
     await refreshProjectChanges();
   } catch (err) {
+    const rawMsg = String(err?.message || '未知错误');
+    if (/已过期|expired|already resolved|not found/i.test(rawMsg)) {
+      if (ap.isDirect && ap.conversationId) {
+        const prev = pendingDirectApprovalsByConv.get(ap.conversationId) || [];
+        const next = prev.filter(item => item.id !== ap.id);
+        if (next.length) pendingDirectApprovalsByConv.set(ap.conversationId, next);
+        else pendingDirectApprovalsByConv.delete(ap.conversationId);
+      }
+      const cur = currentDraft();
+      if (cur) renderComposerApprovalBar(cur, getDisplayedRunTasks(cur), getDisplayedRunId(cur));
+      showSaveStatus('该审批已随任务结束自动关闭', { duration: 2000 });
+      await refreshActiveRun();
+      return;
+    }
     const d = currentDraft();
-    const msg = `审批处理失败：${err?.message || '未知错误'}`;
+    const msg = `审批处理失败：${rawMsg}`;
     if (rowNode) {
       rowNode.classList.remove('is-resolving');
       for (const b of buttons) if (b) b.disabled = false;
@@ -3002,7 +3023,7 @@ async function submitApprovalDecision(ap, decision, buttons = [], rowNode = null
 }
 
 function renderApprovals(runDetail) {
-  const pending = (runDetail?.approvals || []).filter(a => a.decision === 'pending');
+  const pending = (runDetail?.approvals || []).filter(a => a.decision === 'pending' && a.kind !== 'acp_permission');
   const dedicatedVisible = Boolean(el('exec-approval-rows') && !el('exec-approval-rows').classList.contains('hidden'));
   el('approvals-section').classList.toggle('hidden', pending.length === 0 || dedicatedVisible);
   const sig = pending.map(a => `${a.id}:${a.decision}:${a.actionDigest}`).join('|');
@@ -4685,19 +4706,22 @@ function renderDedicatedApprovalRows(draft, tasks, runId) {
   if (!wrap) return;
 
   const resolvedMap = runId ? resolvedApprovalsByRun.get(runId) : null;
-  const pendingApprovalTasks = tasks.filter(t => t.state === 'WAITING_APPROVAL');
   const runDetail = activeRunDetail?.runId === runId ? activeRunDetail : null;
+  const pendingApprovalTasks = tasks.filter(
+    t => t.state === 'WAITING_APPROVAL'
+      && !(runDetail?.approvals || []).some(a => a.taskId === t.taskId && a.decision === 'pending' && a.kind === 'acp_permission'),
+  );
 
-  // For acp_permission, show ONLY pending items (resolved entries move to WorkLog).
-  // Preserve resolvedMap in-place badge rendering for merge approvals.
+  // ACP permission prompts render strictly in the bottom #composer-approval-bar (never duplicated inline).
+  // #exec-approval-rows renders only merge/git approvals (plus any WAITING_APPROVAL task without an ACP record).
   const items = [];
   const seenIds = new Set();
   for (const ap of runDetail?.approvals || []) {
-    const isPerm = ap.kind === 'acp_permission';
+    if (ap.kind === 'acp_permission') continue;
     if (ap.decision === 'pending') {
       items.push(ap);
       seenIds.add(ap.id);
-    } else if (!isPerm && resolvedMap?.has(ap.id)) {
+    } else if (resolvedMap?.has(ap.id)) {
       items.push({ ...ap, decision: ap.decision });
       seenIds.add(ap.id);
     }
@@ -6813,8 +6837,9 @@ function displayPlan(draft, opts = {}) {
     && Boolean(draft.messages?.some(m => m.metadata?.kind === 'task_result' || m.metadata?.taskId === tasks[0].taskId))
   );
 
-  // Show the unified progress bar when multi-task, active, approval-pending, historical, or explicitly expanded
-  const showProgressBar = !isSettledSimpleRun && (hasTasks || viewingHistorical || isBusy || isDraftReplying(draft));
+  // Direct T3-Code runs have no sub-tasks; never render #agent-turn over Direct streaming turns.
+  // #exec-summary-bar still updates #btn-stop-turn and #composer-stop-btn state cleanly.
+  const showProgressBar = !isSettledSimpleRun && (hasTasks || viewingHistorical);
   const agentTurn = el('agent-turn');
   if (agentTurn) {
     agentTurn.classList.toggle('hidden', !showProgressBar);
@@ -9307,7 +9332,8 @@ function renderLiveConversationTurn(draft) {
   head.append(dot, stage, elapsed);
   nodes.push(head);
 
-  if (Array.isArray(effective.workLogEvents) && effective.workLogEvents.length > 0) {
+  const hasWorkLog = Array.isArray(effective.workLogEvents) && effective.workLogEvents.length > 0;
+  if (hasWorkLog) {
     const wlNode = buildWorkLogNode(effective.workLogEvents, {
       isRunning: true,
       key: `live:${draft.id}`,
@@ -9315,7 +9341,7 @@ function renderLiveConversationTurn(draft) {
     if (wlNode) nodes.push(wlNode);
   }
 
-  if (effective.steps.length > 0) {
+  if (!hasWorkLog && effective.steps.length > 0) {
     const stepsRow = document.createElement('div');
     stepsRow.className = 'live-turn-steps';
     for (const s of effective.steps) {

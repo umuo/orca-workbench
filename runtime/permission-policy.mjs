@@ -262,11 +262,45 @@ export function classifyToolCall(toolCall) {
 const GIT_PUSH_RE = /\bgit\s+(?:-[^\s]+\s+)*(?:-c\s+\S+\s+)*push\b/i;
 const DESTRUCTIVE_WIPE_RE = /\brm\s+-[a-z]*[rf][a-z]*\s+(?:["']?\/(?:\*|\s|$|["'])|["']?~(?:\/|\s|$|["'])|\$HOME\b|\.\.(?:\/|\s|$))/i;
 const SYSTEM_DESTRUCTIVE_RE = /\b(?:mkfs(?:\.[a-z0-9]+)?|shutdown|reboot|halt)\b|\bdd\s+if=.*\bof=\/dev\/|:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/i;
-const HIGH_RISK_CMD_RE = /(?:\brm\s+-[a-z]*[rf][a-z]*\b|\bgit\s+(?:reset\s+--hard|clean\s+-[a-z]*f|checkout\s+--\s+\.|branch\s+-D|rebase\b)|\bsudo\b|\bchmod\s+(?:-R\s+)?777\b|\bchown\b|(?:curl|wget)[^|\n]*\|\s*(?:sh|bash|zsh)\b|\b(?:kill\s+-9|killall|pkill|npm\s+publish|yarn\s+publish|pnpm\s+publish)\b)/i;
+const HIGH_RISK_CMD_WITHOUT_RM_RE = /(?:\bgit\s+(?:reset\s+--hard|clean\s+-[a-z]*f|checkout\s+--\s+\.|branch\s+-D|rebase\b)|\bsudo\b|\bchmod\s+(?:-R\s+)?777\b|\bchown\b|(?:curl|wget)[^|\n]*\|\s*(?:sh|bash|zsh)\b|\b(?:kill\s+-9|killall|pkill|npm\s+publish|yarn\s+publish|pnpm\s+publish)\b)/i;
+const SAFE_RELATIVE_RM_ARG_RE = /^[A-Za-z0-9_.\-/]+$/;
+
+function hasRiskyRmUsage(commandText) {
+  const segments = String(commandText || '').split(/(?:&&|\|\||[;\n|])+/);
+  for (const seg of segments) {
+    const tokens = seg.trim().split(/\s+/).filter(Boolean);
+    if (!tokens.length) continue;
+    const head = path.basename(tokens[0]);
+    if (head !== 'rm') continue;
+    const hasRecursiveOrForce = tokens.slice(1).some(t => t.startsWith('-') && /[rf]/i.test(t));
+    if (!hasRecursiveOrForce) continue;
+    const targets = tokens.slice(1).filter(t => !t.startsWith('-'));
+    if (!targets.length) return true;
+    for (const rawTarget of targets) {
+      const target = rawTarget.replace(/^["']|["']$/g, '');
+      if (
+        !target ||
+        target === '.' ||
+        target === '..' ||
+        target.startsWith('/') ||
+        target.startsWith('~') ||
+        target.startsWith('..') ||
+        target.includes('/..') ||
+        target.includes('$') ||
+        target.includes('*') ||
+        target.includes('?') ||
+        !SAFE_RELATIVE_RM_ARG_RE.test(target)
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 export function isHighRiskCommand(commandText) {
   if (typeof commandText !== 'string' || !commandText.trim()) return false;
-  return HIGH_RISK_CMD_RE.test(commandText);
+  return HIGH_RISK_CMD_WITHOUT_RM_RE.test(commandText) || hasRiskyRmUsage(commandText);
 }
 
 export function checkHardSecurityRedline(toolCall, { cwd = null, extraRoots = [], classified = null } = {}) {

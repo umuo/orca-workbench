@@ -478,6 +478,23 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     });
 
     const pendingDirectApprovals = new Map();
+    function clearPendingDirectApprovalsForConversation(conversationId) {
+      if (!conversationId) return;
+      for (const [approvalId, entry] of pendingDirectApprovals.entries()) {
+        if (entry?.approval?.conversationId !== conversationId) continue;
+        pendingDirectApprovals.delete(approvalId);
+        try { entry.resolve('cancel'); } catch {}
+        emitRuntimeEvent({
+          schemaVersion: 1,
+          eventId: randomUUID(),
+          type: 'direct.approval_resolved',
+          conversationId,
+          payload: { approvalId, decision: 'rejected', rawDecision: 'cancel', grantSession: false, expired: true },
+          timestamp: new Date().toISOString(),
+        });
+      }
+    }
+
     function createDirectPermissionHandler(conversationId) {
       return ({ toolCall, options, evaluation, agentName, agentId }) => new Promise(resolve => {
         const approvalId = `direct-ap-${randomUUID()}`;
@@ -1303,7 +1320,10 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     handle('queue:resume', conversationId => turnQueue.resumeQueue(conversationId));
     handle('queue:promote_to_steer', payload => turnQueue.promoteQueuedToSteer(payload || {}));
     handle('conversations:steer', payload => turnQueue.steerConversation(payload || {}));
-    handle('conversations:stop', conversationId => turnQueue.stopConversation(conversationId));
+    handle('conversations:stop', conversationId => {
+      clearPendingDirectApprovalsForConversation(conversationId);
+      return turnQueue.stopConversation(conversationId);
+    });
 
     function launchSupervisorLoop(runId, teamIds, opts = {}) {
       if (orchestrator.isWorkflowRunning(runId)) {
@@ -1536,6 +1556,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
         throw err;
       } finally {
         if (run.conversationId) {
+          clearPendingDirectApprovalsForConversation(run.conversationId);
           activeDirectConversations.delete(run.conversationId);
           emitConversationReplying(run.conversationId, false, runId);
         }
@@ -1754,6 +1775,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
         }
         throw new Error(err?.message || 'PLANNING_FAILED');
       } finally {
+        clearPendingDirectApprovalsForConversation(conversation);
         activeDirectConversations.delete(conversation);
         emitConversationReplying(conversation, false, emittedRunId);
         turnHandle.finish({ outcome: outcomeState, runId: emittedRunId, errorMessage });
@@ -1839,6 +1861,9 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
           executed: storedDecision === 'approved',
           direct: true,
         };
+      }
+      if (typeof approvalId === 'string' && approvalId.startsWith('direct-ap-')) {
+        return { ok: false, expired: true, direct: true };
       }
       return orchestrator.resolveApproval(approvalId, decision, actionDigest);
     });

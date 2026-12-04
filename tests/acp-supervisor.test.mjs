@@ -431,3 +431,103 @@ rl.on('line', async line => {
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('Direct-first coding runs without sub-task delegation and pauses watchdog timeout while waiting on approval', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'sa-acp-direct-perm-'));
+  try {
+    defaultAcpComplianceGuard.resetAll();
+    const scriptPath = path.join(dir, 'mock-direct-perm.mjs');
+    await writeFile(scriptPath, `
+import readline from 'node:readline';
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let pendingPermResolve = null;
+
+function send(msg) {
+  process.stdout.write(JSON.stringify(msg) + '\\n');
+}
+
+function sendUpdate(sessionId, update) {
+  send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update } });
+}
+
+rl.on('line', async line => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.id !== undefined && !req.method && pendingPermResolve) {
+    const fn = pendingPermResolve;
+    pendingPermResolve = null;
+    fn(req.result);
+    return;
+  }
+  if (req.method === 'initialize') {
+    send({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, agentInfo: { name: 'direct-perm', version: '1.0' } } });
+  } else if (req.method === 'session/new') {
+    send({ jsonrpc: '2.0', id: req.id, result: { sessionId: 'direct-sess-1' } });
+  } else if (req.method === 'session/prompt') {
+    const sid = req.params.sessionId;
+    sendUpdate(sid, { sessionUpdate: 'tool_call', toolCallId: 'py-1', title: 'python3 bubble_sort.py', kind: 'execute' });
+    const permOutcome = await new Promise(resolve => {
+      pendingPermResolve = resolve;
+      send({
+        jsonrpc: '2.0',
+        id: 901,
+        method: 'session/request_permission',
+        params: {
+          sessionId: sid,
+          toolCall: { toolCallId: 'py-1', title: 'python3 bubble_sort.py', kind: 'execute', rawInput: { command: 'python3 bubble_sort.py' } },
+          options: [{ optionId: 'allow_once', name: 'Allow', kind: 'allow_once' }],
+        },
+      });
+    });
+    sendUpdate(sid, { sessionUpdate: 'tool_call_update', toolCallId: 'py-1', title: 'python3 bubble_sort.py', status: 'completed' });
+    const granted = permOutcome?.outcome?.optionId === 'allow_once';
+    sendUpdate(sid, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '\`\`\`python\\nprint([1, 2, 3])\\n\`\`\`\\n输出: ' + (granted ? '[1, 2, 3]' : 'DENIED') } });
+    send({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } });
+  }
+});
+`, 'utf8');
+
+    const profile = {
+      id: 'direct-perm-agent',
+      name: 'Direct Perm',
+      vendor: 'Local',
+      driverKind: 'custom-acp',
+      command: process.execPath,
+      args: [scriptPath],
+      environment: {},
+      nativeAcp: true,
+      canExecute: true,
+      enabled: true,
+      capabilities: { ...DEFAULT_CAPABILITIES, sessions: true, cancel: true, approval: true },
+    };
+
+    const events = [];
+    // timeoutMs (350ms) is shorter than approval delay (600ms) -> succeeds ONLY if watchdog pauses during approval!
+    const outcome = await handleUserTurnWithAcp({
+      goal: '写一个 Python 冒泡排序并运行打印结果',
+      team: [profile],
+      roles: [],
+      model: { transport: 'acp', providerId: 'acp', agentProfile: profile },
+      projectRoot: dir,
+      runtimeMode: 'approval-required',
+      interactionMode: 'default',
+      onPermissionRequest: async () => {
+        await new Promise(r => setTimeout(r, 600));
+        return 'accept';
+      },
+      validatePlan: () => { throw new Error('Should NOT create delegated plan for normal coding ask'); },
+      timeoutMs: 350,
+      onProgress: evt => events.push(evt),
+    });
+
+    assert.equal(outcome.mode, 'direct');
+    assert.equal(outcome.plan, null);
+    assert.match(outcome.reply, /\[1, 2, 3\]/);
+    assert.ok(events.some(e => e.kind === 'reply' && e.text.includes('print([1, 2, 3])')));
+    assert.ok(events.some(e => e.kind === 'permission' && e.status === 'approved'));
+  } finally {
+    defaultAcpComplianceGuard.resetAll();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

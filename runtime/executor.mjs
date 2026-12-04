@@ -71,6 +71,7 @@ export function resolvePermissionApproval(store, approval) {
       store.transitionTask(bridge.taskId, 'RUNNING', { attemptId: worker.attempt });
     }
   } catch {}
+  worker.resumeTimer?.();
 
   const rawDecision = approval.rawDecision || (approval.decision === 'approved' ? 'accept' : 'cancel');
   const optionId = approval.decision === 'approved'
@@ -92,7 +93,7 @@ export function resolvePermissionApproval(store, approval) {
   }
 }
 
-function clearPendingPermissionsForTask(taskId) {
+function clearPendingPermissionsForTask(store, taskId) {
   for (const [approvalId, bridge] of pendingPermissionApprovals.entries()) {
     if (bridge.taskId !== taskId) continue;
     pendingPermissionApprovals.delete(approvalId);
@@ -108,6 +109,9 @@ function clearPendingPermissionsForTask(taskId) {
       } catch {}
     }
   }
+  try {
+    store?.cancelPendingApprovalsForTask?.(taskId);
+  } catch {}
 }
 
 export function cancel(store, id, options = {}) {
@@ -116,13 +120,14 @@ export function cancel(store, id, options = {}) {
   if (!worker) {
     const task = store.get(id);
     if (['CREATED', 'BLOCKED', 'READY', 'WAITING_APPROVAL'].includes(task.state)) {
+      clearPendingPermissionsForTask(store, id);
       store.transitionTask(id, 'CANCELLED');
       return { accepted: true, state: 'CANCELLED' };
     }
     throw new Error('No active worker');
   }
   if (worker.stopping) return { accepted: true, state: 'CANCEL_REQUESTED' };
-  clearPendingPermissionsForTask(id);
+  clearPendingPermissionsForTask(store, id);
   store.markCancelRequested(id, worker.attempt);
   worker.stopping = true;
   try {
@@ -292,10 +297,33 @@ export async function dispatch(store, id, options = {}) {
     let reply;
     let timedOut = false;
     const timeoutMs = options.timeoutMs ?? 120000;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      try { process.kill(-child.pid, 'SIGKILL'); } catch {}
-    }, timeoutMs);
+    let remainingMs = timeoutMs;
+    let timerStartedAt = null;
+    let timer = null;
+
+    const pauseTimer = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+        if (timerStartedAt !== null) {
+          remainingMs = Math.max(1000, remainingMs - (Date.now() - timerStartedAt));
+          timerStartedAt = null;
+        }
+      }
+    };
+
+    const resumeTimer = () => {
+      if (timer || worker.stopping || timedOut) return;
+      timerStartedAt = Date.now();
+      timer = setTimeout(() => {
+        timedOut = true;
+        try { process.kill(-child.pid, 'SIGKILL'); } catch {}
+      }, remainingMs);
+    };
+
+    worker.pauseTimer = pauseTimer;
+    worker.resumeTimer = resumeTimer;
+    resumeTimer();
 
     child.on('message', message => {
       if (!message || typeof message !== 'object') return;
@@ -340,6 +368,7 @@ export async function dispatch(store, id, options = {}) {
           const toolTitle = message.summary || message.toolCall?.title || message.toolCall?.toolName || message.toolCall?.kind || '外部 Agent 操作';
 
           try {
+            worker.pauseTimer?.();
             store.transitionTask(id, 'WAITING_APPROVAL', {
               attemptId: attempt,
               waitingReason: `等待审批：${toolTitle}`,
@@ -374,6 +403,7 @@ export async function dispatch(store, id, options = {}) {
               rejectOptionId,
             });
           } catch {
+            worker.resumeTimer?.();
             try {
               child.send({ type: 'permission_response', requestId: message.requestId, decision: 'rejected' });
             } catch {}
@@ -396,9 +426,9 @@ export async function dispatch(store, id, options = {}) {
     worker.donePromise = new Promise(resolve => {
       child.once('close', async code => {
         workers.delete(id);
-        clearPendingPermissionsForTask(id);
+        clearPendingPermissionsForTask(store, id);
         clearTimeout(worker.grace);
-        clearTimeout(timer);
+        worker.pauseTimer?.();
         const endedAtMs = Date.now();
         try {
           let taskExists = true;

@@ -178,6 +178,7 @@ export async function withAcpSupervisorSession(
     interactionMode = DEFAULT_INTERACTION_MODE,
     sessionGrants = null,
     scopeKey = null,
+    rawMarkdownStream = false,
     onPermissionRequest = null,
     onRegisterLive = null,
     onProgress = null,
@@ -194,7 +195,8 @@ export async function withAcpSupervisorSession(
   const cwd = projectRoot || tempDir;
   const effRuntimeMode = normalizeRuntimeMode(runtimeMode, DEFAULT_RUNTIME_MODE);
   const effInteractionMode = normalizeInteractionMode(interactionMode, DEFAULT_INTERACTION_MODE);
-  const launchEnv = defaultProviderRegistry.buildLaunchEnv(profile, { mode: 'read-only', cwd });
+  const launchMode = projectRoot && effInteractionMode !== 'plan' ? 'workspace-write' : 'read-only';
+  const launchEnv = defaultProviderRegistry.buildLaunchEnv(profile, { mode: launchMode, cwd });
   if (profile.command === process.execPath || profile.environment?.ELECTRON_RUN_AS_NODE) {
     launchEnv.ELECTRON_RUN_AS_NODE = '1';
   }
@@ -204,6 +206,8 @@ export async function withAcpSupervisorSession(
   let stderrBuf = '';
   let sessionId = null;
   let timer = null;
+  let pausedForApproval = false;
+  let watchdogReject = null;
   let stage = 'initializing';
   let receivedChunks = 0;
   let manuallyAborted = false;
@@ -274,9 +278,39 @@ export async function withAcpSupervisorSession(
       } catch {}
     };
 
+    const fireTimeout = () => {
+      if (sessionId && connection) {
+        void connection.cancel({ sessionId }).catch(() => {});
+      }
+      const stageHint = stage === 'awaiting_prompt_response'
+        ? (receivedChunks > 0 ? `流式输出中断（已收到 ${receivedChunks} 段）` : '已建立会话并发送指令，但未收到模型返回（请检查该 CLI 网络/WebSocket 连接）')
+        : `卡在阶段 ${stage}`;
+      watchdogReject?.(new Error(`ACP 主 Agent (${profile.name}) 响应超时：${stageHint}`));
+    };
+
+    const resetWatchdog = () => {
+      if (timer) clearTimeout(timer);
+      timer = null;
+      if (!pausedForApproval && watchdogReject && timeoutMs > 0) {
+        timer = setTimeout(fireTimeout, timeoutMs);
+      }
+    };
+
+    const pauseWatchdog = () => {
+      pausedForApproval = true;
+      if (timer) clearTimeout(timer);
+      timer = null;
+    };
+
+    const resumeWatchdog = () => {
+      pausedForApproval = false;
+      resetWatchdog();
+    };
+
     connection = new ClientSideConnection(
       () => ({
         sessionUpdate: async notification => {
+          resetWatchdog();
           const update = notification?.update;
           if (!update || typeof update !== 'object') return;
 
@@ -393,13 +427,19 @@ export async function withAcpSupervisorSession(
               : { outcome: { outcome: 'cancelled' } };
           }
 
-          const decision = await onPermissionRequest({
-            toolCall: safeToolCall,
-            options: safeOptions,
-            evaluation,
-            agentName: profile.name,
-            agentId: profile.id,
-          });
+          pauseWatchdog();
+          let decision;
+          try {
+            decision = await onPermissionRequest({
+              toolCall: safeToolCall,
+              options: safeOptions,
+              evaluation,
+              agentName: profile.name,
+              agentId: profile.id,
+            });
+          } finally {
+            resumeWatchdog();
+          }
           const optId = selectPermissionOptionId(safeOptions, decision || 'cancel');
           const approved = decision === 'accept' || decision === 'acceptForSession' || decision === 'approved';
           if (decision === 'acceptForSession' && sessionGrants && scopeKey && evaluation.toolKey) {
@@ -457,9 +497,24 @@ export async function withAcpSupervisorSession(
         let lastPreviewAction = null;
         receivedChunks = 0;
         stage = 'awaiting_prompt_response';
+        resetWatchdog();
         emitProgress({ kind: 'stage', stage, label: `${profile.name} 正在思考…` });
         activeChunkSink = chunk => {
           out += chunk;
+          if (rawMarkdownStream) {
+            const trimmedStart = out.trimStart();
+            const maybeJson = trimmedStart.startsWith('{') || /^```json\b/i.test(trimmedStart);
+            const nextText = maybeJson ? extractStreamingReplyPreview(out).replyText : out;
+            if (nextText !== lastPreviewText) {
+              lastPreviewText = nextText;
+              emitProgress({
+                kind: 'reply',
+                text: redactText(nextText),
+                action: 'direct',
+              });
+            }
+            return;
+          }
           const preview = extractStreamingReplyPreview(out);
           if (preview.replyText !== lastPreviewText || preview.action !== lastPreviewAction) {
             lastPreviewText = preview.replyText;
@@ -494,15 +549,8 @@ export async function withAcpSupervisorSession(
     };
 
     const timeoutPromise = new Promise((_, reject) => {
-      timer = setTimeout(() => {
-        if (sessionId) {
-          void connection.cancel({ sessionId }).catch(() => {});
-        }
-        const stageHint = stage === 'awaiting_prompt_response'
-          ? (receivedChunks > 0 ? `流式输出中断（已收到 ${receivedChunks} 段）` : '已建立会话并发送指令，但未收到模型返回（请检查该 CLI 网络/WebSocket 连接）')
-          : `卡在阶段 ${stage}`;
-        reject(new Error(`ACP 主 Agent (${profile.name}) 响应超时：${stageHint}`));
-      }, timeoutMs);
+      watchdogReject = reject;
+      resetWatchdog();
     });
 
     return await Promise.race([runWork(), exited, timeoutPromise, abortedPromise]);
@@ -681,6 +729,46 @@ export async function handleUserTurnWithAcp({
 
   const configValues = { ...(model.acpConfig || {}) };
   if (acpCommand === 'plan' || isPlanOnly) configValues.collaboration_mode = 'plan';
+
+  // T3-Code Direct-First UX: unless user explicitly @mentions an Agent/Role or triggers /goal,
+  // run directly in the workspace via the active ACP Agent without creating delegated sub-tasks (t1).
+  if (!mustDelegate) {
+    const directPrompt = [
+      isPlanOnly
+        ? '【当前处于 Plan 仅规划模式】你只能读取并分析当前工作区，输出清晰的结构化实施方案，严禁修改文件或执行写命令。'
+        : '',
+      skillsHint,
+      historyText ? `近期对话：\n${historyText}` : '',
+      goal,
+    ].filter(Boolean).join('\n\n');
+
+    return withAcpSupervisorSession(model.agentProfile, async ({ prompt, sessionId }) => {
+      const raw = await prompt(directPrompt);
+      const trimmedRaw = String(raw || '').trim();
+      let reply = trimmedRaw;
+      if (trimmedRaw.startsWith('{') || /^```json\b/i.test(trimmedRaw)) {
+        const parsed = extractJsonObject(trimmedRaw);
+        if (parsed && typeof parsed.reply === 'string' && parsed.reply.trim()) {
+          reply = parsed.reply.trim();
+        }
+      }
+      if (!reply) throw new Error('Empty supervisor response');
+      return { mode: 'direct', plan: null, resolvedMentions, reply, sessionId };
+    }, {
+      timeoutMs,
+      modelId: model.acpModel ?? null,
+      configValues,
+      projectRoot,
+      runtimeMode,
+      interactionMode: effInteractionMode,
+      sessionGrants,
+      scopeKey,
+      rawMarkdownStream: true,
+      onPermissionRequest,
+      onRegisterLive,
+      onProgress,
+    });
+  }
 
   return withAcpSupervisorSession(model.agentProfile, async ({ prompt, sessionId }) => {
     let raw = await prompt(initialPrompt);

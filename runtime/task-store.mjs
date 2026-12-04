@@ -4486,6 +4486,32 @@ export class TaskStore {
     });
   }
 
+  cancelPendingApprovalsForTask(taskId, reason = '任务已结束，审批自动关闭') {
+    if (!taskId) return 0;
+    return this.transaction(() => {
+      const rows = this.db.prepare(
+        "SELECT id, run_id, attempt_id, title, payload_json FROM sa_approvals WHERE task_id=? AND decision='pending' AND kind='acp_permission'"
+      ).all(taskId);
+      if (!rows.length) return 0;
+      this.db.prepare(
+        "UPDATE sa_approvals SET decision='rejected', resolved_at=CURRENT_TIMESTAMP WHERE task_id=? AND decision='pending' AND kind='acp_permission'"
+      ).run(taskId);
+      for (const r of rows) {
+        let payload = {};
+        try { payload = JSON.parse(r.payload_json || '{}'); } catch {}
+        this.event(taskId, r.attempt_id, 'approval.resolved', {
+          approvalId: r.id,
+          decision: 'rejected',
+          rawDecision: 'cancel',
+          reason,
+          title: r.title,
+          toolName: payload?.summary || r.title,
+        }, { runId: r.run_id });
+      }
+      return rows.length;
+    });
+  }
+
   recordWorkspace({ runId, taskId = null, projectRoot, rootPath, branch = null, baseCommit = null, headCommit = null, status = 'READY', diffSummary = null, conflicts = [] }) {
     const id = randomUUID();
     this.db.prepare(`

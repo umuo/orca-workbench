@@ -3809,16 +3809,15 @@ code {
   margin-top: 8px;
 }
 
-/* Live streaming turn (main coordinator stages, thoughts, tools, and incremental reply) */
+/* Live streaming turn (clean T3-Code style inline canvas without heavy box border) */
 .conversation-live-turn {
   display: flex;
   flex-direction: column;
   gap: 8px;
   margin-top: 4px;
-  padding: 12px 14px;
-  border-radius: 10px;
-  border: 1px solid var(--border);
-  background: var(--bg-card);
+  padding: 6px 2px;
+  border: 0;
+  background: transparent;
 }
 .live-turn-head {
   display: flex;
