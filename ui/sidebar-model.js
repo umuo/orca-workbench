@@ -121,8 +121,19 @@
     return `${base} · ${queuedCount} 条排队`;
   }
 
+  function isDuoWorkflow(wf) {
+    return Boolean(wf && (wf.mode === 'duo' || wf.mode === 'agy_codex_accept'));
+  }
+
+  function resolveDuoRoleNames(wf) {
+    const leadName = wf?.leadAgentName || wf?.leadAgentId || '主导者';
+    const builderName = wf?.builderAgentName || wf?.builderAgentId || '施工方';
+    return { leadName, builderName };
+  }
+
   function deriveWorkflowThreadState(draft, wf, { title, plan, pendingApprovals, waitingApprovalTasks, failedTasks, runningTasks, queuedCount }) {
     const roundNo = Number(wf.currentRoundNo || 1);
+    const { leadName, builderName } = resolveDuoRoleNames(wf);
 
     if (pendingApprovals.length > 0 || waitingApprovalTasks.length > 0) {
       return {
@@ -138,11 +149,25 @@
       };
     }
 
+    if (wf.phase === 'waiting_user_input') {
+      return {
+        group: 'attention',
+        title,
+        subtitle: withQueueSuffix(`主导者 (${leadName}) 等待你回复`, queuedCount),
+        dot: 'waiting',
+        badge: '待回复',
+        badgeTone: 'warn',
+        hasTasks: plan.length > 0,
+        runningCount: runningTasks.length,
+        pendingApprovalCount: 0,
+      };
+    }
+
     if (wf.phase === 'waiting_user_confirmation') {
       return {
         group: 'attention',
         title,
-        subtitle: withQueueSuffix('Codex 已通过 · 等你确认', queuedCount),
+        subtitle: withQueueSuffix(`主导者 (${leadName}) 已通过 · 等你确认`, queuedCount),
         dot: 'waiting',
         badge: '待确认',
         badgeTone: 'warn',
@@ -152,11 +177,25 @@
       };
     }
 
-    if (wf.phase === 'blocked') {
+    if (wf.phase === 'max_rounds_reached') {
       return {
         group: 'attention',
         title,
-        subtitle: withQueueSuffix('验收受阻 · 待处理', queuedCount),
+        subtitle: withQueueSuffix(`已达最大轮次 (${wf.maxRounds || roundNo} 轮)`, queuedCount),
+        dot: 'waiting',
+        badge: '待处理',
+        badgeTone: 'warn',
+        hasTasks: plan.length > 0,
+        runningCount: runningTasks.length,
+        pendingApprovalCount: 0,
+      };
+    }
+
+    if (wf.phase === 'blocked' || wf.phase === 'aborted') {
+      return {
+        group: 'attention',
+        title,
+        subtitle: withQueueSuffix(wf.phase === 'aborted' ? '协作已中止 · 待处理' : '验收受阻 · 待处理', queuedCount),
         dot: 'failed',
         badge: '需处理',
         badgeTone: 'danger',
@@ -194,14 +233,14 @@
       };
     }
 
-    if (['developing', 'handoff_ready', 'verifying', 'reworking'].includes(wf.phase)) {
+    if (['starting', 'lead_planning', 'building', 'lead_reviewing', 'developing', 'handoff_ready', 'verifying', 'reworking'].includes(wf.phase)) {
       let stageSub;
-      if (wf.phase === 'verifying' || wf.phase === 'handoff_ready') {
-        stageSub = roundNo > 1 ? 'Codex 复验中' : 'Codex 验收中';
-      } else if (wf.phase === 'reworking') {
-        stageSub = '反重力修复中';
+      if (['lead_reviewing', 'verifying', 'handoff_ready'].includes(wf.phase)) {
+        stageSub = `主导者 (${leadName}) 检查中`;
+      } else if (wf.phase === 'lead_planning' || wf.phase === 'starting') {
+        stageSub = `主导者 (${leadName}) 规划中`;
       } else {
-        stageSub = '反重力开发中';
+        stageSub = `施工方 (${builderName}) 施工中`;
       }
       return {
         group: 'active',
@@ -216,11 +255,13 @@
       };
     }
 
-    if (wf.phase === 'completed' || draft?.delivery?.acceptanceStatus === 'accepted') {
+    if (wf.phase === 'completed' || wf.phase === 'stopped' || draft?.delivery?.acceptanceStatus === 'accepted') {
       return {
         group: 'recent',
         title,
-        subtitle: roundNo > 1 ? `已完成验收 · 共 ${roundNo} 轮` : '已完成验收',
+        subtitle: wf.phase === 'stopped'
+          ? '双 Agent 协作已停止'
+          : (roundNo > 1 ? `已完成验收 · 共 ${roundNo} 轮` : '已完成验收'),
         dot: '',
         badge: '',
         badgeTone: '',
@@ -248,7 +289,7 @@
     const title = deriveThreadTitle(draft);
 
     const wf = draft?.workflowSession || null;
-    if (wf && wf.mode === 'agy_codex_accept') {
+    if (isDuoWorkflow(wf)) {
       const wfState = deriveWorkflowThreadState(draft, wf, {
         title,
         plan,
@@ -505,6 +546,161 @@
     return result;
   }
 
+  function normalizeProjectPathKey(dirPath) {
+    if (typeof dirPath !== 'string') return '';
+    const trimmed = dirPath.trim();
+    if (!trimmed) return '';
+    return trimmed.length > 1 ? trimmed.replace(/\/+$/, '') : trimmed;
+  }
+
+  function deriveProjectFolderName(projectRoot) {
+    const key = normalizeProjectPathKey(projectRoot);
+    if (!key) return '工作空间';
+    if (key === '/') return '/';
+    const parts = key.split('/').filter(Boolean);
+    return parts.at(-1) || key;
+  }
+
+  const PROJECT_GROUP_RANK = Object.freeze({
+    attention: 0,
+    active: 1,
+    recent: 2,
+  });
+
+  function groupThreadsByProject(
+    drafts,
+    {
+      projects = [],
+      projectMeta = {},
+      activeProjectRoot = null,
+      query = '',
+      replyingIds = new Set(),
+      activeId = null,
+    } = {},
+  ) {
+    const folderMap = new Map();
+    const activeKey = normalizeProjectPathKey(activeProjectRoot);
+
+    const ensureFolder = rawPath => {
+      const key = normalizeProjectPathKey(rawPath);
+      if (!key) return null;
+      if (!folderMap.has(key)) {
+        const folderName = deriveProjectFolderName(key);
+        const customName = typeof projectMeta?.[key]?.name === 'string'
+          ? projectMeta[key].name.trim()
+          : '';
+        folderMap.set(key, {
+          id: key,
+          projectRoot: key,
+          folderName,
+          customName,
+          name: customName || folderName,
+          isActiveProject: Boolean(activeKey && key === activeKey),
+          allItems: [],
+        });
+      }
+      return folderMap.get(key);
+    };
+
+    for (const p of Array.isArray(projects) ? projects : []) {
+      ensureFolder(p);
+    }
+    if (activeKey) {
+      ensureFolder(activeKey);
+    }
+
+    const list = Array.isArray(drafts) ? drafts : [];
+    const seenIds = new Set();
+    for (const draft of list) {
+      if (!draft?.id || seenIds.has(draft.id)) continue;
+      seenIds.add(draft.id);
+      if (activeId !== null && draft.id !== activeId && isBlankUnsentDraft(draft)) {
+        if (!replyingIds || typeof replyingIds.has !== 'function' || !replyingIds.has(draft.id)) {
+          continue;
+        }
+      }
+      const state = deriveThreadState(draft, { replyingIds });
+      const rawDraftKey = normalizeProjectPathKey(draft.projectRoot);
+      let folder = rawDraftKey ? ensureFolder(rawDraftKey) : null;
+      if (!folder) {
+        folder = activeKey ? ensureFolder(activeKey) : (folderMap.values().next().value || ensureFolder('工作空间'));
+      }
+      folder.allItems.push({
+        draft,
+        state,
+        orderTs: getStableOrderTs(draft),
+      });
+    }
+
+    const compareItem = (a, b) => {
+      const rankA = PROJECT_GROUP_RANK[a.state.group] ?? 2;
+      const rankB = PROJECT_GROUP_RANK[b.state.group] ?? 2;
+      if (rankA !== rankB) return rankA - rankB;
+      if (b.orderTs !== a.orderTs) return b.orderTs - a.orderTs;
+      return String(a.draft.id).localeCompare(String(b.draft.id));
+    };
+
+    const normalizedQuery = String(query || '').trim().toLowerCase();
+    const folders = [];
+
+    for (const folder of folderMap.values()) {
+      const sortedAll = [...folder.allItems].sort(compareItem);
+      const matchingItems = normalizedQuery
+        ? sortedAll.filter(item => matchesQuery(item.draft, item.state, normalizedQuery))
+        : sortedAll;
+      const folderMatches = normalizedQuery
+        ? (
+            folder.name.toLowerCase().includes(normalizedQuery) ||
+            (folder.folderName || '').toLowerCase().includes(normalizedQuery) ||
+            folder.projectRoot.toLowerCase().includes(normalizedQuery)
+          )
+        : true;
+
+      if (normalizedQuery && matchingItems.length === 0 && !folderMatches) {
+        continue;
+      }
+
+      const visibleItems = normalizedQuery
+        ? (matchingItems.length > 0 ? matchingItems : sortedAll)
+        : sortedAll;
+
+      let attentionCount = 0;
+      let activeCount = 0;
+      let hasWaiting = false;
+      let hasFailed = false;
+      for (const item of visibleItems) {
+        if (item.state.group === 'attention') {
+          attentionCount += 1;
+          if (item.state.badgeTone === 'danger') hasFailed = true;
+          else hasWaiting = true;
+        } else if (item.state.group === 'active') {
+          activeCount += 1;
+        }
+      }
+
+      let dot = '';
+      if (hasWaiting) dot = 'waiting';
+      else if (hasFailed) dot = 'failed';
+      else if (activeCount > 0) dot = 'running pulse';
+
+      folders.push({
+        id: folder.id,
+        projectRoot: folder.projectRoot,
+        folderName: folder.folderName || deriveProjectFolderName(folder.projectRoot),
+        customName: folder.customName || '',
+        name: folder.name,
+        isActiveProject: folder.isActiveProject,
+        items: visibleItems,
+        totalCount: visibleItems.length,
+        attentionCount,
+        activeCount,
+        dot,
+      });
+    }
+
+    return folders;
+  }
+
   function getConversationDeleteInfo(draft, { replyingIds = new Set() } = {}) {
     const title = deriveThreadTitle(draft);
     const plan = Array.isArray(draft?.plan) ? draft.plan : [];
@@ -590,9 +786,10 @@
       ? runDetail.tasks
       : (Array.isArray(draft?.plan) ? draft.plan : []);
     const totalTasks = tasks.length;
-    const wf = runDetail?.workflowSession?.mode === 'agy_codex_accept'
+    const wf = isDuoWorkflow(runDetail?.workflowSession)
       ? runDetail.workflowSession
-      : (draft?.workflowSession?.mode === 'agy_codex_accept' ? draft.workflowSession : null);
+      : (isDuoWorkflow(draft?.workflowSession) ? draft.workflowSession : null);
+    const { leadName: wfLeadName, builderName: wfBuilderName } = resolveDuoRoleNames(wf);
     const workHandoffs = Array.isArray(runDetail?.workHandoffs) ? runDetail.workHandoffs : (Array.isArray(draft?.workHandoffs) ? draft.workHandoffs : []);
     const activeTests = Array.isArray(runDetail?.activeTests) ? runDetail.activeTests : [];
     const approvals = Array.isArray(runDetail?.approvals) ? runDetail.approvals : (Array.isArray(draft?.approvals) ? draft.approvals : []);
@@ -645,7 +842,7 @@
         ? `等待人工审批合并到 ${mergeTarget}`
         : `存在 ${approvalCnt} 项待人工审批`;
       const wfDoneNote = wf?.phase === 'waiting_user_confirmation'
-        ? `Codex 第 ${roundNo} 轮验收已通过 · `
+        ? `主导者 (${wfLeadName}) 第 ${roundNo} 轮验收已通过 · `
         : '';
       const taskCountNote = (!wf && totalTasks > 1) ? ` · ${totalTasks} 个任务` : '';
       return {
@@ -666,12 +863,28 @@
 
     if (wf) {
       const priorFailedCount = extractPriorFailedCount(wf, workHandoffs, roundNo);
+      if (wf.phase === 'waiting_user_input') {
+        return {
+          owner: '用户回复',
+          ownerKey: `wf:${wf.workId}:user_input`,
+          roundNo,
+          headline: `主导者 (${wfLeadName}) 提问 · 第 ${roundNo} 轮 · 等待你回复`,
+          dotCls: 'roster-dot waiting',
+          pillText: '待你回复',
+          pillTone: 'warn',
+          stopLabel: '停止',
+          stopTitle: '停止双 Agent 协作',
+          canStop: true,
+          cta: null,
+          totalTasks,
+        };
+      }
       if (wf.phase === 'waiting_user_confirmation') {
         return {
           owner: '用户确认',
           ownerKey: `wf:${wf.workId}:user_confirm`,
           roundNo,
-          headline: `Codex 已通过独立验收 · 第 ${roundNo} 轮 · 等待你确认交付`,
+          headline: `主导者 (${wfLeadName}) 已验收通过 · 第 ${roundNo} 轮 · 等待你确认交付`,
           dotCls: 'roster-dot waiting',
           pillText: '待确认交付',
           pillTone: 'warn',
@@ -731,42 +944,43 @@
         };
       }
 
-      const isVerifierStage = wf.phase === 'verifying' || wf.phase === 'handoff_ready';
-      const owner = isVerifierStage ? 'Codex' : '反重力';
-      const activeTask = runningTasks.find(t => (isVerifierStage ? t.kind === 'verify' : ['execute', 'repair'].includes(t.kind))) || runningTasks[0] || null;
+      const isLeadStage = !['building', 'executing', 'developing', 'reworking'].includes(wf.phase);
+      const isLeadReviewStage = ['lead_reviewing', 'verifying', 'handoff_ready'].includes(wf.phase);
+      const owner = isLeadStage ? `主导者 · ${wfLeadName}` : `施工方 · ${wfBuilderName}`;
+      const activeTask = runningTasks.find(t => (isLeadStage ? ['plan', 'review', 'verify'].includes(t.kind) : ['execute', 'repair'].includes(t.kind))) || runningTasks[0] || null;
       let actionPhrase;
-      if (isVerifierStage) {
-        if (roundNo > 1 && priorFailedCount > 0) {
-          actionPhrase = `Codex 正在复验 ${priorFailedCount} 个失败用例`;
+      if (isLeadStage) {
+        if (isLeadReviewStage && roundNo > 1 && priorFailedCount > 0) {
+          actionPhrase = `${owner} 正在复检 ${priorFailedCount} 个失败项`;
         } else if (activeTask?.latestTool) {
-          actionPhrase = formatConcreteTaskPhrase(activeTask, 'Codex');
+          actionPhrase = formatConcreteTaskPhrase(activeTask, owner);
         } else {
-          actionPhrase = wf.phase === 'handoff_ready' ? 'Codex 正在检出待验收提交' : 'Codex 正在独立验收';
+          actionPhrase = isLeadReviewStage ? `${owner} 正在检查验收` : `${owner} 正在规划指令`;
         }
       } else {
         if (activeTests.length > 0) {
-          actionPhrase = `反重力正在运行测试（${trimClause(activeTests[0].command || '项目测试', 24)}）`;
+          actionPhrase = `${owner} 正在运行测试（${trimClause(activeTests[0].command || '项目测试', 24)}）`;
         } else if (activeTask?.latestTool || (activeTask?.objective && wf.phase === 'reworking')) {
-          actionPhrase = formatConcreteTaskPhrase(activeTask, '反重力');
+          actionPhrase = formatConcreteTaskPhrase(activeTask, owner);
         } else {
-          actionPhrase = wf.phase === 'reworking' ? '反重力正在按反馈修复' : '反重力正在开发中';
+          actionPhrase = roundNo > 1 ? `${owner} 正在返工施工` : `${owner} 正在施工`;
         }
       }
 
       const roundSuffix = (showRound || roundNo > 1) ? ` · 第 ${roundNo} 轮` : '';
-      const activePill = isVerifierStage
-        ? (roundNo > 1 && priorFailedCount > 0 ? '复验中' : '验收中')
-        : (wf.phase === 'reworking' ? '修复中' : '开发中');
+      const activePill = isLeadStage
+        ? (isLeadReviewStage ? (roundNo > 1 && priorFailedCount > 0 ? '复检中' : '检查中') : '规划中')
+        : (roundNo > 1 ? '返工中' : '施工中');
       return {
         owner,
-        ownerKey: `wf:${wf.workId}:${isVerifierStage ? 'verifier' : 'executor'}:r${roundNo}`,
+        ownerKey: `wf:${wf.workId}:${isLeadStage ? 'lead' : 'builder'}:r${roundNo}`,
         roundNo,
         headline: `${actionPhrase}${roundSuffix}`,
         dotCls: 'roster-dot running pulse',
         pillText: activePill,
         pillTone: 'info',
-        stopLabel: `停止${owner}`,
-        stopTitle: `停止${owner}当前第 ${roundNo} 轮执行（保留队列）`,
+        stopLabel: `停止协作`,
+        stopTitle: `停止双 Agent 第 ${roundNo} 轮协作（保留队列）`,
         canStop: true,
         cta: (roundNo > 1 && priorFailedCount > 0)
           ? { kind: 'handoff_failures', roundNo: roundNo - 1, label: '查看失败用例' }
@@ -831,8 +1045,8 @@
     }
 
     if (replying) {
-      const isAgyCodexDraft = Boolean(draft?.execution?.steering?.targetKind === 'workflow_stage');
-      const owner = isAgyCodexDraft ? (draft.execution.steering.targetAgentName || '反重力') : 'Orca';
+      const isDuoDraft = Boolean(draft?.execution?.steering?.targetKind === 'workflow_stage');
+      const owner = isDuoDraft ? (draft.execution.steering.targetAgentName || '主导者') : 'Orca';
       return {
         owner,
         ownerKey: `reply:${draft?.id || 'conv'}`,
@@ -926,8 +1140,10 @@
     deriveTaskActionVerb,
     deriveThreadState,
     deriveLiveRunProgress,
+    deriveProjectFolderName,
     partitionSubtasks,
     groupAndSortThreads,
+    groupThreadsByProject,
     getConversationDeleteInfo,
   });
 })(globalThis);

@@ -159,30 +159,35 @@ export function classifyWorkCard(work) {
     pendingApprovalId: null,
   };
 
-  // Dedicated classification for autonomous workflow mode: 「反重力开发 · Codex 独立验收」
+  // Dedicated classification for generic Duo workflow mode: 「主导者 · 施工方」
   const wf = work?.workflowSession || null;
-  if (wf && wf.mode === 'agy_codex_accept') {
+  if (wf && (wf.mode === 'duo' || wf.mode === 'agy_codex_accept')) {
     const wfRound = Number(wf.currentRoundNo || latestRoundNo || 1);
+    const leadName = wf.leadAgentName || wf.leadAgentId || '主导者';
+    const builderName = wf.builderAgentName || wf.builderAgentId || '施工方';
     const pendingApproval = work?.pendingApproval || null;
     const wfActor = wf.ownerLabel || actorText;
     const wfNext = wf.nextStep || '推进流程中';
     const wfBase = {
       ...baseCard,
-      kindLabel: `反重力·Codex · 第 ${wfRound} 轮`,
+      workflowMode: wf.mode,
+      kindLabel: `${leadName} → ${builderName} · 第 ${wfRound} 轮`,
       latestRoundNo: wfRound,
       actorText: wfActor,
       actionText: wfNext,
     };
 
-    if (wf.phase === 'completed' || currentDelivery?.acceptanceStatus === 'accepted') {
+    if (wf.phase === 'completed' || wf.phase === 'stopped' || currentDelivery?.acceptanceStatus === 'accepted') {
       return {
         ...wfBase,
         column: 'done',
-        badgeText: wfRound > 1 ? `已验收通过 · 共 ${wfRound} 轮` : '已验收通过',
-        badgeTone: 'success',
-        actionText: currentDelivery?.acceptanceFeedback
-          ? `已验收：${oneLine(currentDelivery.acceptanceFeedback, 70)}`
-          : '已完成人工验收，交付通过',
+        badgeText: wf.phase === 'stopped' ? '已停止' : (wfRound > 1 ? `已验收通过 · 共 ${wfRound} 轮` : '已验收通过'),
+        badgeTone: wf.phase === 'stopped' ? 'neutral' : 'success',
+        actionText: wf.phase === 'stopped'
+          ? oneLine(wf.pauseReason || '双 Agent 协作已停止', 70)
+          : (currentDelivery?.acceptanceFeedback
+              ? `已验收：${oneLine(currentDelivery.acceptanceFeedback, 70)}`
+              : '已完成人工验收，交付通过'),
       };
     }
 
@@ -197,7 +202,7 @@ export function classifyWorkCard(work) {
         badgeTone: 'warn',
         isHumanApproval: true,
         pendingApprovalId: pendingApproval?.id || null,
-        attentionReason: isMerge ? 'Codex 验收通过，等你审批合并分支' : '存在待人工审批操作',
+        attentionReason: isMerge ? `主导者 (${leadName}) 验收通过，等你审批合并分支` : '存在待人工审批操作',
         primaryActionLabel: isMerge ? '审批合并' : '去审批',
         openHandoff: false,
         targetRoundNo: wfRound,
@@ -205,32 +210,47 @@ export function classifyWorkCard(work) {
       };
     }
 
+    if (wf.phase === 'waiting_user_input') {
+      return {
+        ...wfBase,
+        column: 'attention',
+        badgeText: `第 ${wfRound} 轮 · 等待你回复`,
+        badgeTone: 'warn',
+        isHumanAcceptance: false,
+        attentionReason: oneLine(wf.pendingQuestion || `主导者 (${leadName}) 向你提问`, 80),
+        primaryActionLabel: '前往回复',
+        openHandoff: false,
+        targetRoundNo: wfRound,
+        actionText: oneLine(wf.pendingQuestion || wfNext || '等待你的回复继续协作', 110),
+      };
+    }
+
     if (wf.phase === 'waiting_user_confirmation') {
       return {
         ...wfBase,
         column: 'attention',
-        badgeText: `第 ${wfRound} 轮 · Codex 通过待确认`,
+        badgeText: `第 ${wfRound} 轮 · 主导者通过待确认`,
         badgeTone: 'warn',
         isHumanAcceptance: true,
-        attentionReason: 'Codex 已验收通过，待你最终确认交付',
+        attentionReason: `主导者 (${leadName}) 已验收通过，待你最终确认交付`,
         primaryActionLabel: '去验收确认',
         openHandoff: false,
         targetRoundNo: wfRound,
       };
     }
 
-    if (wf.phase === 'blocked') {
+    if (wf.phase === 'blocked' || wf.phase === 'aborted') {
       return {
         ...wfBase,
         column: 'attention',
-        badgeText: `第 ${wfRound} 轮 · 验收受阻`,
+        badgeText: wf.phase === 'aborted' ? `第 ${wfRound} 轮 · 已中止` : `第 ${wfRound} 轮 · 验收受阻`,
         badgeTone: 'danger',
         isFailure: true,
-        attentionReason: oneLine(wf.blockingReason || 'Codex 验收受阻', 80),
+        attentionReason: oneLine(wf.blockingReason || wf.pauseReason || `主导者 (${leadName}) 验收受阻`, 80),
         primaryActionLabel: '查看阻塞并重试',
         openHandoff: true,
         targetRoundNo: wfRound,
-        actionText: oneLine(wf.blockingReason || wfNext || '验收受阻，待核查或重试', 110),
+        actionText: oneLine(wf.blockingReason || wf.pauseReason || wfNext || '验收受阻，待核查或重试', 110),
       };
     }
 
@@ -248,14 +268,16 @@ export function classifyWorkCard(work) {
       };
     }
 
-    const isVerifying = wf.phase === 'verifying' || wf.phase === 'handoff_ready';
+    const isLeadReviewStage = ['lead_reviewing', 'verifying', 'handoff_ready'].includes(wf.phase);
+    const isLeadPlanStage = wf.phase === 'lead_planning' || wf.phase === 'starting';
+    const isVerifying = isLeadReviewStage || isLeadPlanStage;
     const priorFailedCount = Number(wf.priorFailedCount || 0);
     const activeTask = roundTasks.find(t => ['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED'].includes(t.state)) || null;
-    const activeBadge = isVerifying
-      ? (wfRound > 1 ? `第 ${wfRound} 轮 · Codex 验收` : 'Codex 验收')
-      : wf.phase === 'reworking'
-        ? (wfRound > 1 ? `第 ${wfRound} 轮 · 反重力返工` : '反重力返工')
-        : (wfRound > 1 ? `第 ${wfRound} 轮` : '');
+    const activeBadge = isLeadReviewStage
+      ? `第 ${wfRound} 轮 · 主导者 (${leadName}) 检查`
+      : (isLeadPlanStage
+          ? `第 ${wfRound} 轮 · 主导者 (${leadName}) 规划`
+          : `第 ${wfRound} 轮 · 施工方 (${builderName})`);
 
     let activeAction = '';
     if (isVerifying) {
@@ -397,7 +419,7 @@ export function classifyWorkCard(work) {
       isHumanAcceptance: true,
       attentionReason: '验收需要修改',
       primaryActionLabel: '查看修改反馈',
-      openHandoff: currentDelivery?.workflowMode === 'agy_codex_accept',
+      openHandoff: currentDelivery?.workflowMode === 'duo' || currentDelivery?.workflowMode === 'agy_codex_accept',
       targetRoundNo: latestRoundNo,
       actionText: currentDelivery.acceptanceFeedback
         ? `验收反馈：${oneLine(currentDelivery.acceptanceFeedback, 70)}`
@@ -647,7 +669,7 @@ export function buildBoardViewModel(snapshot, { scope = 'project', activeConvers
     if (scope === 'conversation' && (!activeConversationId || work.conversationId !== activeConversationId)) {
       continue;
     }
-    if ((work.roundCount || 1) > 1 || work.hasDelivery || (work.rounds?.length || 0) > 1 || work.workflowSession?.mode === 'agy_codex_accept') {
+    if ((work.roundCount || 1) > 1 || work.hasDelivery || (work.rounds?.length || 0) > 1 || work.workflowSession?.mode === 'duo' || work.workflowSession?.mode === 'agy_codex_accept') {
       consolidatedWorkIds.add(work.workId);
       pushCard(classifyWorkCard(work));
     }

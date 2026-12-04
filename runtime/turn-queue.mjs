@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { logger } from './logger.mjs';
+import { isDuoWorkflowMode } from './duo-workflow.mjs';
 
 const RUNNING_TASK_STATES = new Set(['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED']);
 const TERMINAL_BAD_RUN_STATUSES = new Set(['CANCELLED', 'CANCELLING', 'APPROVAL_REJECTED', 'REPAIR_LIMIT_REACHED']);
@@ -212,7 +213,7 @@ export class TurnQueueCoordinator {
     const workflowSession = run?.workflowSession || null;
     const workflowSessionActive = Boolean(
       workflowSession &&
-      ['developing', 'handoff_ready', 'verifying', 'reworking'].includes(workflowSession.phase) &&
+      ['starting', 'lead_planning', 'building', 'lead_reviewing', 'developing', 'handoff_ready', 'verifying', 'reworking'].includes(workflowSession.phase) &&
       !workflowSession.paused,
     );
     const isBusy = Boolean(
@@ -258,35 +259,40 @@ export class TurnQueueCoordinator {
         turnId: null,
         activeTaskLabel: null,
       };
-    } else if (workflowSessionActive && workflowSession.mode === 'agy_codex_accept') {
+    } else if (workflowSessionActive && isDuoWorkflowMode(workflowSession.mode)) {
       const wfRound = Number(workflowSession.currentRoundNo || 1);
-      const isVerifierStage = workflowSession.phase === 'verifying' || workflowSession.phase === 'handoff_ready';
-      const normalizedPhase = isVerifierStage ? 'verifying' : workflowSession.phase;
-      const wfTargetAgentId = isVerifierStage
-        ? (workflowSession.verifierAgentId || 'codex')
-        : (workflowSession.executorAgentId || 'antigravity');
-      const wfTargetAgentName = isVerifierStage ? 'Codex' : '反重力';
-      const stageActionText = isVerifierStage
-        ? (wfRound > 1 ? '复验' : '验收')
-        : (wfRound > 1 ? '修复' : '开发');
+      const isBuilderStage = workflowSession.phase === 'building' || workflowSession.phase === 'executing';
+      const isLeadReviewStage = ['lead_reviewing', 'verifying', 'handoff_ready'].includes(workflowSession.phase);
+      const normalizedPhase = isBuilderStage ? 'building' : (isLeadReviewStage ? 'lead_reviewing' : workflowSession.phase);
+      const wfTargetAgentId = isBuilderStage
+        ? (workflowSession.builderAgentId || workflowSession.executorAgentId || '')
+        : (workflowSession.leadAgentId || workflowSession.verifierAgentId || '');
+      const wfRoleTitle = isBuilderStage ? '施工方' : '主导者';
+      const wfTargetAgentName = isBuilderStage
+        ? (workflowSession.builderAgentName || workflowSession.builderAgentId || '施工方')
+        : (workflowSession.leadAgentName || workflowSession.leadAgentId || '主导者');
+      const wfDisplayLabel = `${wfRoleTitle} · ${wfTargetAgentName}`;
+      const stageActionText = isBuilderStage
+        ? (wfRound > 1 ? '返工施工' : '施工')
+        : (isLeadReviewStage ? '检查验收' : '规划指令');
       steering = {
         available: true,
         targetKind: 'workflow_stage',
         targetAgentId: wfTargetAgentId,
-        targetAgentName: wfTargetAgentName,
+        targetAgentName: wfDisplayLabel,
         targetPhase: normalizedPhase,
         targetRoundNo: wfRound,
         targetTaskId: runningTasks[0]?.taskId || null,
         targetExecutorKey: `wf:${workflowSession.workId}:r${wfRound}:${normalizedPhase}:${wfTargetAgentId}`,
-        targetSummary: `发给 ${wfTargetAgentName} · 第 ${wfRound} 轮${stageActionText}`,
+        targetSummary: `发给 ${wfDisplayLabel} · 第 ${wfRound} 轮${stageActionText}`,
         targetAmbiguous: true,
-        driverKind: isVerifierStage ? 'codex-acp' : 'antigravity-acp',
+        driverKind: isBuilderStage ? 'duo-builder' : 'duo-lead',
         supportsLiveDelivery: false,
         deliveryMode: 'checkpoint',
-        deliveryCapabilityLabel: `将于下一检查点送达 ${wfTargetAgentName}`,
+        deliveryCapabilityLabel: `将于下一检查点送达 ${wfDisplayLabel}（加 @施工方 可直达施工方）`,
         runId: activeRunId,
         turnId: null,
-        activeTaskLabel: runningTasks[0] ? `${wfTargetAgentName}（第 ${wfRound} 轮${stageActionText}）` : null,
+        activeTaskLabel: runningTasks[0] ? `${wfDisplayLabel}（第 ${wfRound} 轮${stageActionText}）` : null,
       };
     } else if (liveCandidate) {
       const tAgentId = liveCandidate.targetAgentId || meta.agentId;
@@ -1158,11 +1164,12 @@ export class TurnQueueCoordinator {
 
     // Case 2: Current driver / child worker does not support mid-turn live injection -> bind strictly to current run for next checkpoint
     let workflowGuidanceApplied = false;
-    if (runIdForRecord && typeof this.store.getWorkflowSessionByRun === 'function' && typeof this.orchestrator?.addAgyCodexGuidance === 'function') {
+    const addGuidanceFn = this.orchestrator?.addDuoGuidance || this.orchestrator?.addAgyCodexGuidance;
+    if (runIdForRecord && typeof this.store.getWorkflowSessionByRun === 'function' && typeof addGuidanceFn === 'function') {
       try {
         const wf = this.store.getWorkflowSessionByRun(runIdForRecord);
-        if (wf && wf.mode === 'agy_codex_accept' && !['completed'].includes(wf.phase)) {
-          this.orchestrator.addAgyCodexGuidance(wf.workId, clean);
+        if (wf && isDuoWorkflowMode(wf.mode) && !['completed', 'aborted', 'stopped'].includes(wf.phase)) {
+          addGuidanceFn.call(this.orchestrator, wf.workId, clean);
           workflowGuidanceApplied = true;
         }
       } catch {}

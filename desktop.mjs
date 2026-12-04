@@ -1,15 +1,18 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, protocol, screen, shell } from 'electron';
-import { existsSync, statSync, watch } from 'node:fs';
+import { existsSync, realpathSync, statSync, watch } from 'node:fs';
 import { mkdir, readFile, writeFile, rename } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { ModelSettings } from './runtime/model-settings.mjs';
-import { AppSettings, toRuntimePolicy } from './runtime/app-settings.mjs';
+import { AppSettings, BUILTIN_DUO_PRESETS, sanitizeDuoPresets, toRuntimePolicy } from './runtime/app-settings.mjs';
 import { TaskStore } from './runtime/task-store.mjs';
 import { Orchestrator } from './runtime/orchestrator.mjs';
 import { TurnQueueCoordinator } from './runtime/turn-queue.mjs';
+import { isDuoWorkflowMode, WORKFLOW_MODE_DUO } from './runtime/duo-workflow.mjs';
 import { getActiveWorkerCount, shutdownAllWorkers, sessionPermissionGrants } from './runtime/executor.mjs';
+import { evictWarmAcpSession, shutdownAllWarmAcpSessions } from './runtime/acp-supervisor.mjs';
 import {
   DEFAULT_RUNTIME_MODE,
   DEFAULT_INTERACTION_MODE,
@@ -26,6 +29,8 @@ import {
   searchProjectFiles,
   invalidateProjectFileCache,
   cleanupCompletedWorktrees,
+  createLocalProject,
+  cloneRemoteRepository,
 } from './runtime/workspace.mjs';
 import { runWorkspaceTests } from './runtime/test-runner.mjs';
 import { extractMentionsFromText, resolveMentions } from './runtime/roles.mjs';
@@ -317,12 +322,24 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     let currentSettings = await appSettings.load();
     defaultAcpComplianceGuard.configure(currentSettings);
 
+    function canonicalDir(p) {
+      if (typeof p !== 'string' || !p.trim()) return '';
+      let resolved = path.resolve(p.trim());
+      try {
+        if (existsSync(resolved)) resolved = realpathSync(resolved);
+      } catch {}
+      return resolved.length > 1 ? resolved.replace(/\/+$/, '') : resolved;
+    }
+
     if (!process.env.SUPER_AGENT_PROJECT_ROOT && isExistingDir(currentSettings.lastProjectRoot)) {
-      activeProjectRoot = currentSettings.lastProjectRoot;
+      activeProjectRoot = canonicalDir(currentSettings.lastProjectRoot);
     } else if (isExistingDir(defaultProjectRoot)) {
-      activeProjectRoot = defaultProjectRoot;
+      activeProjectRoot = canonicalDir(defaultProjectRoot);
     } else {
-      activeProjectRoot = app.getPath('home');
+      activeProjectRoot = canonicalDir(app.getPath('home'));
+    }
+    if (activeProjectRoot && isExistingDir(activeProjectRoot) && !(currentSettings.recentProjects || []).includes(activeProjectRoot)) {
+      currentSettings = await appSettings.recordRecentProject(activeProjectRoot, { preserveOrder: true });
     }
 
     const store = new TaskStore(path.join(userDataDir, 'super-agent.sqlite'), {
@@ -438,7 +455,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
           const run = store.getRun(task.runId);
           if (!run?.conversationId) return;
           if (
-            run.workflowMode !== 'agy_codex_accept' &&
+            !isDuoWorkflowMode(run.workflowMode) &&
             task.kind === 'execute' &&
             typeof task.result === 'string' &&
             task.result.trim() &&
@@ -465,7 +482,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
             });
           }
           if (
-            run.workflowMode !== 'agy_codex_accept' &&
+            !isDuoWorkflowMode(run.workflowMode) &&
             run.status === 'ACTIVE' &&
             run.tasks.length > 0 &&
             run.tasks.every(t => t.state === 'SUCCEEDED') &&
@@ -732,6 +749,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       const res = typeof payload === 'object' && payload !== null
         ? await settings.save(payload)
         : await settings.save(payload, model, replaceKey === true);
+      shutdownAllWarmAcpSessions();
       await syncCoordinatorMeta();
       return res;
     });
@@ -1003,12 +1021,14 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     handle('providers:set_model', async (id, modelId) => {
       if (typeof id !== 'string' || !id.trim()) throw new Error('Invalid provider id');
       const updated = await defaultProviderRegistry.setSelectedModel(id.trim(), typeof modelId === 'string' ? modelId : '');
+      shutdownAllWarmAcpSessions();
       return publicAgentSummary(updated);
     });
     handle('providers:set_config', async (id, configId, value) => {
       if (typeof id !== 'string' || !id.trim()) throw new Error('Invalid provider id');
       if (typeof configId !== 'string' || !configId.trim()) throw new Error('Invalid config id');
       const updated = await defaultProviderRegistry.setSelectedConfig(id.trim(), configId.trim(), typeof value === 'string' ? value : '');
+      shutdownAllWarmAcpSessions();
       return publicAgentSummary(updated);
     });
     handle('skills:list', () => discoverSkills(activeProjectRoot, { extraSkills: pluginRegistry.getEnabledSkills() }));
@@ -1081,7 +1101,200 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     }
     watchProjectDir(activeProjectRoot);
 
-    // Workspace / Project (picked only via trusted native dialog)
+    // Workspace / Project helpers & IPC (OS dialog, local creation, and remote Git clone)
+    const authorizedParentDirs = new Set();
+    let activeCloneController = null;
+
+    function getDefaultParentDir() {
+      const homeDir = app.getPath('home');
+      const activeParent = activeProjectRoot ? path.dirname(activeProjectRoot) : '';
+      if (activeParent && activeParent !== '/' && activeParent !== activeProjectRoot && isExistingDir(activeParent)) {
+        return activeParent;
+      }
+      const projectsSub = path.join(homeDir, 'Projects');
+      if (isExistingDir(projectsSub)) return projectsSub;
+      return homeDir;
+    }
+
+    function listAllowedProjectDirs() {
+      const set = new Set();
+      const candidates = [
+        ...(currentSettings.recentProjects || []),
+        defaultProjectRoot,
+        activeProjectRoot,
+      ];
+      try {
+        const convRows = store.db.prepare('SELECT DISTINCT project_root FROM sa_conversations WHERE archived=0 AND project_root IS NOT NULL').all();
+        for (const r of convRows) candidates.push(r.project_root);
+      } catch {}
+      try {
+        const runRows = store.db.prepare('SELECT DISTINCT project_root FROM sa_runs WHERE project_root IS NOT NULL').all();
+        for (const r of runRows) candidates.push(r.project_root);
+      } catch {}
+      for (const item of candidates) {
+        if (typeof item === 'string' && item.trim()) {
+          set.add(item.trim());
+          set.add(path.resolve(item.trim()));
+          const canon = canonicalDir(item);
+          if (canon) set.add(canon);
+        }
+      }
+      return set;
+    }
+
+    function isAllowedProjectDir(cleanPath) {
+      const allowed = listAllowedProjectDirs();
+      return allowed.has(cleanPath) || allowed.has(path.resolve(cleanPath)) || allowed.has(canonicalDir(cleanPath));
+    }
+
+    function isAllowedParentDir(rawParentDir) {
+      if (typeof rawParentDir !== 'string' || !rawParentDir.trim()) {
+        throw new Error('请选择有效的本地父目录');
+      }
+      const resolved = path.resolve(rawParentDir.trim());
+      if (!isExistingDir(resolved)) {
+        throw new Error('所选保存父目录不存在');
+      }
+      if (authorizedParentDirs.has(resolved)) return resolved;
+      const homeDir = path.resolve(app.getPath('home'));
+      if (resolved === homeDir || resolved.startsWith(homeDir + path.sep)) {
+        return resolved;
+      }
+      for (const projDir of listAllowedProjectDirs()) {
+        const parent = path.dirname(projDir);
+        if (parent && parent !== '/' && resolved === parent) {
+          return resolved;
+        }
+      }
+      const err = new Error('请先通过系统目录选择器授权该保存目录');
+      err.code = 'PATH_OUT_OF_BOUNDS';
+      throw err;
+    }
+
+    async function switchActiveWorkspace(dirPath, { conversationId = null, preserveOrder = false } = {}) {
+      const clean = canonicalDir(dirPath);
+      if (!clean || !isExistingDir(clean)) {
+        throw new Error('目标工作空间目录不存在');
+      }
+      const prevRoot = canonicalDir(activeProjectRoot);
+      activeProjectRoot = clean;
+      shutdownAllWarmAcpSessions();
+      if (
+        prevRoot &&
+        prevRoot !== activeProjectRoot &&
+        isExistingDir(prevRoot) &&
+        !(currentSettings.recentProjects || []).includes(prevRoot)
+      ) {
+        await appSettings.recordRecentProject(prevRoot, { preserveOrder: true });
+      }
+      currentSettings = await appSettings.recordRecentProject(activeProjectRoot, { preserveOrder });
+      invalidateProjectFileCache(activeProjectRoot);
+      watchProjectDir(activeProjectRoot);
+      emitPluginsChanged(await pluginRegistry.scan(activeProjectRoot));
+      if (typeof conversationId === 'string' && conversationId.trim()) {
+        try {
+          store.setConversationProjectRoot(conversationId.trim(), activeProjectRoot);
+        } catch {}
+      }
+      logger.info('workspace', 'Switched active project workspace', {
+        projectRoot: activeProjectRoot,
+        conversationId: conversationId || null,
+      });
+      return inspectRepository(activeProjectRoot);
+    }
+
+    function resolveConversationProjectRoot(conversationId, fallbackRoot = null) {
+      if (typeof conversationId === 'string' && conversationId.trim()) {
+        const convRoot = store.getConversationProjectRoot(conversationId.trim());
+        if (convRoot && isExistingDir(convRoot)) return convRoot;
+      }
+      if (fallbackRoot && isExistingDir(fallbackRoot)) return fallbackRoot;
+      return activeProjectRoot;
+    }
+
+    function stopAndDeleteConversation(conversationId) {
+      if (typeof conversationId !== 'string' || !conversationId) throw new Error('Invalid conversationId');
+      try { turnQueue.stopConversation(conversationId, { silent: true }); } catch {}
+      const ACTIVE_OR_PENDING_STATES = new Set([
+        'CREATED', 'BLOCKED', 'READY', 'RUNNING', 'WAITING_APPROVAL', 'WAITING_AGENT', 'CANCEL_REQUESTED',
+      ]);
+      const runIds = store.listConversationRunIds(conversationId);
+      for (const runId of runIds) {
+        try {
+          const wf = store.getWorkflowSessionByRun(runId);
+          if (wf && !['completed'].includes(wf.phase)) {
+            orchestrator.pauseAgyCodexWorkflow(wf.workId, '对话已删除');
+          }
+        } catch {}
+        const hasPendingApproval = Boolean(
+          store.db.prepare("SELECT 1 FROM sa_approvals WHERE run_id=? AND decision='pending' LIMIT 1").get(runId),
+        );
+        const hasActiveOrPendingTask = store.tasks(runId).some(t => ACTIVE_OR_PENDING_STATES.has(t.state));
+        if (orchestrator.isWorkflowRunning(runId) || hasPendingApproval || hasActiveOrPendingTask) {
+          try { orchestrator.cancelRun(runId); } catch {}
+        }
+      }
+      const result = store.deleteConversation(conversationId);
+      evictWarmAcpSession(conversationId);
+      if (activeDirectConversations.has(conversationId)) {
+        activeDirectConversations.delete(conversationId);
+        emitConversationReplying(conversationId, false);
+      }
+      return result;
+    }
+
+    function assertSafeToTrashProjectDir(rawDirPath) {
+      if (typeof rawDirPath !== 'string' || !rawDirPath.trim()) {
+        const err = new Error('无效的目录路径');
+        err.code = 'PROTECTED_DIRECTORY';
+        throw err;
+      }
+      if (!isAllowedProjectDir(rawDirPath.trim())) {
+        const err = new Error('仅允许操作已添加到工作空间的项目目录');
+        err.code = 'PATH_OUT_OF_BOUNDS';
+        throw err;
+      }
+      const clean = canonicalDir(rawDirPath);
+      if (!clean || !isExistingDir(clean)) {
+        const err = new Error('目标目录在磁盘上已不存在，建议直接从左侧移除');
+        err.code = 'PROJECT_ROOT_NOT_FOUND';
+        throw err;
+      }
+      const home = canonicalDir(app.getPath('home'));
+      const tmpRoot = canonicalDir(os.tmpdir());
+      const orcaAppRoot = canonicalDir(fileURLToPath(new URL('.', import.meta.url)));
+      const protectedExact = new Set([
+        '/',
+        home,
+        tmpRoot,
+        orcaAppRoot,
+        '/System',
+        '/Library',
+        '/Applications',
+        '/Users',
+        '/Volumes',
+        '/usr',
+        '/bin',
+        '/sbin',
+        '/etc',
+        '/var',
+        '/private',
+        '/private/var',
+        '/private/etc',
+        ...['Desktop', 'Documents', 'Downloads', 'Library', 'Movies', 'Music', 'Pictures', 'Applications']
+          .map(sub => canonicalDir(path.join(home, sub))),
+      ].filter(Boolean));
+
+      const isVolumeRoot = /^\/Volumes\/[^/]+$/.test(clean);
+      const isAncestorOfApp = Boolean(orcaAppRoot && orcaAppRoot.startsWith(clean + path.sep));
+      if (protectedExact.has(clean) || isVolumeRoot || isAncestorOfApp) {
+        const err = new Error('受保护的系统目录、用户主目录或应用自身目录不允许移到废纸篓');
+        err.code = 'PROTECTED_DIRECTORY';
+        throw err;
+      }
+      return clean;
+    }
+
     handle('project:inspect', () => inspectRepository(activeProjectRoot));
     handle('project:changes', () => getWorkingTreeChanges(activeProjectRoot));
     handle('project:file_diff', filePath => {
@@ -1099,7 +1312,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
           matchedWs = taskId
             ? run.workspaces.find(w => w.taskId === taskId)
             : run.workspaces.filter(w => w.status === 'INTEGRATED' || w.status === 'COMPLETED').at(-1);
-          cwd = matchedWs?.rootPath || run.projectRoot || activeProjectRoot;
+          cwd = matchedWs?.rootPath || resolveConversationProjectRoot(run.conversationId, run.projectRoot);
         } catch {}
       }
       return runWorkspaceTests({
@@ -1113,44 +1326,289 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
         headCommit: matchedWs?.headCommit ?? null,
       });
     });
-    handle('project:pick', async () => {
+    handle('project:pick', async (opts = {}) => {
       const result = await dialog.showOpenDialog(mainWin, {
         title: '选择工作空间目录',
-        properties: ['openDirectory'],
+        properties: ['openDirectory', 'createDirectory'],
         defaultPath: activeProjectRoot,
       });
       if (result.canceled || !result.filePaths?.length) {
-        return inspectRepository(activeProjectRoot);
+        const current = await inspectRepository(activeProjectRoot);
+        return { ...current, canceled: true };
       }
-      activeProjectRoot = result.filePaths[0];
-      currentSettings = await appSettings.recordRecentProject(activeProjectRoot);
-      watchProjectDir(activeProjectRoot);
-      emitPluginsChanged(await pluginRegistry.scan(activeProjectRoot));
-      logger.info('workspace', 'Switched active project workspace', { projectRoot: activeProjectRoot });
-      return inspectRepository(activeProjectRoot);
+      const conversationId = typeof opts?.conversationId === 'string' ? opts.conversationId : null;
+      const next = await switchActiveWorkspace(result.filePaths[0], { conversationId });
+      return { ...next, canceled: false };
     });
-    handle('project:select_recent', async dirPath => {
+    handle('project:select_recent', async (dirPath, opts = {}) => {
       if (typeof dirPath !== 'string' || !dirPath.trim()) throw new Error('Invalid project path');
       const clean = dirPath.trim();
-      const allowed = new Set([...(currentSettings.recentProjects || []), defaultProjectRoot, activeProjectRoot]);
-      if (!allowed.has(clean)) {
+      if (!isAllowedProjectDir(clean)) {
         const err = new Error('仅允许切换到已通过系统目录选择器授权的最近工作空间');
         err.code = 'PATH_OUT_OF_BOUNDS';
         throw err;
       }
       if (!isExistingDir(clean)) throw new Error('目标工作空间目录不存在');
-      activeProjectRoot = clean;
-      currentSettings = await appSettings.recordRecentProject(activeProjectRoot);
-      watchProjectDir(activeProjectRoot);
-      emitPluginsChanged(await pluginRegistry.scan(activeProjectRoot));
-      return inspectRepository(activeProjectRoot);
+      const conversationId = opts?.bindConversation && typeof opts?.conversationId === 'string'
+        ? opts.conversationId
+        : null;
+      return switchActiveWorkspace(clean, { conversationId, preserveOrder: true });
+    });
+    handle('project:remove_recent', async dirPath => {
+      if (typeof dirPath !== 'string' || !dirPath.trim()) throw new Error('Invalid project path');
+      currentSettings = await appSettings.removeRecentProject(dirPath.trim());
+      return {
+        recentProjects: currentSettings.recentProjects,
+        lastProjectRoot: currentSettings.lastProjectRoot,
+        projectMeta: currentSettings.projectMeta,
+      };
+    });
+    handle('project:can_trash', dirPath => {
+      try {
+        const clean = assertSafeToTrashProjectDir(dirPath);
+        return { canTrash: true, path: clean, reason: '' };
+      } catch (err) {
+        return { canTrash: false, path: '', reason: err?.message || '不允许移到废纸篓' };
+      }
+    });
+    handle('project:open_in_finder', async dirPath => {
+      if (typeof dirPath !== 'string' || !dirPath.trim()) throw new Error('Invalid project path');
+      if (!isAllowedProjectDir(dirPath.trim())) {
+        const err = new Error('仅允许打开已授权的工作空间目录');
+        err.code = 'PATH_OUT_OF_BOUNDS';
+        throw err;
+      }
+      const clean = canonicalDir(dirPath.trim());
+      if (!isExistingDir(clean)) throw new Error('目标目录不存在');
+      const errMsg = await shell.openPath(clean);
+      if (errMsg) throw new Error(errMsg);
+      return { ok: true, path: clean };
+    });
+    handle('project:update', async (payload = {}) => {
+      const oldRaw = typeof payload?.oldPath === 'string' ? payload.oldPath.trim() : '';
+      if (!oldRaw || !isAllowedProjectDir(oldRaw)) {
+        const err = new Error('原项目目录不在已授权列表中');
+        err.code = 'PATH_OUT_OF_BOUNDS';
+        throw err;
+      }
+      const oldClean = canonicalDir(oldRaw);
+      const newRaw = typeof payload?.newPath === 'string' && payload.newPath.trim() ? payload.newPath.trim() : '';
+      let targetClean = oldClean;
+      if (newRaw && canonicalDir(newRaw) !== oldClean) {
+        const resolvedNew = canonicalDir(newRaw);
+        if (!isExistingDir(resolvedNew)) {
+          throw new Error('所选新目录不存在');
+        }
+        const homeClean = canonicalDir(app.getPath('home'));
+        const insideHome = resolvedNew === homeClean || resolvedNew.startsWith(homeClean + path.sep);
+        if (!isAllowedProjectDir(resolvedNew) && !authorizedParentDirs.has(resolvedNew) && !insideHome) {
+          const err = new Error('请先通过系统目录选择器选择新目录');
+          err.code = 'PATH_OUT_OF_BOUNDS';
+          throw err;
+        }
+        targetClean = resolvedNew;
+      }
+
+      const dirChanged = targetClean !== oldClean;
+      const displayName = payload?.displayName !== undefined ? String(payload.displayName ?? '') : undefined;
+      currentSettings = await appSettings.updateProjectEntry({
+        oldPath: oldClean,
+        newPath: targetClean,
+        displayName,
+      });
+
+      if (dirChanged) {
+        store.relocateProjectRoot([oldRaw, path.resolve(oldRaw), oldClean], targetClean);
+      }
+      if (dirChanged && canonicalDir(activeProjectRoot) === oldClean) {
+        await switchActiveWorkspace(targetClean, { preserveOrder: true });
+      }
+      const repo = activeProjectRoot && isExistingDir(activeProjectRoot)
+        ? await inspectRepository(activeProjectRoot)
+        : await inspectRepository(null);
+      return {
+        projectRoot: targetClean,
+        recentProjects: currentSettings.recentProjects,
+        lastProjectRoot: currentSettings.lastProjectRoot,
+        projectMeta: currentSettings.projectMeta,
+        repo,
+      };
+    });
+    handle('project:remove', async (payload = {}) => {
+      const dirPath = typeof payload?.dirPath === 'string' ? payload.dirPath.trim() : '';
+      if (!dirPath || !isAllowedProjectDir(dirPath)) {
+        const err = new Error('目标项目不在已授权列表中');
+        err.code = 'PATH_OUT_OF_BOUNDS';
+        throw err;
+      }
+      const moveToTrash = Boolean(payload?.moveToTrash);
+      const deleteConversations = payload?.deleteConversations !== false;
+      const clean = canonicalDir(dirPath);
+      const variants = [dirPath, path.resolve(dirPath), clean];
+
+      if (moveToTrash) {
+        assertSafeToTrashProjectDir(dirPath);
+      }
+
+      const deletedConversationIds = [];
+      if (deleteConversations) {
+        const convIds = store.listConversationIdsByProjectRoot(variants);
+        for (const cid of convIds) {
+          stopAndDeleteConversation(cid);
+          deletedConversationIds.push(cid);
+        }
+      }
+
+      const wasActive = canonicalDir(activeProjectRoot) === clean;
+      if (wasActive || moveToTrash) {
+        shutdownAllWarmAcpSessions();
+        invalidateProjectFileCache(clean);
+        if (wasActive) watchProjectDir(null);
+      }
+
+      if (moveToTrash) {
+        await shell.trashItem(clean);
+      }
+
+      currentSettings = await appSettings.removeRecentProject(clean);
+
+      let activeRepo = null;
+      if (wasActive) {
+        const nextRoot = (currentSettings.recentProjects || []).find(p => isExistingDir(p)) || '';
+        if (nextRoot) {
+          activeRepo = await switchActiveWorkspace(nextRoot, { preserveOrder: true });
+        } else {
+          activeProjectRoot = '';
+          watchProjectDir(null);
+          emitPluginsChanged(await pluginRegistry.scan(null));
+          activeRepo = await inspectRepository(null);
+        }
+      } else {
+        activeRepo = activeProjectRoot && isExistingDir(activeProjectRoot)
+          ? await inspectRepository(activeProjectRoot)
+          : await inspectRepository(null);
+      }
+
+      logger.info('workspace', moveToTrash ? 'Moved project directory to Trash' : 'Removed project from workspace list', {
+        projectRoot: clean,
+        deletedConversations: deletedConversationIds.length,
+        moveToTrash,
+      });
+
+      return {
+        removed: clean,
+        trashed: moveToTrash,
+        deletedConversationIds,
+        recentProjects: currentSettings.recentProjects,
+        lastProjectRoot: currentSettings.lastProjectRoot,
+        projectMeta: currentSettings.projectMeta,
+        activeRepo,
+      };
+    });
+    handle('project:default_parent_dir', () => ({
+      parentDir: getDefaultParentDir(),
+      homeDir: app.getPath('home'),
+      activeProjectRoot,
+    }));
+    handle('project:pick_parent_dir', async defaultPath => {
+      const fallback = typeof defaultPath === 'string' && isExistingDir(defaultPath.trim())
+        ? defaultPath.trim()
+        : getDefaultParentDir();
+      const result = await dialog.showOpenDialog(mainWin, {
+        title: '选择保存父目录',
+        properties: ['openDirectory', 'createDirectory'],
+        defaultPath: fallback,
+      });
+      if (result.canceled || !result.filePaths?.length) {
+        return { canceled: true, dirPath: null };
+      }
+      const chosen = path.resolve(result.filePaths[0]);
+      authorizedParentDirs.add(chosen);
+      return { canceled: false, dirPath: chosen };
+    });
+    handle('project:create', async (payload = {}) => {
+      const parentDir = isAllowedParentDir(payload?.parentDir);
+      const name = typeof payload?.name === 'string' ? payload.name : '';
+      const initGit = payload?.initGit !== false;
+      const startNewConversation = Boolean(payload?.startNewConversation);
+      const conversationId = !startNewConversation && typeof payload?.conversationId === 'string'
+        ? payload.conversationId
+        : null;
+      const repo = await createLocalProject({ parentDir, name, initGit });
+      const switched = await switchActiveWorkspace(repo.rootPath, { conversationId });
+      return {
+        repo: switched,
+        projectRoot: switched.rootPath,
+        startNewConversation,
+      };
+    });
+    handle('project:clone', async (payload = {}) => {
+      if (activeCloneController) {
+        const err = new Error('已有远程仓库正在拉取，请等待完成或先取消');
+        err.code = 'CLONE_IN_PROGRESS';
+        throw err;
+      }
+      const parentDir = isAllowedParentDir(payload?.parentDir);
+      const url = typeof payload?.url === 'string' ? payload.url : '';
+      const folderName = typeof payload?.folderName === 'string' ? payload.folderName : '';
+      const shallow = Boolean(payload?.shallow);
+      const startNewConversation = Boolean(payload?.startNewConversation);
+      const conversationId = !startNewConversation && typeof payload?.conversationId === 'string'
+        ? payload.conversationId
+        : null;
+
+      activeCloneController = new AbortController();
+      try {
+        const cloned = await cloneRemoteRepository({
+          url,
+          parentDir,
+          folderName,
+          shallow,
+          signal: activeCloneController.signal,
+          onProgress: progress => {
+            if (mainWin && !mainWin.isDestroyed()) {
+              mainWin.webContents.send('project:clone_progress', progress);
+            }
+          },
+        });
+        const switched = await switchActiveWorkspace(cloned.targetDir, { conversationId });
+        return {
+          repo: switched,
+          projectRoot: switched.rootPath,
+          remoteUrl: cloned.remoteUrl,
+          startNewConversation,
+        };
+      } finally {
+        activeCloneController = null;
+      }
+    });
+    handle('project:clone_cancel', () => {
+      if (!activeCloneController) return { canceled: false };
+      activeCloneController.abort();
+      return { canceled: true };
+    });
+    handle('conversations:set_project', async (conversationId, dirPath) => {
+      if (typeof conversationId !== 'string' || !conversationId.trim()) {
+        throw new Error('Invalid conversationId');
+      }
+      if (typeof dirPath !== 'string' || !dirPath.trim()) {
+        throw new Error('Invalid project path');
+      }
+      const clean = dirPath.trim();
+      if (!isAllowedProjectDir(clean)) {
+        const err = new Error('仅允许切换到已授权的工作空间目录');
+        err.code = 'PATH_OUT_OF_BOUNDS';
+        throw err;
+      }
+      const repo = await switchActiveWorkspace(clean, { conversationId: conversationId.trim(), preserveOrder: true });
+      return { conversationId: conversationId.trim(), projectRoot: repo.rootPath, repo };
     });
     handle('project:tree', relDir => {
-      const safeRel = typeof relDir === 'string' ? relDir.slice(0, 512) : '';
+      const safeRel = typeof relDir === 'string' ? relDir.slice(0, 1024) : '';
       return listProjectTree(activeProjectRoot, safeRel);
     });
     handle('project:read_file', relPath => {
-      if (typeof relPath !== 'string' || !relPath.trim() || relPath.length > 512) {
+      if (typeof relPath !== 'string' || !relPath.trim() || relPath.length > 1024) {
         throw new Error('Invalid file path');
       }
       return readSafeProjectFile(activeProjectRoot, relPath);
@@ -1198,38 +1656,11 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       if (typeof conversationId !== 'string' || !conversationId) throw new Error('Invalid conversationId');
       return store.renameConversation(conversationId, title);
     });
-    handle('conversations:delete', conversationId => {
-      if (typeof conversationId !== 'string' || !conversationId) throw new Error('Invalid conversationId');
-      try { turnQueue.stopConversation(conversationId, { silent: true }); } catch {}
-      const ACTIVE_OR_PENDING_STATES = new Set([
-        'CREATED', 'BLOCKED', 'READY', 'RUNNING', 'WAITING_APPROVAL', 'WAITING_AGENT', 'CANCEL_REQUESTED',
-      ]);
-      const runIds = store.listConversationRunIds(conversationId);
-      for (const runId of runIds) {
-        try {
-          const wf = store.getWorkflowSessionByRun(runId);
-          if (wf && !['completed'].includes(wf.phase)) {
-            orchestrator.pauseAgyCodexWorkflow(wf.workId, '对话已删除');
-          }
-        } catch {}
-        const hasPendingApproval = Boolean(
-          store.db.prepare("SELECT 1 FROM sa_approvals WHERE run_id=? AND decision='pending' LIMIT 1").get(runId),
-        );
-        const hasActiveOrPendingTask = store.tasks(runId).some(t => ACTIVE_OR_PENDING_STATES.has(t.state));
-        if (orchestrator.isWorkflowRunning(runId) || hasPendingApproval || hasActiveOrPendingTask) {
-          try { orchestrator.cancelRun(runId); } catch {}
-        }
-      }
-      const result = store.deleteConversation(conversationId);
-      if (activeDirectConversations.has(conversationId)) {
-        activeDirectConversations.delete(conversationId);
-        emitConversationReplying(conversationId, false);
-      }
-      return result;
-    });
+    handle('conversations:delete', conversationId => stopAndDeleteConversation(conversationId));
     handle('conversations:rollback', (conversationId, messageId, inclusive = true) => {
       if (typeof conversationId !== 'string' || !conversationId) throw new Error('Invalid conversationId');
       if (typeof messageId !== 'string' || !messageId) throw new Error('Invalid messageId');
+      evictWarmAcpSession(conversationId);
       return store.rollbackMessages(conversationId, messageId, { inclusive: inclusive !== false });
     });
     handle('conversations:fork', (conversationId, upToMessageId = null, title = null) => {
@@ -1242,6 +1673,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     });
     handle('runs:history', () => store.history().map(rec => ({
       ...rec,
+      projectRoot: rec.projectRoot ? canonicalDir(rec.projectRoot) : null,
       isReplying: activeDirectConversations.has(rec.id),
       execution: turnQueue.getExecutionState(rec.id),
     })));
@@ -1322,6 +1754,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     handle('conversations:steer', payload => turnQueue.steerConversation(payload || {}));
     handle('conversations:stop', conversationId => {
       clearPendingDirectApprovalsForConversation(conversationId);
+      evictWarmAcpSession(conversationId);
       return turnQueue.stopConversation(conversationId);
     });
 
@@ -1413,11 +1846,24 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     async function executeFollowUpTurn({ runId, text, team, mentions, executionMode, extra = {} }) {
       const run = store.getRun(runId);
       const isSteerCheckpoint = Boolean(extra?.isSteerCheckpoint);
-      if (!isSteerCheckpoint && run.workflowSession?.mode === 'agy_codex_accept' && run.workflowSession.phase !== 'completed') {
-        const guidanceRes = orchestrator.addAgyCodexGuidance(run.workflowSession.workId, text.trim());
+      if (!isSteerCheckpoint && isDuoWorkflowMode(run.workflowSession?.mode) && !['completed', 'aborted', 'stopped'].includes(run.workflowSession.phase)) {
+        const wasWaitingInput = run.workflowSession.phase === 'waiting_user_input';
+        const guidanceRes = orchestrator.addDuoGuidance(run.workflowSession.workId, text.trim(), {
+          targetRole: extra?.targetRole || null,
+        });
+        if (wasWaitingInput) {
+          void orchestrator.resumeDuoWorkflow(run.workflowSession.workId, {
+            awaitLoop: false,
+            settings: currentSettings,
+            targetRole: guidanceRes.targetRole,
+          }).catch(() => {});
+        }
         const latestRun = store.getRun(guidanceRes.session?.currentRunId || runId);
+        const targetLabel = guidanceRes.targetRole === 'builder' ? '施工方' : '主导者';
         return {
-          reply: `已补充引导到「反重力开发 · Codex 独立验收」当前第 ${guidanceRes.session?.currentRoundNo || 1} 轮流程。`,
+          reply: wasWaitingInput
+            ? `已将你的回复送达${targetLabel}（第 ${guidanceRes.session?.currentRoundNo || 1} 轮），协作继续推进。`
+            : `已将补充引导送达${targetLabel}（第 ${guidanceRes.session?.currentRoundNo || 1} 轮）。`,
           addedTasks: [],
           run: {
             ...latestRun,
@@ -1489,7 +1935,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
           resolvedMentions,
           skillContexts: directives.skillContexts,
           goalMode: directives.goalMode,
-          projectRoot: run.projectRoot || activeProjectRoot,
+          projectRoot: resolveConversationProjectRoot(run.conversationId, run.projectRoot),
           runtimeMode,
           interactionMode,
           sessionGrants: sessionPermissionGrants,
@@ -1584,7 +2030,8 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
         : extractMentionsFromText(directives.text, roles, allAgents);
 
       // Enforce T02 immediately before reserving or calling the supervisor model.
-      const resolvedMentions = executionMode === 'agy_codex_accept'
+      const isDuoMode = isDuoWorkflowMode(executionMode);
+      const resolvedMentions = isDuoMode
         ? []
         : resolveMentions(rawMentions, roles, allAgents, team);
       const coordMeta = await syncCoordinatorMeta();
@@ -1595,10 +2042,11 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       const historyMessages = store.listMessages(conversation);
       const { runtimeMode, interactionMode } = resolveEffectiveConversationModes(conversation, extra);
       const { contextText, cleanAttachments, cleanFileRefs } = await buildTurnAttachmentAndFileContext(extra);
+      const turnProjectRoot = resolveConversationProjectRoot(conversation);
       store.upsertConversation({
         id: conversation,
         title: goal.trim().slice(0, 120) || '新对话',
-        projectRoot: activeProjectRoot,
+        projectRoot: turnProjectRoot,
       });
       if (extra?.runtimeMode !== undefined || extra?.interactionMode !== undefined) {
         store.setConversationModes(conversation, {
@@ -1620,7 +2068,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
           interactionMode,
           ...(cleanAttachments.length ? { attachments: cleanAttachments } : {}),
           ...(cleanFileRefs.length ? { fileReferences: cleanFileRefs } : {}),
-          ...(executionMode === 'agy_codex_accept' ? { workflowMode: 'agy_codex_accept' } : {}),
+          ...(isDuoMode ? { workflowMode: WORKFLOW_MODE_DUO } : {}),
         },
       });
 
@@ -1638,25 +2086,32 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       activeDirectConversations.add(conversation);
       emitConversationReplying(conversation, true, null);
       try {
-        if (executionMode === 'agy_codex_accept') {
-          const started = await orchestrator.startAgyCodexWorkflow({
+        if (isDuoMode) {
+          const duoCfg = extra?.duoConfig && typeof extra.duoConfig === 'object' ? extra.duoConfig : {};
+          const started = await orchestrator.startDuoWorkflow({
+            ...duoCfg,
+            mode: executionMode,
             goal: `${directives.text || goal.trim()}${contextText}`,
             conversationId: conversation,
-            projectRoot: activeProjectRoot,
+            projectRoot: turnProjectRoot,
             request,
             mentions: resolvedMentions,
             budget: store.policy,
             skipUserMessage: true,
             userMessageId: userMsg.id,
             agents: allAgents,
+            settings: currentSettings,
+            runtimeMode,
+            interactionMode,
             autoStart: true,
+            awaitLoop: false,
           });
           emittedRunId = started.runId;
           turnHandle.updateRunId(emittedRunId);
           void started.loopPromise?.catch(() => {});
           return {
             mode: 'orchestrate',
-            workflowMode: 'agy_codex_accept',
+            workflowMode: WORKFLOW_MODE_DUO,
             workId: started.workId,
             runId: started.runId,
             workflowSession: started.workflowSession,
@@ -1679,7 +2134,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
           skillContexts: directives.skillContexts,
           goalMode: directives.goalMode,
           acpCommand: directives.acpCommand,
-          projectRoot: activeProjectRoot,
+          projectRoot: turnProjectRoot,
           runtimeMode,
           interactionMode,
           sessionGrants: sessionPermissionGrants,
@@ -1733,7 +2188,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
         const recorded = store.record(goal, enrichedPlan, request, {
           conversation,
           mentions: resolvedMentions,
-          projectRoot: activeProjectRoot,
+          projectRoot: turnProjectRoot,
           budget: store.policy,
           skipUserMessage: true,
           userMessageId: userMsg.id,
@@ -1873,22 +2328,32 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     handle('delivery:list_work', workId => store.listDeliveriesForWork(workId));
     handle('workflow:pause', workId => {
       if (typeof workId !== 'string' || !workId.trim()) throw new Error('Invalid workId');
-      return orchestrator.pauseAgyCodexWorkflow(workId.trim());
+      return orchestrator.pauseDuoWorkflow(workId.trim());
     });
     handle('workflow:resume', async workId => {
       if (typeof workId !== 'string' || !workId.trim()) throw new Error('Invalid workId');
-      return orchestrator.resumeAgyCodexWorkflow(workId.trim(), { awaitLoop: false });
+      return orchestrator.resumeDuoWorkflow(workId.trim(), { awaitLoop: false, settings: currentSettings });
     });
     handle('workflow:retry_verify', async workId => {
       if (typeof workId !== 'string' || !workId.trim()) throw new Error('Invalid workId');
-      return orchestrator.retryAgyCodexVerification(workId.trim(), { awaitLoop: false });
+      return orchestrator.retryDuoVerification(workId.trim(), { awaitLoop: false, settings: currentSettings });
     });
     handle('workflow:add_guidance', payload => {
       const workId = payload?.workId;
       const content = payload?.content;
       if (typeof workId !== 'string' || !workId.trim()) throw new Error('Invalid workId');
-      return orchestrator.addAgyCodexGuidance(workId.trim(), content);
+      return orchestrator.addDuoGuidance(workId.trim(), content, { targetRole: payload?.targetRole });
     });
+    handle('workflow:stop', payload => {
+      const workId = typeof payload === 'string' ? payload : payload?.workId;
+      const reason = typeof payload === 'object' ? payload?.reason : undefined;
+      if (typeof workId !== 'string' || !workId.trim()) throw new Error('Invalid workId');
+      return orchestrator.stopDuoWorkflow(workId.trim(), reason);
+    });
+    handle('duo:presets', () => ([
+      ...BUILTIN_DUO_PRESETS,
+      ...sanitizeDuoPresets(currentSettings.duoPresets),
+    ]));
     handle('workflow:handoffs', workId => {
       if (typeof workId !== 'string' || !workId.trim()) return [];
       return store.listHandoffsForWork(workId.trim(), { includeArtifacts: true });
@@ -1920,10 +2385,16 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       }
       antigravityAuthManager.cancelAll();
       antigravityInstaller.cancel();
+      if (activeCloneController) {
+        try { activeCloneController.abort(); } catch {}
+        activeCloneController = null;
+      }
       for (const [, entry] of pendingDirectApprovals.entries()) {
         try { entry.resolve('cancel'); } catch {}
       }
       pendingDirectApprovals.clear();
+      shutdownAllWarmAcpSessions();
+      try { orchestrator.duoWorkflow.shutdownAll(); } catch {}
       shutdownAllWorkers();
       pluginRegistry.shutdownAll();
       turnQueue.destroy();

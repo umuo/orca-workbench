@@ -375,17 +375,21 @@ test('board-model drops duplicate 执行中 badge/generic actions and attaches c
     }],
     workflowSession: {
       workId: 'w-verify',
-      mode: 'agy_codex_accept',
-      phase: 'verifying',
+      mode: 'duo',
+      leadAgentId: 'codex',
+      leadAgentName: 'Codex',
+      builderAgentId: 'antigravity',
+      builderAgentName: 'Antigravity',
+      phase: 'lead_reviewing',
       currentRoundNo: 2,
       priorFailedCount: 2,
       ownerLabel: 'Codex',
-      nextStep: 'Codex 独立验收',
+      nextStep: '主导者独立检查',
       paused: false,
     },
   });
   assert.equal(wfVerifyWork.column, 'running');
-  assert.equal(wfVerifyWork.badgeText, '第 2 轮 · Codex 验收');
+  assert.equal(wfVerifyWork.badgeText, '第 2 轮 · 主导者 (Codex) 检查');
   assert.match(wfVerifyWork.actionText, /正在复验 2 个失败用例/);
 
   const wfBlocked = classifyWorkCard({

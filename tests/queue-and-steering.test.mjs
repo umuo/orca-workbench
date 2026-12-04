@@ -1006,28 +1006,33 @@ test('Regression 3: Unknown delivery outcome on connection drop (live, checkpoin
   }
 });
 
-test('Regression: STEER_TARGET_CHANGED blocks stale handoff target and preserves draft/queue, and agy_codex_accept checkpoint steer stays 待投递 until injected', async () => {
+test('Regression: STEER_TARGET_CHANGED blocks stale handoff target and preserves draft/queue, and duo checkpoint steer stays 待投递 until injected', async () => {
   const { store, cleanup } = makeTempStore();
   const convId = randomUUID();
-  store.upsertConversation({ id: convId, title: '切换目标引导保护', workflowMode: 'agy_codex_accept' });
+  store.upsertConversation({ id: convId, title: '切换目标引导保护', workflowMode: 'duo' });
   const reqId = randomUUID();
   store.reserve(reqId, convId, '边界修复任务', ['antigravity', 'codex']);
   const [execTask] = store.record(
     '边界修复任务',
-    [{ id: 't1', agentId: 'antigravity', roleId: 'executor', roleName: '反重力开发', kind: 'execute', mode: 'workspace-write', objective: '修复边界条件', acceptance: 'ok', dependsOn: [] }],
+    [{ id: 't1', agentId: 'antigravity', roleId: 'builder', roleName: '施工方 · Antigravity', kind: 'execute', mode: 'workspace-write', objective: '修复边界条件', acceptance: 'ok', dependsOn: [] }],
     reqId,
-    { conversation: convId, workId: reqId, workflowMode: 'agy_codex_accept', roundNo: 1 },
+    { conversation: convId, workId: reqId, workflowMode: 'duo', roundNo: 1 },
   );
   store.createWorkflowSession({
     workId: reqId,
+    mode: 'duo',
     conversationId: convId,
     originalGoal: '边界修复任务',
+    leadAgentId: 'codex',
+    leadAgentName: 'Codex',
+    builderAgentId: 'antigravity',
+    builderAgentName: 'Antigravity',
     currentRunId: execTask.runId,
     currentRoundNo: 1,
-    phase: 'developing',
-    ownerRole: 'executor',
-    ownerLabel: '反重力',
-    nextStep: '反重力开发中',
+    phase: 'building',
+    ownerRole: 'builder',
+    ownerLabel: '施工方 · Antigravity',
+    nextStep: '施工方施工中',
   });
   store.db.prepare("UPDATE sa_tasks SET state='RUNNING' WHERE id=?").run(execTask.taskId);
 
@@ -1045,73 +1050,73 @@ test('Regression: STEER_TARGET_CHANGED blocks stale handoff target and preserves
     const codingExec = turnQueue.getExecutionState(convId);
     assert.equal(codingExec.steering.targetAmbiguous, true);
     assert.equal(codingExec.steering.targetAgentId, 'antigravity');
-    assert.equal(codingExec.steering.targetPhase, 'developing');
-    assert.match(codingExec.steering.targetSummary, /发给 反重力 · 第 1 轮/);
+    assert.equal(codingExec.steering.targetPhase, 'building');
+    assert.match(codingExec.steering.targetSummary, /发给 施工方 · Antigravity · 第 1 轮/);
 
-    // 1. Steer while Antigravity is running -> queued_for_checkpoint (not immediately applied!)
+    // 1. Steer while Builder is running -> queued_for_checkpoint (not immediately applied!)
     const steerAgy = await turnQueue.steerConversation({
       conversationId: convId,
-      content: '反重力注意空数组返回',
+      content: '施工方注意空数组返回',
       expectedRunId: codingExec.activeRunId,
       expectedTurnId: codingExec.activeTurnId,
       expectedTargetKey: codingExec.steering.targetExecutorKey,
       expectedAgentId: 'antigravity',
-      expectedPhase: 'developing',
-      expectedTargetLabel: '反重力',
+      expectedPhase: 'building',
+      expectedTargetLabel: '施工方 · Antigravity',
     });
     assert.equal(steerAgy.ok, true);
     assert.equal(steerAgy.steer.deliveryStatus, 'queued_for_checkpoint');
     assert.equal(steerAgy.steer.deliveredAt, null);
     assert.equal(steerAgy.steer.appliedAt, null);
 
-    // Also enqueue one queued item before target transitions to Codex
+    // Also enqueue one queued item before target transitions to Lead
     const queued = store.enqueueMessage({
       conversationId: convId,
       runId: execTask.runId,
-      content: '不要误发给 Codex 的引导',
-      workflowMode: 'agy_codex_accept',
+      content: '不要误发给主导者的引导',
+      workflowMode: 'duo',
     });
 
-    // 2. Handoff transitions to Codex verifier (verifying stage)
+    // 2. Handoff transitions to Lead reviewing stage
     store.db.prepare("UPDATE sa_tasks SET state='SUCCEEDED' WHERE id=?").run(execTask.taskId);
     const [verifyTask] = store.record(
       '边界修复任务',
-      [{ id: 'tv1', agentId: 'codex', roleId: 'verifier', roleName: 'Codex 验收', kind: 'verify', mode: 'read-only', objective: '独立验收', acceptance: 'ok', dependsOn: [] }],
+      [{ id: 'tv1', agentId: 'codex', roleId: 'lead', roleName: '主导者 · Codex', kind: 'review', mode: 'read-only', objective: '检查验收', acceptance: 'ok', dependsOn: [] }],
       reqId,
-      { conversation: convId, workId: reqId, workflowMode: 'agy_codex_accept', roundNo: 1 },
+      { conversation: convId, workId: reqId, workflowMode: 'duo', roundNo: 1 },
     );
     store.updateWorkflowSession(reqId, {
       currentRunId: verifyTask.runId,
       currentRoundNo: 1,
-      phase: 'verifying',
-      ownerRole: 'verifier',
-      ownerLabel: 'Codex',
-      nextStep: 'Codex 第 1 轮独立验收中',
+      phase: 'lead_reviewing',
+      ownerRole: 'lead',
+      ownerLabel: '主导者 · Codex',
+      nextStep: '主导者第 1 轮检查中',
     });
     store.db.prepare("UPDATE sa_tasks SET state='RUNNING' WHERE id=?").run(verifyTask.taskId);
 
     const verifyingExec = turnQueue.getExecutionState(convId);
     assert.equal(verifyingExec.steering.targetAgentId, 'codex');
-    assert.equal(verifyingExec.steering.targetPhase, 'verifying');
-    assert.match(verifyingExec.steering.targetSummary, /发给 Codex · 第 1 轮验收/);
+    assert.equal(verifyingExec.steering.targetPhase, 'lead_reviewing');
+    assert.match(verifyingExec.steering.targetSummary, /发给 主导者 · Codex · 第 1 轮/);
 
-    // 3. Stale direct steer targeting Antigravity must return STEER_TARGET_CHANGED & NOT deliver to Codex
+    // 3. Stale direct steer targeting Builder must return STEER_TARGET_CHANGED & NOT deliver to Lead
     const staleDirect = await turnQueue.steerConversation({
       conversationId: convId,
-      content: '原本给反重力的提示',
+      content: '原本给施工方的提示',
       expectedRunId: codingExec.activeRunId,
       expectedTurnId: codingExec.activeTurnId,
       expectedTargetKey: codingExec.steering.targetExecutorKey,
       expectedAgentId: 'antigravity',
-      expectedPhase: 'developing',
-      expectedTargetLabel: '反重力',
+      expectedPhase: 'building',
+      expectedTargetLabel: '施工方 · Antigravity',
     });
     assert.equal(staleDirect.ok, false);
     assert.equal(staleDirect.code, 'STEER_TARGET_CHANGED');
-    assert.equal(staleDirect.originalText, '原本给反重力的提示');
-    assert.equal(staleDirect.currentTargetName, 'Codex');
+    assert.equal(staleDirect.originalText, '原本给施工方的提示');
+    assert.equal(staleDirect.currentTargetName, '主导者 · Codex');
 
-    // 4. Stale promoteQueuedToSteer targeting Antigravity must also restore queue item & reject
+    // 4. Stale promoteQueuedToSteer targeting Builder must also restore queue item & reject
     const stalePromote = await turnQueue.promoteQueuedToSteer({
       conversationId: convId,
       itemId: queued.item.id,
@@ -1119,22 +1124,22 @@ test('Regression: STEER_TARGET_CHANGED blocks stale handoff target and preserves
       expectedTurnId: codingExec.activeTurnId,
       expectedTargetKey: codingExec.steering.targetExecutorKey,
       expectedAgentId: 'antigravity',
-      expectedPhase: 'developing',
-      expectedTargetLabel: '反重力',
+      expectedPhase: 'building',
+      expectedTargetLabel: '施工方 · Antigravity',
     });
     assert.equal(stalePromote.ok, false);
     assert.equal(stalePromote.code, 'STEER_TARGET_CHANGED');
     assert.equal(stalePromote.restoredToQueue, true);
     assert.equal(store.getQueueState(convId).items.length, 1);
 
-    // 5. Mark checkpoint steers applied strictly per target agent (Codex injection does NOT mark Antigravity's steer!)
+    // 5. Mark checkpoint steers applied strictly per target agent (Lead injection does NOT mark Builder's steer!)
     store.markCheckpointSteersAppliedForWorkflow({
       conversationId: convId,
       workId: reqId,
       roundNo: 1,
-      stage: 'verifying',
+      stage: 'lead_reviewing',
       targetAgentId: 'codex',
-      targetAgentName: 'Codex',
+      targetAgentName: '主导者 · Codex',
     });
     assert.equal(store.listSteers(convId).find(s => s.id === steerAgy.steer.id)?.deliveryStatus, 'queued_for_checkpoint');
 
@@ -1142,9 +1147,9 @@ test('Regression: STEER_TARGET_CHANGED blocks stale handoff target and preserves
       conversationId: convId,
       workId: reqId,
       roundNo: 2,
-      stage: 'reworking',
+      stage: 'building',
       targetAgentId: 'antigravity',
-      targetAgentName: '反重力',
+      targetAgentName: '施工方 · Antigravity',
     });
     const appliedRec = store.listSteers(convId).find(s => s.id === steerAgy.steer.id);
     assert.equal(appliedRec?.deliveryStatus, 'applied');

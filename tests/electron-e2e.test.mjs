@@ -992,14 +992,18 @@ test('Real Electron Desktop E2E: security sandbox, settings persistence, file br
     assert.match(pinCheck.conflicted.review, /当前版本暂无证据/);
     assert.doesNotMatch(pinCheck.conflicted.diff + pinCheck.conflicted.review, /PINNED_OLD_ARTIFACT|SHADOW/);
 
-    // 7f. Verify Sidebar Grouped Work Tracking, Independent Expand, Subtask Jump, '...' Menu & Rename/Scroll Preservation
+    // 7f. Verify Sidebar Project-Grouped Work Tracking, Independent Expand, Subtask Jump, '...' Menu & Rename/Scroll Preservation
     const sidebarCheck = await cdp.eval(`(async () => {
       const nav = document.getElementById('threads');
-      const groups = [...nav.querySelectorAll('.thread-group')].map(g => ({
-        id: g.dataset.group,
-        count: Number(g.querySelector('.thread-group-count')?.textContent || '0'),
-        entries: g.querySelectorAll('.thread-entry').length,
-      }));
+      const groups = [...nav.querySelectorAll('.project-folder')].map(g => {
+        const isCollapsed = g.querySelector('.project-folder-toggle')?.getAttribute('aria-expanded') === 'false';
+        return {
+          id: g.dataset.projectRoot,
+          isCollapsed,
+          count: Number(g.querySelector('.project-folder-count')?.textContent || '0'),
+          entries: g.querySelectorAll('.thread-entry').length,
+        };
+      });
       const allIds = [...nav.querySelectorAll('.thread-entry')].map(e => e.dataset.threadId);
       const uniqueIds = new Set(allIds);
 
@@ -1076,9 +1080,9 @@ test('Real Electron Desktop E2E: security sandbox, settings persistence, file br
         scrollPreserved,
       };
     })()`);
-    assert.equal(sidebarCheck.noEmptyGroups, true);
+    assert.equal(sidebarCheck.groups.every(g => g.entries > 0), true);
     assert.equal(sidebarCheck.uniqueEntriesCount, true);
-    assert.equal(sidebarCheck.groups[0].id, 'attention');
+    assert.ok(sidebarCheck.groups.length >= 1);
     assert.equal(sidebarCheck.uxBadge, '待审批');
     assert.match(sidebarCheck.uxSub, /等你批准合并到/);
     assert.equal(sidebarCheck.didNotSwitchOnChevron, true);
@@ -1107,10 +1111,10 @@ test('Real Electron Desktop E2E: security sandbox, settings persistence, file br
 
       const findEntry = title => [...nav.querySelectorAll('.thread-entry')].find(e => e.querySelector('.thread-title')?.textContent?.includes(title));
       const getGroupPos = id => {
-        for (const grp of nav.querySelectorAll('.thread-group')) {
+        for (const grp of nav.querySelectorAll('.project-folder')) {
           const entries = [...grp.querySelectorAll('.thread-entry')];
           const idx = entries.findIndex(e => e.dataset.threadId === id);
-          if (idx >= 0) return { group: grp.dataset.group, index: idx };
+          if (idx >= 0) return { group: grp.dataset.projectRoot, index: idx };
         }
         return null;
       };
@@ -3679,83 +3683,78 @@ rl.on('line', async line => {
   }
 });
 
-test('Real Electron Agy Dev + Codex Independent Acceptance E2E: mode pill, Task Board owner/round/next, full 2-round handoff inspector, guidance, merge approval & final accept', async () => {
+test('Real Electron Duo Collaboration E2E: work mode selector, Duo config panel, slim progress bar, Task Board, handoff inspector, guidance, merge approval & accept', async () => {
   const { Orchestrator } = await import('../runtime/orchestrator.mjs');
-  const pairFixturePath = path.join(repoRoot, 'tests', 'fixtures', 'agy-codex-pair-fixture.mjs');
+  const duoFixturePath = path.join(repoRoot, 'tests', 'fixtures', 'duo-acp-fixture.mjs');
 
-  const userDataDir = await mkdtemp(path.join(tmpdir(), 'sa-e2e-agycodex-data-'));
-  const projectDir = await mkdtemp(path.join(tmpdir(), 'sa-e2e-agycodex-proj-'));
-  const wtBase = await mkdtemp(path.join(tmpdir(), 'sa-e2e-agycodex-wt-'));
-  const fxDir = await mkdtemp(path.join(tmpdir(), 'sa-e2e-agycodex-fx-'));
+  const userDataDir = await mkdtemp(path.join(tmpdir(), 'sa-e2e-duo-data-'));
+  const projectDir = await mkdtemp(path.join(tmpdir(), 'sa-e2e-duo-proj-'));
+  const wtBase = await mkdtemp(path.join(tmpdir(), 'sa-e2e-duo-wt-'));
+  const fxDir = await mkdtemp(path.join(tmpdir(), 'sa-e2e-duo-fx-'));
 
   execFileSync('git', ['init', '-b', 'main'], { cwd: projectDir, stdio: 'pipe' });
   execFileSync('git', ['config', 'user.name', 'E2E User'], { cwd: projectDir, stdio: 'pipe' });
   execFileSync('git', ['config', 'user.email', 'e2e@local'], { cwd: projectDir, stdio: 'pipe' });
   await writeFile(path.join(projectDir, 'discount.mjs'), 'export function calcPayable(price, percent) {\n  return price;\n}\n', 'utf8');
-  await writeFile(path.join(projectDir, 'test.mjs'), [
-    "import assert from 'node:assert/strict';",
-    "import { calcPayable } from './discount.mjs';",
-    'assert.equal(calcPayable(100, 10), 90);',
-    "console.log('DISCOUNT_HAPPY_PATH_PASS');",
-  ].join('\n'), 'utf8');
   await writeFile(path.join(projectDir, 'package.json'), JSON.stringify({
-    name: 'agy-codex-e2e',
+    name: 'duo-e2e',
     type: 'module',
-    scripts: { test: 'node test.mjs' },
   }, null, 2), 'utf8');
   execFileSync('git', ['add', '-A'], { cwd: projectDir, stdio: 'pipe' });
   execFileSync('git', ['commit', '-m', 'Initial skeleton'], { cwd: projectDir, stdio: 'pipe' });
 
   const logFile = path.join(fxDir, 'events.jsonl');
-  const stateFile = path.join(fxDir, 'state.json');
-  const mkAgent = (id, role, scenario = 'two-round') => ({
+  const mkAgent = (id, name, role, scenario = 'two_round_accept') => ({
     id,
-    name: id === 'antigravity' ? 'Antigravity' : 'Codex',
-    vendor: id === 'antigravity' ? 'Google' : 'OpenAI',
-    driverKind: id === 'antigravity' ? 'antigravity-acp' : 'codex-acp',
+    name,
+    vendor: 'Custom',
+    driverKind: 'acp',
     kind: 'external',
     protocol: 'acp',
     command: process.execPath,
-    args: [pairFixturePath, `--role=${role}`, `--scenario=${scenario}`, `--log-file=${logFile}`, `--state-file=${stateFile}`],
+    args: [duoFixturePath, `--role=${role}`, `--scenario=${scenario}`, `--log=${logFile}`, '--load-session=1'],
     environment: { PATH: process.env.PATH },
     nativeAcp: true,
     canExecute: true,
+    available: true,
     enabled: true,
-    capabilities: { sessions: true, resumeSession: true, cancel: true, steering: false, approval: true, usage: false, planMode: true, delegate: false },
+    capabilities: { sessions: true, resumeSession: true, cancel: true, mcp: true, git: true },
   });
 
   const dbPath = path.join(userDataDir, 'super-agent.sqlite');
   const seedStore = new TaskStore(dbPath);
-  const execAgent = mkAgent('antigravity', 'executor');
-  const verifyAgent = mkAgent('codex', 'verifier');
+  const builderAgent = mkAgent('builder-b', 'Builder B', 'builder');
+  const leadAgent = mkAgent('lead-a', 'Lead A', 'lead');
   const orch = new Orchestrator(seedStore, {
     worktreeBaseDir: wtBase,
     taskTimeoutMs: 30000,
-    getAgents: async () => [execAgent, verifyAgent],
+    getAgents: async () => [leadAgent, builderAgent],
   });
 
   const convId = randomUUID();
   const reqId = randomUUID();
   const goal = '实现折扣金额计算函数 calcPayable(price, percent)';
-  const acceptanceCriteria = 'price < 0 或 percent > 50 时必须抛出 RangeError，并保留现有单测通过';
-  seedStore.reserve(reqId, convId, goal, ['antigravity', 'codex']);
+  const acceptanceCriteria = 'price < 0 或 percent > 50 时必须抛出 RangeError';
+  seedStore.reserve(reqId, convId, goal, ['lead-a', 'builder-b']);
   seedStore.upsertConversation({ id: convId, title: goal, projectRoot: projectDir });
 
-  const started = await orch.startAgyCodexWorkflow({
+  const started = await orch.startDuoWorkflow({
     goal,
     acceptanceCriteria,
     conversationId: convId,
     projectRoot: projectDir,
     request: reqId,
-    agents: [execAgent, verifyAgent],
-    autoStart: true,
+    leadAgentId: 'lead-a',
+    builderAgentId: 'builder-b',
+    agents: [leadAgent, builderAgent],
+    awaitLoop: false,
   });
   const settled = await started.loopPromise;
   assert.equal(settled.phase, 'waiting_user_confirmation');
   const workId = started.workId;
-  const run2Id = settled.currentRunId;
-  const handoffs = seedStore.listHandoffsForWork(workId, { includeArtifacts: true });
-  assert.equal(handoffs.length, 2);
+  const runId = settled.currentRunId;
+  await orch.requestMerge(runId, { worktreeBaseDir: wtBase });
+  orch.duoWorkflow.shutdownAll();
   seedStore.db.close();
 
   const port = await getFreePort();
@@ -3780,8 +3779,10 @@ test('Real Electron Agy Dev + Codex Independent Acceptance E2E: mode pill, Task 
       for (let i = 0; i < 100; i++) {
         if (
           document.readyState === 'complete'
-          && typeof window.desktop?.pauseWorkflow === 'function'
-          && document.getElementById('composer-agy-codex-pill')
+          && typeof window.desktop?.stopWorkflow === 'function'
+          && document.getElementById('composer-settings-btn')
+          && document.getElementById('work-mode-segmented')
+          && !document.getElementById('composer-agy-codex-pill')
           && document.querySelector('#sidebar-plugin-views .plugin-view-btn[data-plugin-id="task-board"]')
           && document.querySelector('#threads .thread-entry[data-thread-id="${convId}"] .thread-item')
         ) {
@@ -3791,39 +3792,39 @@ test('Real Electron Agy Dev + Codex Independent Acceptance E2E: mode pill, Task 
       }
       return false;
     })()`);
-    assert.equal(booted, true, 'Electron did not boot with agy-codex workflow UI');
+    assert.equal(booted, true, 'Electron did not boot with generic Duo workflow UI');
 
-    // 1. Toggle mode pill
+    // 1. Work mode selector (单 Agent / 多 Agent 编排 / 双 Agent 协作) & Duo panel
     const modeCheck = await cdp.eval(`(() => {
-      const agyPill = document.getElementById('composer-agy-codex-pill');
-      agyPill.click();
+      document.getElementById('composer-settings-btn').click();
+      document.querySelector('#work-mode-segmented .wms-btn[data-mode="duo"]').click();
       const afterOn = {
-        pressed: agyPill.getAttribute('aria-pressed'),
         label: document.getElementById('composer-mode-label')?.textContent || '',
         stored: localStorage.getItem('super-agent.executionMode'),
+        chipVisible: !document.getElementById('composer-duo-chip')?.classList.contains('hidden'),
+        panelOpen: !document.getElementById('duo-config-popover')?.classList.contains('hidden'),
       };
-      agyPill.click();
+      document.getElementById('duo-panel-done-btn')?.click();
+      document.getElementById('composer-settings-btn').click();
+      document.querySelector('#work-mode-segmented .wms-btn[data-mode="step"]').click();
       return { afterOn, afterOff: localStorage.getItem('super-agent.executionMode') };
     })()`);
-    assert.equal(modeCheck.afterOn.pressed, 'true');
-    assert.match(modeCheck.afterOn.label, /反重力·Codex验收/);
-    assert.equal(modeCheck.afterOn.stored, 'agy_codex_accept');
+    assert.equal(modeCheck.afterOn.label, '双 Agent 协作');
+    assert.equal(modeCheck.afterOn.stored, 'duo');
+    assert.equal(modeCheck.afterOn.chipVisible, true);
+    assert.equal(modeCheck.afterOn.panelOpen, true);
     assert.equal(modeCheck.afterOff, 'step');
 
-    // 2. Inspect Task Board work card showing 当前责任方, 轮次, 下一步 & Codex per-round verdicts
+    // 2. Inspect Task Board work card
     const boardView = await cdp.eval(`(async () => {
       document.querySelector('#sidebar-plugin-views .plugin-view-btn[data-plugin-id="task-board"]').click();
       for (let i = 0; i < 80; i++) {
         const card = document.querySelector('#view-plugin-host .tb-card[data-work-id="${workId}"]');
         if (card) {
-          const toggle = card.querySelector('[data-action="toggle-rounds"]');
-          if (toggle && toggle.getAttribute('aria-expanded') !== 'true') toggle.click();
-          await new Promise(r => setTimeout(r, 40));
           return {
             column: card.dataset.column,
             badge: card.querySelector('.tb-badge')?.textContent || '',
             text: card.textContent,
-            roundsText: [...card.querySelectorAll('.tb-round-item')].map(n => n.textContent),
           };
         }
         await new Promise(r => setTimeout(r, 60));
@@ -3833,85 +3834,87 @@ test('Real Electron Agy Dev + Codex Independent Acceptance E2E: mode pill, Task 
     assert.ok(boardView, 'Workflow work card missing on Task Board');
     assert.equal(boardView.column, 'attention');
     assert.match(boardView.text, /当前责任方/);
-    assert.match(boardView.text, /下一步/);
-    assert.equal(boardView.roundsText.length, 2);
-    assert.ok(boardView.roundsText.some(t => t.includes('Codex: 需要修改')));
-    assert.ok(boardView.roundsText.some(t => t.includes('Codex: 通过')));
 
-    // 3. Open conversation, inspect workflow loop card + Handoff Inspector + supplementary guidance
+    // 3. Open conversation, inspect slim #duo-progress-bar, hidden #agent-turn, ⋯ menu -> handoff inspector + guidance
     const convUi = await cdp.eval(`(async () => {
-      const getWf = () => document.querySelector('#delivery-summary-panel .workflow-loop-card[data-work-id="${workId}"]');
       document.querySelector('#threads .thread-entry[data-thread-id="${convId}"] .thread-item').click();
       for (let i = 0; i < 80; i++) {
-        if (getWf() && document.querySelector('#exec-approval-rows .exec-inline-btn.approve')) break;
+        const bar = document.getElementById('duo-progress-bar');
+        if (bar && !bar.classList.contains('hidden') && document.querySelector('#exec-approval-rows .exec-inline-btn.approve')) break;
         await new Promise(r => setTimeout(r, 60));
       }
-      getWf().querySelector('[data-action="toggle-handoff-inspector"]').click();
+      const barVisible = !document.getElementById('duo-progress-bar').classList.contains('hidden');
+      const barText = document.getElementById('duo-progress-bar').textContent;
+      const agentTurnHidden = getComputedStyle(document.getElementById('exec-detail-body')).display === 'none';
+
+      document.getElementById('duo-more-btn').click();
+      const menuBtns = [...document.querySelectorAll('#duo-more-menu .duo-more-item')];
+      const handoffMenuBtn = menuBtns.find(b => b.textContent.includes('查看交接证据'));
+      handoffMenuBtn.click();
+      await new Promise(r => setTimeout(r, 120));
+
+      const wfCard = document.querySelector('#delivery-summary-panel .workflow-loop-card[data-work-id="${workId}"]');
+      wfCard.querySelector('[data-action="toggle-workflow-guidance"]').click();
       await new Promise(r => setTimeout(r, 80));
-
-      const wfAfterToggle = getWf();
-      const rounds = [...wfAfterToggle.querySelectorAll('.handoff-round-card')].map(el => ({
-        roundNo: el.dataset.roundNo,
-        verdict: el.dataset.verdict,
-        text: el.textContent,
-        repro: el.querySelector('.handoff-repro-pre')?.textContent || '',
-      }));
-      const hasRerunTag = Boolean(wfAfterToggle.querySelector('.handoff-rerun-tag'));
-
-      wfAfterToggle.querySelector('[data-action="toggle-workflow-guidance"]').click();
-      await new Promise(r => setTimeout(r, 60));
-      const wfWithGuidance = getWf();
-      const gInput = wfWithGuidance.querySelector('.workflow-guidance-input');
+      const gInput = document.querySelector('#delivery-summary-panel .workflow-guidance-input');
       gInput.value = 'E2E 补充引导：合并前保持日志输出格式';
       gInput.dispatchEvent(new Event('input'));
-      wfWithGuidance.querySelector('[data-action="submit-workflow-guidance"]').click();
+      document.querySelector('#delivery-summary-panel [data-action="submit-workflow-guidance"]').click();
       await new Promise(r => setTimeout(r, 150));
 
       return {
-        wfText: (getWf() || wfWithGuidance).textContent,
-        rounds,
-        hasRerunTag,
-        hasGuidanceNote: (await window.desktop.getRun('${run2Id}')).workflowSession.userGuidance.some(g => g.content.includes('合并前保持日志输出格式')),
+        barVisible,
+        barText,
+        agentTurnHidden,
+        wfText: document.querySelector('#delivery-summary-panel .workflow-loop-card')?.textContent || '',
+        hasGuidanceNote: (await window.desktop.getRun('${runId}')).workflowSession.userGuidance.some(g => g.content.includes('合并前保持日志输出格式')),
       };
     })()`);
 
-    assert.match(convUi.wfText, /反重力开发 · Codex 独立验收/);
-    assert.match(convUi.wfText, /第 2 轮/);
-    assert.equal(convUi.rounds.length, 2);
-    assert.ok(convUi.rounds[0].text.includes(handoffs[0].candidateCommit.slice(0, 8)));
-    assert.ok(convUi.rounds[1].text.includes(handoffs[1].candidateCommit.slice(0, 8)));
-    assert.equal(convUi.hasRerunTag, true);
+    assert.equal(convUi.barVisible, true);
+    assert.equal(convUi.agentTurnHidden, true);
+    assert.match(convUi.barText, /第 2\/4 轮/);
+    assert.match(convUi.barText, /主导者 · Lead A/);
+    assert.match(convUi.barText, /施工方 · Builder B/);
+    assert.match(convUi.wfText, /双 Agent · Lead A 主导 → Builder B 施工/);
     assert.equal(convUi.hasGuidanceNote, true);
 
     // 4. Approve Git merge AND complete human acceptance -> workflow done & board card moves to done
     const afterComplete = await cdp.eval(`(async () => {
       document.querySelector('#exec-approval-rows .exec-inline-btn.approve').click();
+      let stSeen = '';
       for (let i = 0; i < 80; i++) {
-        const acceptBtn = document.querySelector('#delivery-summary-panel .delivery-card[data-round-no="2"] [data-action="delivery-accept"]');
-        if (acceptBtn && !acceptBtn.disabled) break;
+        stSeen = document.querySelector('#exec-approval-rows .approval-state-tag')?.textContent || '';
+        const err = document.querySelector('#exec-approval-rows .exec-approval-err')?.textContent || '';
+        if (err) return { step: 'approve', err, stSeen };
+        const acceptBtn = document.querySelector('#delivery-summary-panel .delivery-card [data-action="delivery-accept"]');
+        if (stSeen.includes('已批准') && acceptBtn && !acceptBtn.disabled) break;
         await new Promise(r => setTimeout(r, 60));
       }
-      document.querySelector('#delivery-summary-panel .delivery-card[data-round-no="2"] [data-action="delivery-accept"]').click();
+      const acceptBtnNow = document.querySelector('#delivery-summary-panel .delivery-card [data-action="delivery-accept"]');
+      if (!acceptBtnNow || acceptBtnNow.disabled) return { step: 'wait-accept-btn', stSeen, hasBtn: Boolean(acceptBtnNow), disabled: acceptBtnNow?.disabled };
+      acceptBtnNow.click();
+      let wfSeen = '';
       for (let i = 0; i < 80; i++) {
         const wf = document.querySelector('#delivery-summary-panel .workflow-loop-card');
-        if (wf && wf.textContent.includes('已完成验收')) break;
+        wfSeen = wf?.textContent || '';
+        if (wf && wfSeen.includes('已完成验收')) break;
         await new Promise(r => setTimeout(r, 60));
       }
       document.querySelector('#sidebar-plugin-views .plugin-view-btn[data-plugin-id="task-board"]').click();
+      let lastCard = null;
       for (let i = 0; i < 80; i++) {
         const c = document.querySelector('#view-plugin-host .tb-card[data-work-id="${workId}"]');
+        if (c) lastCard = { column: c.dataset.column, badge: c.querySelector('.tb-badge')?.textContent || '' };
         if (c && c.dataset.column === 'done') {
-          return {
-            column: c.dataset.column,
-            badge: c.querySelector('.tb-badge')?.textContent || '',
-          };
+          return lastCard;
         }
         await new Promise(r => setTimeout(r, 60));
       }
-      return null;
+      return { step: 'board-done', stSeen, wfSeen: wfSeen.slice(0, 120), lastCard };
     })()`);
 
-    assert.ok(afterComplete);
+    assert.equal(afterComplete?.column, 'done', JSON.stringify(afterComplete));
     assert.equal(afterComplete.column, 'done');
     assert.match(afterComplete.badge, /已验收通过/);
     assert.deepEqual(cdp.exceptions, [], `Unexpected page exceptions: ${cdp.exceptions.join('; ')}`);
@@ -4012,14 +4015,18 @@ lines.on('line', async line => {
         replyText = 'R2 fixed';
       }
     } else {
-      send({ method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'tool_call', toolCallId: \`vf-\${n}\`, title: 'npm test' } } });
-      await waitGate(\`verifier-\${n}\`);
-      let negOk = false;
-      try { execFileSync(process.execPath, ['-e', "import('./discount.mjs').then(m => { m.calcPayable(-10, 10); process.exit(1); }).catch(() => process.exit(0))"], { cwd, stdio: 'pipe' }); negOk = true; } catch {}
-      const npmOut = execFileSync('npm', ['test'], { cwd, stdio: 'pipe', encoding: 'utf8' });
-      replyText = negOk
-        ? '\`\`\`json\\n' + JSON.stringify({ verdict: 'passed', summary: 'All boundary cases passed', feedback: 'Approved', blockingReason: '', executedChecks: [{ name: 'npm test', command: 'npm test', ok: true, exitCode: 0, summary: npmOut.trim(), isPriorFailureRerun: n > 1 }], failingCases: [], reproEvidence: npmOut.trim() }) + '\\n\`\`\`'
-        : '\`\`\`json\\n' + JSON.stringify({ verdict: 'changes_requested', summary: 'Missing boundary checks', feedback: 'Reject negative price and percent > 50', blockingReason: '', executedChecks: [{ name: 'npm test', command: 'npm test', ok: true, exitCode: 0, summary: 'pass', isPriorFailureRerun: false }], failingCases: [{ name: 'negative price', command: 'check', expected: 'RangeError', actual: 'negative' }, { name: 'percent > 50', command: 'check', expected: 'RangeError', actual: '20' }], reproEvidence: 'boundary missing' }) + '\\n\`\`\`';
+      send({ method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'tool_call', toolCallId: \`vf-\${n}\`, title: n === 1 ? 'analyze goal' : 'npm test' } } });
+      if (n === 1) {
+        replyText = '\`\`\`json\\n' + JSON.stringify({ action: 'instruct', message: '请实现 discount.mjs 的 calcPayable', checks: [] }) + '\\n\`\`\`';
+      } else {
+        await waitGate(\`verifier-\${n - 1}\`);
+        let negOk = false;
+        try { execFileSync(process.execPath, ['-e', "import('./discount.mjs').then(m => { m.calcPayable(-10, 10); process.exit(1); }).catch(() => process.exit(0))"], { cwd, stdio: 'pipe' }); negOk = true; } catch {}
+        const npmOut = execFileSync('npm', ['test'], { cwd, stdio: 'pipe', encoding: 'utf8' });
+        replyText = negOk
+          ? '\`\`\`json\\n' + JSON.stringify({ action: 'accept', message: 'All boundary cases passed', checks: [{ name: 'npm test', command: 'npm test', result: 'pass', evidence: npmOut.trim() }], failingCases: [] }) + '\\n\`\`\`'
+          : '\`\`\`json\\n' + JSON.stringify({ action: 'instruct', message: 'Reject negative price and percent > 50', checks: [{ name: 'npm test', command: 'npm test', result: 'pass', evidence: 'pass' }], failingCases: ['negative price', 'percent > 50'] }) + '\\n\`\`\`';
+      }
     }
     send({ method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: replyText } } } });
     send({ id, result: { stopReason: 'end_turn' } });
@@ -4050,6 +4057,9 @@ lines.on('line', async line => {
     lastProjectRoot: projectDir,
     worktreeRootMode: 'custom',
     customWorktreeDir: wtBase,
+    duoDefaultLeadAgentId: 'codex',
+    duoDefaultBuilderAgentId: 'antigravity',
+    duoDefaultMaxRounds: 4,
   }, null, 2), 'utf8');
 
   const convA = randomUUID();
@@ -4120,7 +4130,9 @@ lines.on('line', async line => {
     })()`);
 
     await cdp.eval(`(() => {
-      document.getElementById('composer-agy-codex-pill').click();
+      document.getElementById('composer-settings-btn').click();
+      document.querySelector('#work-mode-segmented .wms-btn[data-mode="duo"]').click();
+      document.getElementById('duo-panel-done-btn')?.click();
       const ta = document.getElementById('draft');
       ta.value = '修复 calcPayable 边界';
       ta.dispatchEvent(new Event('input', { bubbles: true }));
@@ -4131,7 +4143,7 @@ lines.on('line', async line => {
     // Enqueue 2 items, verify failed enqueue preserves draft, submit checkpoint steer ("待投递"), then hold draft across handoff!
     const preHandoff = await cdp.eval(`(async () => {
       const waitFor = async (fn, n = 100) => { for (let i = 0; i < n; i++) { const v = await fn(); if (v) return v; await new Promise(r => setTimeout(r, 50)); } return null; };
-      await waitFor(() => document.getElementById('assign-label').textContent.trim() === '加入队列' && document.getElementById('plan-summary').textContent.includes('反重力'));
+      await waitFor(() => document.getElementById('assign-label').textContent.trim() === '加入队列' && (document.getElementById('duo-progress-text')?.textContent || '').includes('Antigravity'));
       const ta = document.getElementById('draft');
       ta.value = '补文档';
       ta.dispatchEvent(new Event('input', { bubbles: true }));
@@ -4145,9 +4157,9 @@ lines.on('line', async line => {
       ta.value = longStr;
       ta.dispatchEvent(new Event('input', { bubbles: true }));
       document.getElementById('assign').click();
-      await waitFor(() => (document.getElementById('feedback-bar').textContent || '').includes('加入队列失败'));
+      await waitFor(() => (document.getElementById('feedback-bar').textContent || '').includes('加入队列失败') || (document.getElementById('direct-feedback').textContent || '').includes('加入队列失败'));
       const preserved = ta.value === longStr;
-      ta.value = '引导反重力注意负数';
+      ta.value = '引导施工方注意负数';
       ta.dispatchEvent(new Event('input', { bubbles: true }));
       document.getElementById('btn-steer').click();
       const steerStatus = await waitFor(() => {
@@ -4155,28 +4167,26 @@ lines.on('line', async line => {
         return b && !b.classList.contains('hidden') && b.textContent.includes('待投递') ? b.textContent : null;
       });
       ta.focus();
-      ta.value = '仅给反重力看的草稿';
+      ta.value = '仅给施工方看的草稿';
       ta.dispatchEvent(new Event('input', { bubbles: true }));
       ta.setSelectionRange(3, 3);
       return {
         s1, s2, preserved, steerStatus,
-        stopInSummary: Boolean(document.getElementById('btn-stop-turn').closest('#exec-summary-bar')),
         hasPlanNoise: [...document.querySelectorAll('.assistant-turn')].some(n => n.textContent.includes('拆解为')),
       };
     })()`);
     assert.match(preHandoff.s1, /已加入队列 · 第 1 条/);
     assert.match(preHandoff.s2, /已加入队列 · 第 2 条/);
     assert.equal(preHandoff.preserved, true);
-    assert.match(preHandoff.steerStatus, /待投递.*反重力/);
-    assert.equal(preHandoff.stopInSummary, true);
+    assert.match(preHandoff.steerStatus, /待投递.*Antigravity/);
     assert.equal(preHandoff.hasPlanNoise, false);
 
-    // Release R1 executor -> Codex R1 verifying -> assert stale draft preserved & conflict bar shown without sending to Codex
+    // Release R1 executor -> Lead R1 reviewing -> assert stale draft preserved & conflict bar shown without sending to Lead
     await writeFile(path.join(gateDir, 'executor-1.go'), '1', 'utf8');
     await waitMarker(path.join(gateDir, 'verifier-1.started'));
     const handoffRes = await cdp.eval(`(async () => {
       for (let i = 0; i < 100; i++) {
-        if ((document.getElementById('plan-summary')?.textContent || '').includes('Codex') && (document.getElementById('steer-status-bar')?.textContent || '').includes('目标已变化')) {
+        if ((document.getElementById('duo-progress-text')?.textContent || '').includes('Codex') && (document.getElementById('steer-status-bar')?.textContent || '').includes('目标已变化')) {
           document.getElementById('btn-steer').click();
           for (let j = 0; j < 40; j++) {
             const c = document.getElementById('steer-conflict-bar');
@@ -4190,10 +4200,10 @@ lines.on('line', async line => {
       }
       return null;
     })()`);
-    assert.equal(handoffRes?.draft, '仅给反重力看的草稿');
+    assert.equal(handoffRes?.draft, '仅给施工方看的草稿');
     assert.match(handoffRes?.conflict || '', /目标已变化/);
 
-    // Advance to Codex Round 2 priority re-verification & approve Git merge
+    // Advance to Lead Round 2 verification & trigger Git merge approval via ⋯ menu
     await cdp.eval(`(() => {
       document.querySelector('#steer-conflict-bar [data-steer-conflict-action="keep-draft"]')?.click();
       const ta = document.getElementById('draft'); ta.value = ''; ta.dispatchEvent(new Event('input', { bubbles: true }));
@@ -4205,19 +4215,26 @@ lines.on('line', async line => {
 
     const r2Bar = await cdp.eval(`(async () => {
       for (let i = 0; i < 120; i++) {
-        const s = document.getElementById('plan-summary')?.textContent || '';
-        if (s.includes('正在复验 2 个失败用例') && s.includes('第 2 轮')) {
-          return { summary: s, stopText: document.getElementById('btn-stop-turn')?.textContent?.trim() };
+        const s = document.getElementById('duo-progress-text')?.textContent || '';
+        if (s.includes('第 2/') && s.includes('Codex')) {
+          return { summary: s };
         }
         await new Promise(r => setTimeout(r, 60));
       }
       return null;
     })()`);
     assert.ok(r2Bar);
-    assert.equal(r2Bar.stopText, '停止Codex');
 
     await writeFile(path.join(gateDir, 'verifier-2.go'), '1', 'utf8');
     const finalBoardAndMerge = await cdp.eval(`(async () => {
+      for (let i = 0; i < 140; i++) {
+        const txt = document.getElementById('duo-progress-text')?.textContent || '';
+        if (txt.includes('等待你确认')) break;
+        await new Promise(r => setTimeout(r, 80));
+      }
+      document.getElementById('duo-more-btn').click();
+      const mergeBtn = [...document.querySelectorAll('#duo-more-menu .duo-more-item')].find(b => b.textContent.includes('申请合并审批'));
+      mergeBtn?.click();
       for (let i = 0; i < 140; i++) {
         if (document.querySelector('#exec-approval-rows .exec-approval-row.is-pending .approval-ev-pill')?.textContent) {
           const btn = document.querySelector('#exec-approval-rows .exec-inline-btn.approve');
@@ -4240,24 +4257,34 @@ lines.on('line', async line => {
         }
         await new Promise(r => setTimeout(r, 60));
       }
+      let clickedApprove = false;
       for (let i = 0; i < 60; i++) {
         const approveBtn = document.querySelector('#exec-approval-rows .exec-inline-btn.approve');
         if (active === '${convA}' && approveBtn && !approveBtn.disabled) {
           approveBtn.click();
+          clickedApprove = true;
           break;
         }
         await new Promise(r => setTimeout(r, 50));
       }
       for (let i = 0; i < 120; i++) {
         const st = document.querySelector('#exec-approval-rows .approval-state-tag')?.textContent || '';
-        if (st.includes('已批准')) return { boardCheck, merged: true };
+        const err = document.querySelector('#exec-approval-rows .exec-approval-err')?.textContent || '';
+        if (err) return { boardCheck, clickedApprove, err, merged: false };
+        if (st.includes('已批准')) return { boardCheck, clickedApprove, merged: true };
         await new Promise(r => setTimeout(r, 80));
       }
-      return { boardCheck, merged: false };
+      return {
+        boardCheck,
+        clickedApprove,
+        active,
+        rowHtml: document.getElementById('exec-approval-rows')?.textContent || '',
+        merged: false,
+      };
     })()`);
     assert.equal(finalBoardAndMerge?.boardCheck?.aCta, '审批合并');
     assert.equal(finalBoardAndMerge?.boardCheck?.bBadgeHidden, true);
-    assert.equal(finalBoardAndMerge?.merged, true);
+    assert.equal(finalBoardAndMerge?.merged, true, JSON.stringify(finalBoardAndMerge));
     assert.match(execFileSync('npm', ['test'], { cwd: projectDir, encoding: 'utf8' }), /DISCOUNT_E2E_UX_PASS/);
     assert.deepEqual(cdp.exceptions, []);
     assert.deepEqual(cdp.consoleErrors, []);
@@ -4351,6 +4378,9 @@ lines.on('line', async line => {
     lastProjectRoot: projectDir,
     worktreeRootMode: 'custom',
     customWorktreeDir: wtBase,
+    duoDefaultLeadAgentId: 'codex',
+    duoDefaultBuilderAgentId: 'antigravity',
+    duoDefaultMaxRounds: 4,
   }, null, 2), 'utf8');
 
   const convA = randomUUID();

@@ -1,5 +1,6 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
+import { existsSync, realpathSync } from 'node:fs';
 import { mkdir, readdir, readFile, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
@@ -410,6 +411,7 @@ export async function listProjectTree(projectRoot, relDir = '') {
 export async function readSafeProjectFile(projectRoot, relPath, { maxBytes = 200 * 1024 } = {}) {
   if (!projectRoot || !relPath) throw new Error('INVALID_FILE_PATH');
   const resolvedRoot = path.resolve(projectRoot);
+  const canonicalRoot = existsSync(resolvedRoot) ? realpathSync(resolvedRoot) : resolvedRoot;
   const safeAbs = assertPathWithinRoot(resolvedRoot, relPath);
   const info = await stat(safeAbs);
   if (!info.isFile()) throw new Error('NOT_A_FILE');
@@ -421,7 +423,7 @@ export async function readSafeProjectFile(projectRoot, relPath, { maxBytes = 200
   for (let i = 0; i < sampleLen; i++) {
     if (slice[i] === 0) {
       return {
-        path: path.relative(resolvedRoot, safeAbs),
+        path: path.relative(canonicalRoot, safeAbs),
         sizeBytes: info.size,
         binary: true,
         truncated: false,
@@ -430,7 +432,7 @@ export async function readSafeProjectFile(projectRoot, relPath, { maxBytes = 200
     }
   }
   return {
-    path: path.relative(resolvedRoot, safeAbs),
+    path: path.relative(canonicalRoot, safeAbs),
     sizeBytes: info.size,
     binary: false,
     truncated,
@@ -502,6 +504,21 @@ export async function createDetachedVerificationWorktree({
     baseCommit: expectedFull,
     headCommit: checkedOutHead,
   };
+}
+
+/**
+ * Move an existing detached verification worktree to a new candidate commit SHA.
+ */
+export async function checkoutVerificationCommit(worktreePath, commitSha) {
+  if (!worktreePath || !commitSha || typeof commitSha !== 'string') {
+    const err = new Error('VERIFICATION_COMMIT_REQUIRED');
+    err.code = 'VERIFICATION_COMMIT_REQUIRED';
+    throw err;
+  }
+  await git(worktreePath, ['checkout', '--detach', '--force', commitSha]);
+  await git(worktreePath, ['clean', '-fd']).catch(() => {});
+  const { stdout: headCommit } = await git(worktreePath, ['rev-parse', 'HEAD']);
+  return { rootPath: worktreePath, headCommit };
 }
 
 /**
@@ -602,4 +619,296 @@ export async function searchProjectFiles(projectRoot, query = '', { limit = 120 
 
 function randomUUIDLike() {
   return Math.random().toString(16).slice(2, 10);
+}
+
+const GITHUB_SHORTHAND_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})\/[A-Za-z0-9._-]+(?:\.git)?$/;
+const SCP_CLONE_URL_RE = /^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:[^\s]+$/;
+const UNSAFE_GIT_TRANSPORT_RE = /^(?:ext|fd|remote|git\+ext)::/i;
+const WEB_REPO_TRAILING_SEGMENTS = new Set(['tree', 'blob', 'commits', 'commit', 'issues', 'pull', 'pulls', 'releases', 'actions']);
+
+/**
+ * Validate a single directory/project name created under a parent directory.
+ */
+export function sanitizeProjectName(name) {
+  if (typeof name !== 'string') {
+    const err = new Error('项目名称无效');
+    err.code = 'INVALID_PROJECT_NAME';
+    throw err;
+  }
+  const clean = name.trim();
+  if (!clean || clean.length > 120 || clean === '.' || clean === '..' || /[/\\\0\x00-\x1f]/.test(clean)) {
+    const err = new Error('项目名称不能包含路径分隔符、控制字符或为空');
+    err.code = 'INVALID_PROJECT_NAME';
+    throw err;
+  }
+  return clean;
+}
+
+/**
+ * Validate and normalize a remote Git URL (or GitHub owner/repo shorthand).
+ */
+export function normalizeCloneUrl(rawInput, { allowLocalPath = false } = {}) {
+  if (typeof rawInput !== 'string') {
+    const err = new Error('请输入有效的 Git 仓库地址');
+    err.code = 'INVALID_CLONE_URL';
+    throw err;
+  }
+  const trimmed = rawInput.trim();
+  if (!trimmed || trimmed.length > 1024 || trimmed.startsWith('-') || /[\s\x00-\x1f]/.test(trimmed)) {
+    const err = new Error('Git 仓库地址格式无效或包含非法字符');
+    err.code = 'INVALID_CLONE_URL';
+    throw err;
+  }
+  if (UNSAFE_GIT_TRANSPORT_RE.test(trimmed)) {
+    const err = new Error('出于安全限制，不允许使用该 Git 传输协议');
+    err.code = 'UNSAFE_CLONE_URL';
+    throw err;
+  }
+  if (GITHUB_SHORTHAND_RE.test(trimmed)) {
+    const withGit = trimmed.endsWith('.git') ? trimmed : `${trimmed}.git`;
+    return `https://github.com/${withGit}`;
+  }
+  if (SCP_CLONE_URL_RE.test(trimmed)) {
+    return trimmed;
+  }
+  if (/^file:\/\//i.test(trimmed) || path.isAbsolute(trimmed)) {
+    if (!allowLocalPath) {
+      const err = new Error('拉取远程仓库仅支持 HTTPS / SSH / Git 地址或 owner/repo');
+      err.code = 'UNSAFE_CLONE_URL';
+      throw err;
+    }
+    return trimmed;
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    const err = new Error('Git 仓库地址格式无效');
+    err.code = 'INVALID_CLONE_URL';
+    throw err;
+  }
+  const proto = parsed.protocol.toLowerCase();
+  if (!['https:', 'http:', 'ssh:', 'git:'].includes(proto) || !parsed.hostname) {
+    const err = new Error('不支持的 Git 仓库协议');
+    err.code = 'UNSAFE_CLONE_URL';
+    throw err;
+  }
+  if (proto === 'https:' || proto === 'http:') {
+    const segments = parsed.pathname.split('/').filter(Boolean);
+    if (segments.length >= 3 && WEB_REPO_TRAILING_SEGMENTS.has(segments[2].toLowerCase())) {
+      parsed.pathname = `/${segments[0]}/${segments[1]}`;
+    }
+    parsed.search = '';
+    parsed.hash = '';
+  }
+  return parsed.toString().replace(/\/+$/, '');
+}
+
+/**
+ * Derive a clean folder leaf name from a normalized or raw Git URL.
+ */
+export function inferCloneFolderName(urlOrRepo) {
+  const raw = typeof urlOrRepo === 'string' ? urlOrRepo.trim() : '';
+  if (!raw) return '';
+  const noQuery = raw.split(/[?#]/, 1)[0] || '';
+  const hasScheme = noQuery.includes('://');
+  const pathPart = hasScheme ? noQuery.slice(noQuery.indexOf('://') + 3) : noQuery;
+  const segments = pathPart.split(/[/\\:]+/).filter(Boolean);
+  if ((hasScheme || SCP_CLONE_URL_RE.test(noQuery)) && segments.length < 2) {
+    return '';
+  }
+  const leaf = (segments.at(-1) || '').trim();
+  if (!leaf || leaf === '.' || leaf === '..') return '';
+  if ((hasScheme || SCP_CLONE_URL_RE.test(noQuery)) && segments.length === 2 && /^\d+$/.test(leaf)) {
+    return '';
+  }
+  const stripped = leaf.endsWith('.git') ? leaf.slice(0, -4) : leaf;
+  if (!stripped || stripped === '.' || stripped === '..' || /[/\\\0\x00-\x1f]/.test(stripped)) {
+    return '';
+  }
+  return stripped;
+}
+
+/**
+ * Create a new local project directory under parentDir and optionally initialize Git.
+ */
+export async function createLocalProject({ parentDir, name, initGit = true } = {}) {
+  if (typeof parentDir !== 'string' || !parentDir.trim() || !path.isAbsolute(parentDir.trim())) {
+    const err = new Error('请选择有效的本地父目录');
+    err.code = 'PARENT_DIR_NOT_FOUND';
+    throw err;
+  }
+  const resolvedParent = path.resolve(parentDir.trim());
+  const parentInfo = await stat(resolvedParent).catch(() => null);
+  if (!parentInfo?.isDirectory()) {
+    const err = new Error('所选父目录不存在');
+    err.code = 'PARENT_DIR_NOT_FOUND';
+    throw err;
+  }
+
+  const cleanName = sanitizeProjectName(name);
+  const targetDir = assertPathWithinRoot(resolvedParent, cleanName);
+  if (existsSync(targetDir)) {
+    const err = new Error(`目标目录已存在：${targetDir}`);
+    err.code = 'PROJECT_ALREADY_EXISTS';
+    throw err;
+  }
+
+  await mkdir(targetDir, { recursive: false });
+  if (initGit) {
+    try {
+      await git(targetDir, ['init', '-b', 'main']);
+    } catch {
+      await git(targetDir, ['init']);
+    }
+  }
+  invalidateProjectFileCache(targetDir);
+  return inspectRepository(targetDir);
+}
+
+/**
+ * Clone a remote (or local fixture when allowLocalPath=true) Git repository into parentDir.
+ */
+export async function cloneRemoteRepository({
+  url,
+  parentDir,
+  folderName = '',
+  shallow = false,
+  onProgress = null,
+  signal = null,
+  allowLocalPath = false,
+} = {}) {
+  const normalizedUrl = normalizeCloneUrl(url, { allowLocalPath });
+  if (typeof parentDir !== 'string' || !parentDir.trim() || !path.isAbsolute(parentDir.trim())) {
+    const err = new Error('请选择有效的本地保存目录');
+    err.code = 'PARENT_DIR_NOT_FOUND';
+    throw err;
+  }
+  const resolvedParent = path.resolve(parentDir.trim());
+  const parentInfo = await stat(resolvedParent).catch(() => null);
+  if (!parentInfo?.isDirectory()) {
+    const err = new Error('所选保存目录不存在');
+    err.code = 'PARENT_DIR_NOT_FOUND';
+    throw err;
+  }
+
+  const rawLeaf = typeof folderName === 'string' && folderName.trim()
+    ? folderName.trim()
+    : inferCloneFolderName(normalizedUrl);
+  const cleanLeaf = sanitizeProjectName(rawLeaf);
+  const targetDir = assertPathWithinRoot(resolvedParent, cleanLeaf);
+  if (existsSync(targetDir)) {
+    const err = new Error(`目标目录已存在：${targetDir}`);
+    err.code = 'PROJECT_ALREADY_EXISTS';
+    throw err;
+  }
+
+  const cloneArgs = ['clone', '--progress'];
+  if (shallow) cloneArgs.push('--depth', '1');
+  cloneArgs.push('--', normalizedUrl, targetDir);
+
+  const safeEnv = {
+    GIT_TERMINAL_PROMPT: '0',
+    LC_ALL: 'C',
+  };
+  for (const key of [
+    'PATH', 'HOME', 'USER', 'SSH_AUTH_SOCK', 'SSH_AGENT_PID',
+    'HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy',
+    'ALL_PROXY', 'all_proxy', 'NO_PROXY', 'no_proxy',
+  ]) {
+    if (process.env[key]) safeEnv[key] = process.env[key];
+  }
+
+  await new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      const abortErr = new Error('已取消拉取远程仓库');
+      abortErr.code = 'CLONE_CANCELLED';
+      reject(abortErr);
+      return;
+    }
+
+    const child = spawn('git', cloneArgs, {
+      cwd: resolvedParent,
+      env: safeEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+
+    const tailLines = [];
+    let settled = false;
+    let killTimer = null;
+
+    const pushLine = rawLine => {
+      const line = String(rawLine || '').trim();
+      if (!line) return;
+      tailLines.push(line);
+      if (tailLines.length > 20) tailLines.shift();
+      if (typeof onProgress === 'function') {
+        const pctMatch = line.match(/(\d{1,3})%/);
+        const percent = pctMatch ? Math.min(100, Math.max(0, Number(pctMatch[1]))) : null;
+        try {
+          onProgress({ line: redactText(line), percent });
+        } catch {}
+      }
+    };
+
+    const handleChunk = chunk => {
+      const parts = chunk.toString('utf8').split(/[\r\n]+/);
+      for (const part of parts) pushLine(part);
+    };
+
+    child.stdout?.on('data', handleChunk);
+    child.stderr?.on('data', handleChunk);
+
+    const onAbort = () => {
+      if (settled) return;
+      try { child.kill('SIGTERM'); } catch {}
+      killTimer = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch {}
+      }, 1500);
+      if (killTimer.unref) killTimer.unref();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    const cleanup = () => {
+      clearTimeout(killTimer);
+      signal?.removeEventListener('abort', onAbort);
+    };
+
+    child.once('error', err => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rm(targetDir, { recursive: true, force: true }).catch(() => {});
+      reject(err);
+    });
+
+    child.once('close', (code, sig) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (signal?.aborted || sig === 'SIGTERM' || sig === 'SIGKILL') {
+        rm(targetDir, { recursive: true, force: true }).catch(() => {});
+        const abortErr = new Error('已取消拉取远程仓库');
+        abortErr.code = 'CLONE_CANCELLED';
+        reject(abortErr);
+        return;
+      }
+      if (code !== 0) {
+        rm(targetDir, { recursive: true, force: true }).catch(() => {});
+        const detail = redactText(tailLines.slice(-4).join(' | '));
+        const err = new Error(detail ? `Git 拉取失败：${detail}` : `Git 拉取失败 (exit ${code})`);
+        err.code = 'GIT_CLONE_FAILED';
+        reject(err);
+        return;
+      }
+      resolve();
+    });
+  });
+
+  invalidateProjectFileCache(targetDir);
+  return {
+    repo: await inspectRepository(targetDir),
+    remoteUrl: normalizedUrl,
+    targetDir,
+  };
 }

@@ -329,6 +329,8 @@ export function checkHardSecurityRedline(toolCall, { cwd = null, extraRoots = []
   return { blocked: false, reason: null };
 }
 
+const LEAD_SAFE_VERIFY_COMMAND_RE = /^(?:(?:npm|pnpm|yarn)\s+(?:test|run\s+test(?::[a-z0-9_-]+)?)|node\s+(?:--test|-e|-c|--check)|pytest\b|cargo\s+test\b|go\s+test\b|vitest\b|jest\b|git\s+(?:status|diff|log|show|rev-parse)\b|ls\b|cat\b|head\b|tail\b|wc\b|rg\b|grep\b|find\b)/i;
+
 export function evaluatePermissionRequest(
   toolCall,
   {
@@ -338,6 +340,7 @@ export function evaluatePermissionRequest(
     extraRoots = [],
     sessionGrants = null,
     scopeKey = null,
+    role = null,
   } = {},
 ) {
   const normRuntime = normalizeRuntimeMode(runtimeMode);
@@ -382,6 +385,37 @@ export function evaluatePermissionRequest(
       reason: '安全只读操作自动放行',
       ...info,
     };
+  }
+
+  if (role === 'lead') {
+    if (info.category === 'edit') {
+      return {
+        disposition: 'deny',
+        hardRedline: false,
+        isSessionGranted: false,
+        reason: '主导者仅负责只读检查与下发指令，禁止直接修改施工工作区文件',
+        ...info,
+      };
+    }
+    if (info.category === 'command') {
+      const cmdText = String(info.commandText || info.title || '').trim();
+      if (cmdText && !isHighRiskCommand(cmdText) && !SHELL_UNSAFE_CHAIN_RE.test(cmdText) && LEAD_SAFE_VERIFY_COMMAND_RE.test(cmdText)) {
+        return {
+          disposition: 'allow',
+          hardRedline: false,
+          isSessionGranted: false,
+          reason: '主导者模式：只读检查与测试命令自动放行',
+          ...info,
+        };
+      }
+      return {
+        disposition: 'ask',
+        hardRedline: false,
+        isSessionGranted: false,
+        reason: '主导者执行非标准测试命令，需人工确认',
+        ...info,
+      };
+    }
   }
 
   const hasSessionGrant = Boolean(

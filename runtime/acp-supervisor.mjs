@@ -162,9 +162,74 @@ export function extractStreamingReplyPreview(rawText) {
   return { isJson: true, action, replyText: out, complete };
 }
 
+const MAX_WARM_SESSIONS = 4;
+const IDLE_WARM_SESSION_TTL_MS = 5 * 60 * 1000;
+const warmAcpSessions = new Map();
+
+function killWarmEntry(entry) {
+  if (!entry || entry.destroyed) return;
+  entry.destroyed = true;
+  if (entry.idleTimer) {
+    clearTimeout(entry.idleTimer);
+    entry.idleTimer = null;
+  }
+  if (entry.turnState?.timer) {
+    clearTimeout(entry.turnState.timer);
+    entry.turnState.timer = null;
+  }
+  try { entry.child?.stdin?.end(); } catch {}
+  try { entry.child?.kill('SIGTERM'); } catch {}
+  const targetChild = entry.child;
+  setTimeout(() => { try { targetChild?.kill('SIGKILL'); } catch {} }, 1500).unref();
+  if (entry.tempDir) {
+    const tmp = entry.tempDir;
+    entry.tempDir = null;
+    void rm(tmp, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+export function evictWarmAcpSession(scopeKey) {
+  if (!scopeKey) return false;
+  const entry = warmAcpSessions.get(scopeKey);
+  if (!entry) return false;
+  warmAcpSessions.delete(scopeKey);
+  killWarmEntry(entry);
+  return true;
+}
+
+export function shutdownAllWarmAcpSessions() {
+  const count = warmAcpSessions.size;
+  for (const [key, entry] of warmAcpSessions.entries()) {
+    warmAcpSessions.delete(key);
+    killWarmEntry(entry);
+  }
+  return count;
+}
+
+export function getWarmAcpSessionCount() {
+  return warmAcpSessions.size;
+}
+
+function evictOldestWarmSession() {
+  let oldestKey = null;
+  let oldestTs = Infinity;
+  for (const [k, entry] of warmAcpSessions.entries()) {
+    if (entry.busy) continue;
+    if ((entry.lastUsedAt ?? 0) < oldestTs) {
+      oldestTs = entry.lastUsedAt ?? 0;
+      oldestKey = k;
+    }
+  }
+  if (oldestKey) {
+    evictWarmAcpSession(oldestKey);
+    return;
+  }
+  const firstKey = warmAcpSessions.keys().next().value;
+  if (firstKey) evictWarmAcpSession(firstKey);
+}
+
 /**
- * Open a short-lived, strictly read-only ACP Supervisor session in an isolated temp workspace.
- * Permission requests are always rejected so the Supervisor ACP agent never directly mutates files.
+ * Open an ACP Supervisor session (optionally pooled/kept warm across Direct turns for fast follow-ups).
  */
 export async function withAcpSupervisorSession(
   profile,
@@ -179,6 +244,7 @@ export async function withAcpSupervisorSession(
     sessionGrants = null,
     scopeKey = null,
     rawMarkdownStream = false,
+    keepWarm = false,
     onPermissionRequest = null,
     onRegisterLive = null,
     onProgress = null,
@@ -190,394 +256,521 @@ export async function withAcpSupervisorSession(
     throw err;
   }
 
-  const complianceLease = await defaultAcpComplianceGuard.acquire(profile.id, { operation: 'supervisor' });
-  const tempDir = projectRoot ? null : await mkdtemp(path.join(tmpdir(), 'super-agent-sup-acp-'));
-  const cwd = projectRoot || tempDir;
   const effRuntimeMode = normalizeRuntimeMode(runtimeMode, DEFAULT_RUNTIME_MODE);
   const effInteractionMode = normalizeInteractionMode(interactionMode, DEFAULT_INTERACTION_MODE);
-  const launchMode = projectRoot && effInteractionMode !== 'plan' ? 'workspace-write' : 'read-only';
-  const launchEnv = defaultProviderRegistry.buildLaunchEnv(profile, { mode: launchMode, cwd });
-  if (profile.command === process.execPath || profile.environment?.ELECTRON_RUN_AS_NODE) {
-    launchEnv.ELECTRON_RUN_AS_NODE = '1';
-  }
+  const targetModel = modelId || profile.selectedModel || null;
+  const mergedConfig = { ...(profile.selectedConfig || {}), ...(configValues || {}) };
+  const canKeepWarm = Boolean(keepWarm && scopeKey);
 
-  let child = null;
-  let activeChunkSink = null;
-  let stderrBuf = '';
-  let sessionId = null;
-  let timer = null;
-  let pausedForApproval = false;
-  let watchdogReject = null;
-  let stage = 'initializing';
-  let receivedChunks = 0;
-  let manuallyAborted = false;
-  let connection = null;
-  let abortReject = null;
-  let unregisterLive = null;
-  let sessionErrMsg = '';
-
-  try {
-    child = spawn(profile.command, profile.args ?? [], {
-      env: launchEnv,
+  const runOnce = async allowWarmReuse => {
+    const complianceLease = await defaultAcpComplianceGuard.acquire(profile.id, { operation: 'supervisor' });
+    const cwd = projectRoot || await mkdtemp(path.join(tmpdir(), 'super-agent-sup-acp-'));
+    const ownedTempDir = projectRoot ? null : cwd;
+    const launchMode = projectRoot && effInteractionMode !== 'plan' ? 'workspace-write' : 'read-only';
+    const fingerprint = JSON.stringify({
+      agentId: profile.id,
+      command: profile.command,
+      args: profile.args ?? [],
       cwd,
-      stdio: ['pipe', 'pipe', 'pipe'],
+      modelId: targetModel,
+      interactionMode: effInteractionMode,
+      configValues: mergedConfig,
     });
 
-  const abortedPromise = new Promise((_, reject) => {
-    abortReject = reject;
-  });
-
-  const abortFn = () => {
-    if (manuallyAborted) return;
-    manuallyAborted = true;
-    if (sessionId && connection) {
-      void connection.cancel({ sessionId }).catch(() => {});
-    }
-    try { child?.kill('SIGTERM'); } catch {}
-    setTimeout(() => { try { child?.kill('SIGKILL'); } catch {} }, 400).unref();
-    const err = new Error('用户手动停止当前任务');
-    err.code = 'TURN_CANCELLED';
-    abortReject?.(err);
-  };
-
-  if (typeof onRegisterLive === 'function') {
-    unregisterLive = onRegisterLive({
-      driverKind: profile.driverKind || 'acp-coordinator',
-      targetAgentId: profile.id,
-      targetAgentName: `协调 Agent (${profile.name})`,
-      supportsLiveDelivery: Boolean(profile.capabilities?.steering),
-      steerFn: null,
-      abortFn,
-    });
-  }
-
-    const exited = new Promise((_, reject) => {
-      child.stderr.setEncoding('utf8');
-      child.stderr.on('data', chunk => {
-        stderrBuf = (stderrBuf + chunk).slice(-2000);
-        if (chunk.includes('IneligibleTierError')) reject(new Error('ACP_AUTH_UNAVAILABLE'));
-      });
-      child.once('error', reject);
-      child.once('exit', code => {
-        if (manuallyAborted) {
-          const err = new Error('用户手动停止当前任务');
-          err.code = 'TURN_CANCELLED';
-          reject(err);
-          return;
+    let entry = null;
+    let reusedSession = false;
+    if (allowWarmReuse && canKeepWarm) {
+      const existing = warmAcpSessions.get(scopeKey);
+      if (existing) {
+        const usable = !existing.busy
+          && !existing.destroyed
+          && existing.fingerprint === fingerprint
+          && existing.child?.exitCode === null
+          && !existing.child?.killed;
+        if (usable) {
+          if (existing.idleTimer) {
+            clearTimeout(existing.idleTimer);
+            existing.idleTimer = null;
+          }
+          existing.busy = true;
+          existing.lastUsedAt = Date.now();
+          entry = existing;
+          reusedSession = true;
+          if (ownedTempDir) void rm(ownedTempDir, { recursive: true, force: true }).catch(() => {});
+        } else {
+          evictWarmAcpSession(scopeKey);
         }
-        reject(new Error(`ACP 主 Agent 提前退出 (code=${code})`));
-      });
-    });
+      }
+    }
 
-    const stream = ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout));
-    const toolNames = new Map();
+    const turnState = {
+      activeChunkSink: null,
+      stage: reusedSession ? 'ready' : 'initializing',
+      receivedChunks: 0,
+      manuallyAborted: false,
+      timer: null,
+      pausedForApproval: false,
+      watchdogReject: null,
+      abortReject: null,
+      exitReject: null,
+      onProgress,
+      onPermissionRequest,
+      rawMarkdownStream,
+      effRuntimeMode,
+      effInteractionMode,
+      sessionGrants,
+      scopeKey,
+    };
+
     const emitProgress = payload => {
-      if (typeof onProgress !== 'function') return;
-      try {
-        onProgress(payload);
-      } catch {}
+      const cb = turnState.onProgress;
+      if (typeof cb !== 'function') return;
+      try { cb(payload); } catch {}
     };
 
     const fireTimeout = () => {
-      if (sessionId && connection) {
-        void connection.cancel({ sessionId }).catch(() => {});
+      if (entry?.sessionId && entry?.connection) {
+        void entry.connection.cancel({ sessionId: entry.sessionId }).catch(() => {});
       }
-      const stageHint = stage === 'awaiting_prompt_response'
-        ? (receivedChunks > 0 ? `流式输出中断（已收到 ${receivedChunks} 段）` : '已建立会话并发送指令，但未收到模型返回（请检查该 CLI 网络/WebSocket 连接）')
-        : `卡在阶段 ${stage}`;
-      watchdogReject?.(new Error(`ACP 主 Agent (${profile.name}) 响应超时：${stageHint}`));
+      const stageHint = turnState.stage === 'awaiting_prompt_response'
+        ? (turnState.receivedChunks > 0 ? `流式输出中断（已收到 ${turnState.receivedChunks} 段）` : '已建立会话并发送指令，但未收到模型返回（请检查该 CLI 网络/WebSocket 连接）')
+        : `卡在阶段 ${turnState.stage}`;
+      turnState.watchdogReject?.(new Error(`ACP 主 Agent (${profile.name}) 响应超时：${stageHint}`));
     };
 
     const resetWatchdog = () => {
-      if (timer) clearTimeout(timer);
-      timer = null;
-      if (!pausedForApproval && watchdogReject && timeoutMs > 0) {
-        timer = setTimeout(fireTimeout, timeoutMs);
+      if (turnState.timer) clearTimeout(turnState.timer);
+      turnState.timer = null;
+      if (!turnState.pausedForApproval && turnState.watchdogReject && timeoutMs > 0) {
+        turnState.timer = setTimeout(fireTimeout, timeoutMs);
       }
     };
 
     const pauseWatchdog = () => {
-      pausedForApproval = true;
-      if (timer) clearTimeout(timer);
-      timer = null;
+      turnState.pausedForApproval = true;
+      if (turnState.timer) clearTimeout(turnState.timer);
+      turnState.timer = null;
     };
 
     const resumeWatchdog = () => {
-      pausedForApproval = false;
+      turnState.pausedForApproval = false;
       resetWatchdog();
     };
 
-    connection = new ClientSideConnection(
-      () => ({
-        sessionUpdate: async notification => {
-          resetWatchdog();
-          const update = notification?.update;
-          if (!update || typeof update !== 'object') return;
+    turnState.resetWatchdog = resetWatchdog;
+    turnState.pauseWatchdog = pauseWatchdog;
+    turnState.resumeWatchdog = resumeWatchdog;
 
-          if (update.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
-            receivedChunks++;
-            if (activeChunkSink) activeChunkSink(update.content.text);
+    let unregisterLive = null;
+    let sessionErrMsg = '';
+
+    try {
+      if (!entry) {
+        if (canKeepWarm && warmAcpSessions.size >= MAX_WARM_SESSIONS) {
+          evictOldestWarmSession();
+        }
+        const launchEnv = defaultProviderRegistry.buildLaunchEnv(profile, { mode: launchMode, cwd });
+        if (profile.command === process.execPath || profile.environment?.ELECTRON_RUN_AS_NODE) {
+          launchEnv.ELECTRON_RUN_AS_NODE = '1';
+        }
+        const child = spawn(profile.command, profile.args ?? [], {
+          env: launchEnv,
+          cwd,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        });
+
+        entry = {
+          child,
+          connection: null,
+          sessionId: null,
+          fingerprint,
+          tempDir: ownedTempDir,
+          stderrBuf: '',
+          toolNames: new Map(),
+          idleTimer: null,
+          busy: true,
+          destroyed: false,
+          lastUsedAt: Date.now(),
+          turnState,
+        };
+
+        child.stderr.setEncoding('utf8');
+        child.stderr.on('data', chunk => {
+          entry.stderrBuf = (entry.stderrBuf + chunk).slice(-2000);
+          if (chunk.includes('IneligibleTierError')) {
+            entry.turnState?.exitReject?.(new Error('ACP_AUTH_UNAVAILABLE'));
+          }
+        });
+        child.once('error', err => {
+          const reject = entry.turnState?.exitReject;
+          if (warmAcpSessions.get(scopeKey) === entry) warmAcpSessions.delete(scopeKey);
+          entry.destroyed = true;
+          reject?.(err);
+        });
+        child.once('exit', code => {
+          const ts = entry.turnState;
+          if (warmAcpSessions.get(scopeKey) === entry) warmAcpSessions.delete(scopeKey);
+          entry.destroyed = true;
+          if (entry.tempDir) {
+            const tmp = entry.tempDir;
+            entry.tempDir = null;
+            void rm(tmp, { recursive: true, force: true }).catch(() => {});
+          }
+          if (!ts?.exitReject) return;
+          if (ts.manuallyAborted) {
+            const err = new Error('用户手动停止当前任务');
+            err.code = 'TURN_CANCELLED';
+            ts.exitReject(err);
             return;
           }
+          ts.exitReject(new Error(`ACP 主 Agent 提前退出 (code=${code})`));
+        });
 
-          if (update.sessionUpdate === 'agent_thought_chunk') {
-            const thoughtText = typeof update.content?.text === 'string'
-              ? update.content.text
-              : (typeof update.text === 'string' ? update.text : '');
-            if (thoughtText) {
-              emitProgress({ kind: 'thought', delta: redactText(thoughtText) });
-            }
-            return;
-          }
+        const stream = ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout));
+        entry.connection = new ClientSideConnection(
+          () => ({
+            sessionUpdate: async notification => {
+              const ts = entry.turnState;
+              if (!ts) return;
+              ts.resetWatchdog?.();
+              const update = notification?.update;
+              if (!update || typeof update !== 'object') return;
+              const emit = p => {
+                if (typeof ts.onProgress !== 'function') return;
+                try { ts.onProgress(p); } catch {}
+              };
 
-          if (update.sessionUpdate === 'tool_call') {
-            const toolCallId = typeof update.toolCallId === 'string' ? update.toolCallId : '';
-            const toolName = redactText(String(update.title || update.kind || 'tool').slice(0, 160));
-            const toolKind = typeof update.kind === 'string' ? update.kind : null;
-            const locations = Array.isArray(update.locations)
-              ? update.locations.slice(0, 8).map(l => (typeof l?.path === 'string' ? l.path : '')).filter(Boolean)
-              : [];
-            if (toolCallId) toolNames.set(toolCallId, { toolName, toolKind, locations });
-            emitProgress({ kind: 'tool', phase: 'started', toolCallId, toolName, toolKind, locations });
-            return;
-          }
-
-          if (update.sessionUpdate === 'tool_call_update') {
-            const status = String(update.status || '');
-            if (status === 'completed' || status === 'failed') {
-              const toolCallId = typeof update.toolCallId === 'string' ? update.toolCallId : '';
-              const prev = toolCallId ? toolNames.get(toolCallId) : null;
-              const toolName = redactText(String(
-                update.title ||
-                prev?.toolName ||
-                update.kind ||
-                'tool',
-              ).slice(0, 160));
-              const toolKind = typeof update.kind === 'string' ? update.kind : (prev?.toolKind || null);
-              const locations = Array.isArray(update.locations)
-                ? update.locations.slice(0, 8).map(l => (typeof l?.path === 'string' ? l.path : '')).filter(Boolean)
-                : (prev?.locations || []);
-              emitProgress({
-                kind: 'tool',
-                phase: status === 'failed' ? 'failed' : 'finished',
-                toolCallId,
-                toolName,
-                toolKind,
-                locations,
+              if (update.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
+                ts.receivedChunks++;
+                if (ts.activeChunkSink) ts.activeChunkSink(update.content.text);
+                return;
+              }
+              if (update.sessionUpdate === 'agent_thought_chunk') {
+                const thoughtText = typeof update.content?.text === 'string'
+                  ? update.content.text
+                  : (typeof update.text === 'string' ? update.text : '');
+                if (thoughtText) emit({ kind: 'thought', delta: redactText(thoughtText) });
+                return;
+              }
+              if (update.sessionUpdate === 'tool_call') {
+                const toolCallId = typeof update.toolCallId === 'string' ? update.toolCallId : '';
+                const toolName = redactText(String(update.title || update.kind || 'tool').slice(0, 160));
+                const toolKind = typeof update.kind === 'string' ? update.kind : null;
+                const locations = Array.isArray(update.locations)
+                  ? update.locations.slice(0, 8).map(l => (typeof l?.path === 'string' ? l.path : '')).filter(Boolean)
+                  : [];
+                if (toolCallId) entry.toolNames.set(toolCallId, { toolName, toolKind, locations });
+                emit({ kind: 'tool', phase: 'started', toolCallId, toolName, toolKind, locations });
+                return;
+              }
+              if (update.sessionUpdate === 'tool_call_update') {
+                const status = String(update.status || '');
+                if (status === 'completed' || status === 'failed') {
+                  const toolCallId = typeof update.toolCallId === 'string' ? update.toolCallId : '';
+                  const prev = toolCallId ? entry.toolNames.get(toolCallId) : null;
+                  const toolName = redactText(String(
+                    update.title || prev?.toolName || update.kind || 'tool',
+                  ).slice(0, 160));
+                  const toolKind = typeof update.kind === 'string' ? update.kind : (prev?.toolKind || null);
+                  const locations = Array.isArray(update.locations)
+                    ? update.locations.slice(0, 8).map(l => (typeof l?.path === 'string' ? l.path : '')).filter(Boolean)
+                    : (prev?.locations || []);
+                  emit({
+                    kind: 'tool',
+                    phase: status === 'failed' ? 'failed' : 'finished',
+                    toolCallId,
+                    toolName,
+                    toolKind,
+                    locations,
+                  });
+                }
+                return;
+              }
+              if (update.sessionUpdate === 'plan' && Array.isArray(update.entries)) {
+                const entries = update.entries
+                  .slice(0, 8)
+                  .map(e => ({
+                    content: redactText(String(e?.content || '').slice(0, 160)),
+                    status: String(e?.status || 'pending'),
+                  }))
+                  .filter(e => e.content);
+                if (entries.length) emit({ kind: 'plan', entries });
+              }
+            },
+            requestPermission: async params => {
+              const ts = entry.turnState;
+              if (!ts || ts.manuallyAborted) return { outcome: { outcome: 'cancelled' } };
+              const emit = p => {
+                if (typeof ts.onProgress !== 'function') return;
+                try { ts.onProgress(p); } catch {}
+              };
+              const safeToolCall = redactSecrets(params?.toolCall ?? {});
+              const safeOptions = Array.isArray(params?.options) ? redactSecrets(params.options) : [];
+              const evaluation = evaluatePermissionRequest(safeToolCall, {
+                runtimeMode: ts.effRuntimeMode,
+                interactionMode: ts.effInteractionMode,
+                cwd,
+                sessionGrants: ts.sessionGrants,
+                scopeKey: ts.scopeKey,
               });
-            }
-            return;
-          }
 
-          if (update.sessionUpdate === 'plan' && Array.isArray(update.entries)) {
-            const entries = update.entries
-              .slice(0, 8)
-              .map(e => ({
-                content: redactText(String(e?.content || '').slice(0, 160)),
-                status: String(e?.status || 'pending'),
-              }))
-              .filter(e => e.content);
-            if (entries.length) {
-              emitProgress({ kind: 'plan', entries });
-            }
-          }
-        },
-        requestPermission: async params => {
-          if (manuallyAborted) return { outcome: { outcome: 'cancelled' } };
-          const safeToolCall = redactSecrets(params?.toolCall ?? {});
-          const safeOptions = Array.isArray(params?.options) ? redactSecrets(params.options) : [];
-          const evaluation = evaluatePermissionRequest(safeToolCall, {
-            runtimeMode: effRuntimeMode,
-            interactionMode: effInteractionMode,
-            cwd,
-            sessionGrants,
-            scopeKey,
-          });
+              if (evaluation.disposition === 'allow') {
+                const optId = selectPermissionOptionId(
+                  safeOptions,
+                  evaluation.isSessionGranted ? 'acceptForSession' : 'accept',
+                );
+                if (optId) {
+                  emit({
+                    kind: 'permission',
+                    status: 'auto_approved',
+                    category: evaluation.category,
+                    toolKey: evaluation.toolKey,
+                    toolName: evaluation.summary,
+                    reason: evaluation.reason,
+                  });
+                  return { outcome: { outcome: 'selected', optionId: optId } };
+                }
+              }
 
-          if (evaluation.disposition === 'allow') {
-            const optId = selectPermissionOptionId(
-              safeOptions,
-              evaluation.isSessionGranted ? 'acceptForSession' : 'accept',
-            );
-            if (optId) {
-              emitProgress({
+              if (evaluation.disposition === 'deny' || typeof ts.onPermissionRequest !== 'function') {
+                emit({
+                  kind: 'permission',
+                  status: 'denied',
+                  category: evaluation.category,
+                  toolKey: evaluation.toolKey,
+                  toolName: evaluation.summary,
+                  reason: evaluation.reason,
+                });
+                const rejectId = selectPermissionOptionId(safeOptions, 'decline');
+                return rejectId
+                  ? { outcome: { outcome: 'selected', optionId: rejectId } }
+                  : { outcome: { outcome: 'cancelled' } };
+              }
+
+              ts.pauseWatchdog?.();
+              let decision;
+              try {
+                decision = await ts.onPermissionRequest({
+                  toolCall: safeToolCall,
+                  options: safeOptions,
+                  evaluation,
+                  agentName: profile.name,
+                  agentId: profile.id,
+                });
+              } finally {
+                ts.resumeWatchdog?.();
+              }
+              const optId = selectPermissionOptionId(safeOptions, decision || 'cancel');
+              const approved = decision === 'accept' || decision === 'acceptForSession' || decision === 'approved';
+              if (decision === 'acceptForSession' && ts.sessionGrants && ts.scopeKey && evaluation.toolKey) {
+                ts.sessionGrants.grant(ts.scopeKey, evaluation.toolKey);
+              }
+              emit({
                 kind: 'permission',
-                status: 'auto_approved',
+                status: approved ? 'approved' : 'denied',
                 category: evaluation.category,
                 toolKey: evaluation.toolKey,
                 toolName: evaluation.summary,
-                reason: evaluation.reason,
+                reason: approved ? '已由人工批准' : '已被人工拒绝',
               });
-              return { outcome: { outcome: 'selected', optionId: optId } };
-            }
-          }
-
-          if (evaluation.disposition === 'deny' || typeof onPermissionRequest !== 'function') {
-            emitProgress({
-              kind: 'permission',
-              status: 'denied',
-              category: evaluation.category,
-              toolKey: evaluation.toolKey,
-              toolName: evaluation.summary,
-              reason: evaluation.reason,
-            });
-            const rejectId = selectPermissionOptionId(safeOptions, 'decline');
-            return rejectId
-              ? { outcome: { outcome: 'selected', optionId: rejectId } }
-              : { outcome: { outcome: 'cancelled' } };
-          }
-
-          pauseWatchdog();
-          let decision;
-          try {
-            decision = await onPermissionRequest({
-              toolCall: safeToolCall,
-              options: safeOptions,
-              evaluation,
-              agentName: profile.name,
-              agentId: profile.id,
-            });
-          } finally {
-            resumeWatchdog();
-          }
-          const optId = selectPermissionOptionId(safeOptions, decision || 'cancel');
-          const approved = decision === 'accept' || decision === 'acceptForSession' || decision === 'approved';
-          if (decision === 'acceptForSession' && sessionGrants && scopeKey && evaluation.toolKey) {
-            sessionGrants.grant(scopeKey, evaluation.toolKey);
-          }
-          emitProgress({
-            kind: 'permission',
-            status: approved ? 'approved' : 'denied',
-            category: evaluation.category,
-            toolKey: evaluation.toolKey,
-            toolName: evaluation.summary,
-            reason: approved ? '已由人工批准' : '已被人工拒绝',
-          });
-          return optId
-            ? { outcome: { outcome: 'selected', optionId: optId } }
-            : { outcome: { outcome: 'cancelled' } };
-        },
-      }),
-      stream,
-    );
-
-    const runWork = async () => {
-      stage = 'initialize';
-      emitProgress({ kind: 'stage', stage, label: `正在连接 ${profile.name}…` });
-      await connection.initialize({
-        protocolVersion: PROTOCOL_VERSION,
-        clientCapabilities: {},
-        clientInfo: { name: 'super-agent-supervisor', version: '0.1.0' },
-      });
-      stage = 'new_session';
-      emitProgress({ kind: 'stage', stage, label: '正在建立会话…' });
-      const sess = await connection.newSession({ cwd, mcpServers: [] });
-      sessionId = sess?.sessionId;
-      if (!sessionId) throw new Error('ACP 主 Agent 未返回有效 sessionId');
-      const targetModel = modelId || profile.selectedModel || null;
-      logger.info('acp-supervisor', 'ACP supervisor session created', {
-        agentId: profile.id,
-        sessionId,
-        modelId: targetModel,
-      });
-      const mergedConfig = { ...(profile.selectedConfig || {}), ...(configValues || {}) };
-      stage = 'configure_session';
-      emitProgress({ kind: 'stage', stage, label: '正在配置模型…' });
-      if (effInteractionMode === 'plan') {
-        await applyAcpSessionMode(connection, sessionId, 'plan').catch(() => {});
+              return optId
+                ? { outcome: { outcome: 'selected', optionId: optId } }
+                : { outcome: { outcome: 'cancelled' } };
+            },
+          }),
+          stream,
+        );
+      } else {
+        entry.turnState = turnState;
       }
-      await applyAcpSessionConfig(connection, sessionId, {
-        modelId: targetModel,
-        configValues: mergedConfig,
+
+      const abortedPromise = new Promise((_, reject) => {
+        turnState.abortReject = reject;
+      });
+      const exitPromise = new Promise((_, reject) => {
+        turnState.exitReject = reject;
+      });
+      const timeoutPromise = new Promise((_, reject) => {
+        turnState.watchdogReject = reject;
       });
 
-      const prompt = async text => {
-        let out = '';
-        let lastPreviewText = '';
-        let lastPreviewAction = null;
-        receivedChunks = 0;
-        stage = 'awaiting_prompt_response';
-        resetWatchdog();
-        emitProgress({ kind: 'stage', stage, label: `${profile.name} 正在思考…` });
-        activeChunkSink = chunk => {
-          out += chunk;
-          if (rawMarkdownStream) {
-            const trimmedStart = out.trimStart();
-            const maybeJson = trimmedStart.startsWith('{') || /^```json\b/i.test(trimmedStart);
-            const nextText = maybeJson ? extractStreamingReplyPreview(out).replyText : out;
-            if (nextText !== lastPreviewText) {
-              lastPreviewText = nextText;
-              emitProgress({
-                kind: 'reply',
-                text: redactText(nextText),
-                action: 'direct',
-              });
-            }
-            return;
-          }
-          const preview = extractStreamingReplyPreview(out);
-          if (preview.replyText !== lastPreviewText || preview.action !== lastPreviewAction) {
-            lastPreviewText = preview.replyText;
-            lastPreviewAction = preview.action;
-            emitProgress({
-              kind: 'reply',
-              text: redactText(preview.replyText),
-              action: preview.action,
-            });
-          }
-        };
-        try {
-          await connection.prompt({
-            sessionId,
-            prompt: [{ type: 'text', text: `${ACP_COMPLIANCE_SYSTEM_NOTICE}\n\n${text}` }],
-          });
-          stage = 'prompt_completed';
-          logger.info('acp-supervisor', 'ACP supervisor prompt completed', {
-            agentId: profile.id,
-            sessionId,
-            modelId: targetModel,
-            receivedChunks,
-            outputChars: out.length,
-          });
-          return redactText(out).trim();
-        } finally {
-          activeChunkSink = null;
+      const abortFn = () => {
+        if (turnState.manuallyAborted) return;
+        turnState.manuallyAborted = true;
+        if (entry?.sessionId && entry?.connection) {
+          void entry.connection.cancel({ sessionId: entry.sessionId }).catch(() => {});
         }
+        if (warmAcpSessions.get(scopeKey) === entry) warmAcpSessions.delete(scopeKey);
+        killWarmEntry(entry);
+        const err = new Error('用户手动停止当前任务');
+        err.code = 'TURN_CANCELLED';
+        turnState.abortReject?.(err);
       };
 
-      return await callback({ prompt, sessionId });
-    };
+      if (typeof onRegisterLive === 'function') {
+        unregisterLive = onRegisterLive({
+          driverKind: profile.driverKind || 'acp-coordinator',
+          targetAgentId: profile.id,
+          targetAgentName: `协调 Agent (${profile.name})`,
+          supportsLiveDelivery: Boolean(profile.capabilities?.steering),
+          steerFn: null,
+          abortFn,
+        });
+      }
 
-    const timeoutPromise = new Promise((_, reject) => {
-      watchdogReject = reject;
+      const runWork = async () => {
+        if (!reusedSession) {
+          turnState.stage = 'initialize';
+          resetWatchdog();
+          emitProgress({ kind: 'stage', stage: 'initialize', label: `正在连接 ${profile.name}…` });
+          await entry.connection.initialize({
+            protocolVersion: PROTOCOL_VERSION,
+            clientCapabilities: {},
+            clientInfo: { name: 'super-agent-supervisor', version: '0.1.0' },
+          });
+          turnState.stage = 'new_session';
+          emitProgress({ kind: 'stage', stage: 'new_session', label: '正在建立会话…' });
+          const sess = await entry.connection.newSession({ cwd, mcpServers: [] });
+          entry.sessionId = sess?.sessionId;
+          if (!entry.sessionId) throw new Error('ACP 主 Agent 未返回有效 sessionId');
+          logger.info('acp-supervisor', 'ACP supervisor session created', {
+            agentId: profile.id,
+            sessionId: entry.sessionId,
+            modelId: targetModel,
+            keepWarm: canKeepWarm,
+          });
+          turnState.stage = 'configure_session';
+          emitProgress({ kind: 'stage', stage: 'configure_session', label: '正在配置模型…' });
+          if (effInteractionMode === 'plan') {
+            await applyAcpSessionMode(entry.connection, entry.sessionId, 'plan').catch(() => {});
+          }
+          await applyAcpSessionConfig(entry.connection, entry.sessionId, {
+            modelId: targetModel,
+            configValues: mergedConfig,
+          });
+        }
+
+        const prompt = async text => {
+          let out = '';
+          let lastPreviewText = '';
+          let lastPreviewAction = null;
+          turnState.receivedChunks = 0;
+          turnState.stage = 'awaiting_prompt_response';
+          resetWatchdog();
+          emitProgress({ kind: 'stage', stage: 'awaiting_prompt_response', label: `${profile.name} 正在思考…` });
+          turnState.activeChunkSink = chunk => {
+            out += chunk;
+            if (turnState.rawMarkdownStream) {
+              const trimmedStart = out.trimStart();
+              const maybeJson = trimmedStart.startsWith('{') || /^```json\b/i.test(trimmedStart);
+              const nextText = maybeJson ? extractStreamingReplyPreview(out).replyText : out;
+              if (nextText !== lastPreviewText) {
+                lastPreviewText = nextText;
+                emitProgress({
+                  kind: 'reply',
+                  text: redactText(nextText),
+                  action: 'direct',
+                });
+              }
+              return;
+            }
+            const preview = extractStreamingReplyPreview(out);
+            if (preview.replyText !== lastPreviewText || preview.action !== lastPreviewAction) {
+              lastPreviewText = preview.replyText;
+              lastPreviewAction = preview.action;
+              emitProgress({
+                kind: 'reply',
+                text: redactText(preview.replyText),
+                action: preview.action,
+              });
+            }
+          };
+          try {
+            await entry.connection.prompt({
+              sessionId: entry.sessionId,
+              prompt: [{ type: 'text', text: `${ACP_COMPLIANCE_SYSTEM_NOTICE}\n\n${text}` }],
+            });
+            turnState.stage = 'prompt_completed';
+            logger.info('acp-supervisor', 'ACP supervisor prompt completed', {
+              agentId: profile.id,
+              sessionId: entry.sessionId,
+              modelId: targetModel,
+              receivedChunks: turnState.receivedChunks,
+              outputChars: out.length,
+              reusedSession,
+            });
+            return redactText(out).trim();
+          } finally {
+            turnState.activeChunkSink = null;
+          }
+        };
+
+        return await callback({ prompt, sessionId: entry.sessionId, reusedSession });
+      };
+
       resetWatchdog();
-    });
+      return await Promise.race([runWork(), exitPromise, timeoutPromise, abortedPromise]);
+    } catch (err) {
+      sessionErrMsg = err?.message || String(err);
+      logger.error('acp-supervisor', 'ACP supervisor session failed', {
+        agentId: profile.id,
+        error: err?.message,
+        stderr: entry?.stderrBuf?.slice(-300) || '',
+        reusedSession,
+      });
+      if (reusedSession && !turnState.manuallyAborted && turnState.receivedChunks === 0) {
+        if (warmAcpSessions.get(scopeKey) === entry) warmAcpSessions.delete(scopeKey);
+        killWarmEntry(entry);
+        entry = null;
+        return { __retryCold: true };
+      }
+      throw err;
+    } finally {
+      if (turnState.timer) {
+        clearTimeout(turnState.timer);
+        turnState.timer = null;
+      }
+      turnState.exitReject = null;
+      turnState.watchdogReject = null;
+      turnState.abortReject = null;
+      complianceLease.release({
+        ok: !sessionErrMsg,
+        errorMessage: [sessionErrMsg, entry?.stderrBuf || ''].filter(Boolean).join('\n'),
+      });
+      if (typeof unregisterLive === 'function') {
+        try { unregisterLive(); } catch {}
+      }
+      if (
+        entry &&
+        canKeepWarm &&
+        !sessionErrMsg &&
+        !turnState.manuallyAborted &&
+        !entry.destroyed &&
+        entry.child?.exitCode === null &&
+        !entry.child?.killed
+      ) {
+        entry.turnState = null;
+        entry.busy = false;
+        entry.lastUsedAt = Date.now();
+        entry.idleTimer = setTimeout(() => {
+          if (warmAcpSessions.get(scopeKey) === entry && !entry.busy) {
+            evictWarmAcpSession(scopeKey);
+          }
+        }, IDLE_WARM_SESSION_TTL_MS);
+        entry.idleTimer.unref();
+        warmAcpSessions.set(scopeKey, entry);
+      } else if (entry) {
+        if (warmAcpSessions.get(scopeKey) === entry) warmAcpSessions.delete(scopeKey);
+        killWarmEntry(entry);
+      }
+    }
+  };
 
-    return await Promise.race([runWork(), exited, timeoutPromise, abortedPromise]);
-  } catch (err) {
-    sessionErrMsg = err?.message || String(err);
-    logger.error('acp-supervisor', 'ACP supervisor session failed', {
-      agentId: profile.id,
-      error: err?.message,
-      stderr: stderrBuf.slice(-300),
-    });
-    throw err;
-  } finally {
-    clearTimeout(timer);
-    complianceLease.release({
-      ok: !sessionErrMsg,
-      errorMessage: [sessionErrMsg, stderrBuf].filter(Boolean).join('\n'),
-    });
-    if (typeof unregisterLive === 'function') {
-      try { unregisterLive(); } catch {}
-    }
-    try { child?.stdin?.end(); } catch {}
-    try { child?.kill('SIGTERM'); } catch {}
-    setTimeout(() => { try { child?.kill('SIGKILL'); } catch {} }, 1500).unref();
-    if (tempDir) {
-      await rm(tempDir, { recursive: true, force: true }).catch(() => {});
-    }
+  const firstAttempt = await runOnce(true);
+  if (firstAttempt && typeof firstAttempt === 'object' && firstAttempt.__retryCold) {
+    return await runOnce(false);
   }
+  return firstAttempt;
 }
 
 function formatTeamCatalog(team, roles) {
@@ -733,16 +926,16 @@ export async function handleUserTurnWithAcp({
   // T3-Code Direct-First UX: unless user explicitly @mentions an Agent/Role or triggers /goal,
   // run directly in the workspace via the active ACP Agent without creating delegated sub-tasks (t1).
   if (!mustDelegate) {
-    const directPrompt = [
-      isPlanOnly
-        ? '【当前处于 Plan 仅规划模式】你只能读取并分析当前工作区，输出清晰的结构化实施方案，严禁修改文件或执行写命令。'
-        : '',
-      skillsHint,
-      historyText ? `近期对话：\n${historyText}` : '',
-      goal,
-    ].filter(Boolean).join('\n\n');
+    return withAcpSupervisorSession(model.agentProfile, async ({ prompt, sessionId, reusedSession }) => {
+      const directPrompt = [
+        isPlanOnly
+          ? '【当前处于 Plan 仅规划模式】你只能读取并分析当前工作区，输出清晰的结构化实施方案，严禁修改文件或执行写命令。'
+          : '',
+        skillsHint,
+        !reusedSession && historyText ? `近期对话：\n${historyText}` : '',
+        goal,
+      ].filter(Boolean).join('\n\n');
 
-    return withAcpSupervisorSession(model.agentProfile, async ({ prompt, sessionId }) => {
       const raw = await prompt(directPrompt);
       const trimmedRaw = String(raw || '').trim();
       let reply = trimmedRaw;
@@ -764,6 +957,7 @@ export async function handleUserTurnWithAcp({
       sessionGrants,
       scopeKey,
       rawMarkdownStream: true,
+      keepWarm: Boolean(scopeKey && projectRoot),
       onPermissionRequest,
       onRegisterLive,
       onProgress,

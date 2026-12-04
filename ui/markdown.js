@@ -1,22 +1,58 @@
 /**
  * Pure-DOM, zero-innerHTML Markdown renderer for Orca assistant replies.
  * Safe against XSS by construction: every text node uses textContent only.
+ * Supports block-level incremental reconciliation + highlight LRU cache for streaming.
  */
-(function attachSafeMarkdown() {
+(function attachSafeMarkdown(root) {
   function copyText(text, btn) {
     const prev = btn.textContent;
     const done = () => {
       btn.textContent = '已复制';
       setTimeout(() => { btn.textContent = prev; }, 1400);
     };
-    if (navigator.clipboard?.writeText) {
+    if (navigator?.clipboard?.writeText) {
       navigator.clipboard.writeText(text).then(done).catch(() => {});
     }
   }
 
+  function decodeDisplayPath(rawPath) {
+    try {
+      return decodeURIComponent(rawPath);
+    } catch {
+      return rawPath;
+    }
+  }
+
+  function parseMarkdownLinkTarget(rawHref) {
+    const href = String(rawHref || '').trim();
+    if (!href || href.startsWith('//')) return { kind: 'unsafe' };
+    const schemeMatch = href.match(/^([a-zA-Z][a-zA-Z0-9+.-]*):/);
+    if (schemeMatch) {
+      const scheme = schemeMatch[1].toLowerCase();
+      if (scheme === 'http' || scheme === 'https') {
+        return { kind: 'external', href };
+      }
+      if (scheme !== 'file') {
+        return { kind: 'unsafe' };
+      }
+    }
+
+    const hashIdx = href.indexOf('#');
+    const cleanHref = hashIdx >= 0 ? href.slice(0, hashIdx) : href;
+    const hash = hashIdx >= 0 ? href.slice(hashIdx + 1) : '';
+    const lineMatch = hash.match(/^L(\d+)(?:-L?(\d+))?$/i);
+    const startLine = lineMatch ? Number(lineMatch[1]) : null;
+    const endLine = lineMatch ? Number(lineMatch[2] || lineMatch[1]) : null;
+    const decodedPath = cleanHref.startsWith('file://')
+      ? decodeDisplayPath(cleanHref.slice('file://'.length))
+      : decodeDisplayPath(cleanHref);
+    const tooltip = lineMatch ? `${decodedPath}#L${startLine}${endLine && endLine !== startLine ? `-L${endLine}` : ''}` : decodedPath;
+    return { kind: 'file', href: cleanHref, startLine, endLine, tooltip };
+  }
+
   function renderInline(text) {
     const frag = document.createDocumentFragment();
-    const tokenRe = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*)/g;
+    const tokenRe = /(\[[^\]\n]+\]\([^)\s\n]+\)|`[^`\n]+`|\*\*[^*\n]+\*\*|\*[^*\n]+\*)/g;
     let last = 0;
     let match;
     while ((match = tokenRe.exec(text)) !== null) {
@@ -24,7 +60,39 @@
         frag.append(document.createTextNode(text.slice(last, match.index)));
       }
       const token = match[0];
-      if (token.startsWith('`') && token.endsWith('`')) {
+      if (token.startsWith('[')) {
+        const linkMatch = token.match(/^\[([^\]\n]+)\]\(([^)\s\n]+)\)$/);
+        if (linkMatch) {
+          const rawLabel = linkMatch[1].trim();
+          const label = rawLabel.startsWith('`') && rawLabel.endsWith('`') && rawLabel.length >= 2
+            ? rawLabel.slice(1, -1)
+            : rawLabel;
+          const target = parseMarkdownLinkTarget(linkMatch[2]);
+          if (target.kind === 'file') {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'md-file-link';
+            btn.dataset.fileHref = target.href;
+            if (Number.isInteger(target.startLine)) btn.dataset.fileStartLine = String(target.startLine);
+            if (Number.isInteger(target.endLine)) btn.dataset.fileEndLine = String(target.endLine);
+            btn.title = target.tooltip ? `点击预览 ${target.tooltip}` : '点击预览';
+            btn.textContent = label;
+            frag.append(btn);
+          } else if (target.kind === 'external') {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'md-ext-link';
+            btn.dataset.extHref = target.href;
+            btn.title = target.href;
+            btn.textContent = label;
+            frag.append(btn);
+          } else {
+            frag.append(document.createTextNode(label));
+          }
+        } else {
+          frag.append(document.createTextNode(token));
+        }
+      } else if (token.startsWith('`') && token.endsWith('`')) {
         const code = document.createElement('code');
         code.className = 'md-inline-code';
         code.textContent = token.slice(1, -1);
@@ -46,18 +114,36 @@
     return frag;
   }
 
-  // Syntax highlighting is delegated to highlight.js (window.hljs, loaded from node_modules).
+  // Syntax highlighting is delegated to highlight.js (root.hljs, loaded from node_modules).
   // hljs returns an escaped HTML string; we parse it in an inert DOMParser document and
   // rebuild only <span class="hljs-*"> + text nodes, so this renderer never assigns innerHTML.
   const HL_MAX_CHARS = 100000;
   const HL_AUTO_MAX_CHARS = 20000;
   const PLAIN_LANGS = new Set(['text', 'txt', 'plain', 'plaintext', 'log', 'output']);
+  const HIGHLIGHT_CACHE_MAX = 64;
+  const highlightCache = new Map();
+
+  function getCachedHighlight(key) {
+    const hit = highlightCache.get(key);
+    if (!hit) return null;
+    highlightCache.delete(key);
+    highlightCache.set(key, hit);
+    return hit;
+  }
+
+  function setCachedHighlight(key, entry) {
+    if (highlightCache.size >= HIGHLIGHT_CACHE_MAX) {
+      const oldestKey = highlightCache.keys().next().value;
+      if (oldestKey !== undefined) highlightCache.delete(oldestKey);
+    }
+    highlightCache.set(key, entry);
+  }
 
   function cloneHighlightedNodes(src, out) {
     for (const node of src.childNodes) {
-      if (node.nodeType === Node.TEXT_NODE) {
+      if (node.nodeType === 3 /* TEXT_NODE */) {
         out.append(document.createTextNode(node.nodeValue));
-      } else if (node.nodeType === Node.ELEMENT_NODE) {
+      } else if (node.nodeType === 1 /* ELEMENT_NODE */) {
         if (node.tagName === 'SPAN') {
           const span = document.createElement('span');
           const cls = [...node.classList].filter(c => /^(hljs|language)-[\w-]+$/.test(c) || /^[\w-]+_$/.test(c));
@@ -71,11 +157,21 @@
     }
   }
 
-  function highlightCodeInto(code, text, lang) {
-    const hljs = window.hljs;
+  function highlightCodeInto(code, text, lang, { plainOnly = false } = {}) {
+    const hljs = root.hljs;
     const name = String(lang || '').trim().toLowerCase().split(/[\s{]/)[0];
-    if (!hljs || !text || text.length > HL_MAX_CHARS || PLAIN_LANGS.has(name)) {
+    if (plainOnly || !hljs || !text || text.length > HL_MAX_CHARS || PLAIN_LANGS.has(name)) {
       code.textContent = text;
+      return;
+    }
+    const cacheKey = `${name}\0${text}`;
+    const cached = getCachedHighlight(cacheKey);
+    if (cached) {
+      const frag = document.createDocumentFragment();
+      for (const n of cached.nodes) frag.append(n.cloneNode(true));
+      code.replaceChildren(frag);
+      code.classList.add('hljs');
+      if (cached.language) code.dataset.lang = cached.language;
       return;
     }
     try {
@@ -93,9 +189,14 @@
       // Inert document: no script execution, no resource loading.
       const doc = new DOMParser().parseFromString(`<pre>${result.value}</pre>`, 'text/html');
       const holder = doc.body.firstElementChild;
-      const frag = document.createDocumentFragment();
-      cloneHighlightedNodes(holder, frag);
-      code.replaceChildren(frag);
+      const builtNodes = [];
+      const tmp = document.createDocumentFragment();
+      cloneHighlightedNodes(holder, tmp);
+      for (const child of [...tmp.childNodes]) {
+        builtNodes.push(child.cloneNode(true));
+      }
+      setCachedHighlight(cacheKey, { nodes: builtNodes, language: result.language || null });
+      code.replaceChildren(tmp);
       code.classList.add('hljs');
       if (result.language) code.dataset.lang = result.language;
     } catch {
@@ -103,7 +204,7 @@
     }
   }
 
-  function buildCodeBlock(lang, codeText) {
+  function buildCodeBlock(lang, codeText, { plainOnly = false } = {}) {
     const wrap = document.createElement('div');
     wrap.className = 'md-code-block';
 
@@ -121,7 +222,7 @@
 
     const pre = document.createElement('pre');
     const code = document.createElement('code');
-    highlightCodeInto(code, codeText, lang);
+    highlightCodeInto(code, codeText, lang, { plainOnly });
     pre.append(code);
 
     wrap.append(head, pre);
@@ -163,8 +264,8 @@
     return wrap;
   }
 
-  function renderSafeMarkdown(rawText) {
-    const frag = document.createDocumentFragment();
+  function parseMarkdownBlocks(rawText, { streaming = false } = {}) {
+    const blocks = [];
     const lines = String(rawText ?? '').replace(/\r\n/g, '\n').split('\n');
     let i = 0;
 
@@ -181,8 +282,14 @@
           codeLines.push(lines[i]);
           i += 1;
         }
-        if (i < lines.length) i += 1;
-        frag.append(buildCodeBlock(lang, codeLines.join('\n')));
+        const closed = i < lines.length;
+        if (closed) i += 1;
+        const codeText = codeLines.join('\n');
+        const plainOnly = Boolean(streaming && !closed);
+        blocks.push({
+          sig: `${plainOnly ? 'code-open' : 'code'}:${lang}:${codeText}`,
+          build: () => buildCodeBlock(lang, codeText, { plainOnly }),
+        });
         continue;
       }
 
@@ -196,19 +303,30 @@
       const headMatch = line.match(/^(#{1,4})\s+(.+)$/);
       if (headMatch) {
         const level = Math.min(4, headMatch[1].length);
-        const h = document.createElement(`h${level + 1}`);
-        h.className = `md-h md-h${level}`;
-        h.append(renderInline(headMatch[2].trim()));
-        frag.append(h);
+        const text = headMatch[2].trim();
+        blocks.push({
+          sig: `h${level}:${text}`,
+          build: () => {
+            const h = document.createElement(`h${level + 1}`);
+            h.className = `md-h md-h${level}`;
+            h.append(renderInline(text));
+            return h;
+          },
+        });
         i += 1;
         continue;
       }
 
       // Horizontal rule
       if (/^([-*_])\1{2,}\s*$/.test(line.trim())) {
-        const hr = document.createElement('hr');
-        hr.className = 'md-hr';
-        frag.append(hr);
+        blocks.push({
+          sig: `hr:${line.trim()}`,
+          build: () => {
+            const hr = document.createElement('hr');
+            hr.className = 'md-hr';
+            return hr;
+          },
+        });
         i += 1;
         continue;
       }
@@ -220,10 +338,16 @@
           qLines.push(lines[i].replace(/^>\s?/, ''));
           i += 1;
         }
-        const bq = document.createElement('blockquote');
-        bq.className = 'md-quote';
-        bq.append(renderInline(qLines.join('\n')));
-        frag.append(bq);
+        const qText = qLines.join('\n');
+        blocks.push({
+          sig: `quote:${qText}`,
+          build: () => {
+            const bq = document.createElement('blockquote');
+            bq.className = 'md-quote';
+            bq.append(renderInline(qText));
+            return bq;
+          },
+        });
         continue;
       }
 
@@ -239,35 +363,56 @@
           tableLines.push(lines[i]);
           i += 1;
         }
-        frag.append(buildTable(tableLines));
+        blocks.push({
+          sig: `table:${tableLines.join('\n')}`,
+          build: () => buildTable(tableLines),
+        });
         continue;
       }
 
       // Unordered list
       if (/^\s*[-*+]\s+/.test(line)) {
-        const ul = document.createElement('ul');
-        ul.className = 'md-list';
+        const items = [];
         while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
-          const li = document.createElement('li');
-          li.append(renderInline(lines[i].replace(/^\s*[-*+]\s+/, '')));
-          ul.append(li);
+          items.push(lines[i].replace(/^\s*[-*+]\s+/, ''));
           i += 1;
         }
-        frag.append(ul);
+        blocks.push({
+          sig: `ul:${items.join('\n')}`,
+          build: () => {
+            const ul = document.createElement('ul');
+            ul.className = 'md-list';
+            for (const itemText of items) {
+              const li = document.createElement('li');
+              li.append(renderInline(itemText));
+              ul.append(li);
+            }
+            return ul;
+          },
+        });
         continue;
       }
 
       // Ordered list
       if (/^\s*\d+\.\s+/.test(line)) {
-        const ol = document.createElement('ol');
-        ol.className = 'md-list';
+        const items = [];
         while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-          const li = document.createElement('li');
-          li.append(renderInline(lines[i].replace(/^\s*\d+\.\s+/, '')));
-          ol.append(li);
+          items.push(lines[i].replace(/^\s*\d+\.\s+/, ''));
           i += 1;
         }
-        frag.append(ol);
+        blocks.push({
+          sig: `ol:${items.join('\n')}`,
+          build: () => {
+            const ol = document.createElement('ol');
+            ol.className = 'md-list';
+            for (const itemText of items) {
+              const li = document.createElement('li');
+              li.append(renderInline(itemText));
+              ol.append(li);
+            }
+            return ol;
+          },
+        });
         continue;
       }
 
@@ -285,17 +430,166 @@
         pLines.push(lines[i]);
         i += 1;
       }
-      const p = document.createElement('p');
-      p.className = 'md-p';
-      pLines.forEach((pl, idx) => {
-        if (idx > 0) p.append(document.createElement('br'));
-        p.append(renderInline(pl));
+      blocks.push({
+        sig: `p:${pLines.join('\n')}`,
+        build: () => {
+          const p = document.createElement('p');
+          p.className = 'md-p';
+          pLines.forEach((pl, idx) => {
+            if (idx > 0) p.append(document.createElement('br'));
+            p.append(renderInline(pl));
+          });
+          return p;
+        },
       });
-      frag.append(p);
     }
 
+    return blocks;
+  }
+
+  function renderSafeMarkdown(rawText) {
+    const frag = document.createDocumentFragment();
+    for (const block of parseMarkdownBlocks(rawText, { streaming: false })) {
+      const node = block.build();
+      if (node.dataset) node.dataset.blockSig = block.sig;
+      frag.append(node);
+    }
     return frag;
   }
 
-  window.renderSafeMarkdown = renderSafeMarkdown;
-})();
+  function renderSafeMarkdownInto(container, rawText, { streaming = false } = {}) {
+    if (!container) return;
+    const blocks = parseMarkdownBlocks(rawText, { streaming });
+    const existing = container.children;
+    let matched = 0;
+    const minLen = Math.min(existing.length, blocks.length);
+    while (matched < minLen && existing[matched]?.dataset?.blockSig === blocks[matched].sig) {
+      matched += 1;
+    }
+
+    while (container.children.length > matched) {
+      container.lastElementChild.remove();
+    }
+    if (matched < blocks.length) {
+      const frag = document.createDocumentFragment();
+      for (let idx = matched; idx < blocks.length; idx += 1) {
+        const node = blocks[idx].build();
+        if (node.dataset) node.dataset.blockSig = blocks[idx].sig;
+        frag.append(node);
+      }
+      container.append(frag);
+    }
+  }
+
+  const EXT_TO_LANG = {
+    js: 'javascript',
+    mjs: 'javascript',
+    cjs: 'javascript',
+    jsx: 'javascript',
+    ts: 'typescript',
+    tsx: 'typescript',
+    py: 'python',
+    html: 'xml',
+    htm: 'xml',
+    xml: 'xml',
+    svg: 'xml',
+    css: 'css',
+    scss: 'scss',
+    json: 'json',
+    md: 'markdown',
+    markdown: 'markdown',
+    sh: 'bash',
+    bash: 'bash',
+    zsh: 'bash',
+    yml: 'yaml',
+    yaml: 'yaml',
+    sql: 'sql',
+    rs: 'rust',
+    go: 'go',
+  };
+
+  function inferLanguageFromPath(filePath) {
+    const base = String(filePath || '').split('/').pop() || '';
+    const dot = base.lastIndexOf('.');
+    if (dot < 0) return '';
+    const ext = base.slice(dot + 1).toLowerCase();
+    return EXT_TO_LANG[ext] || '';
+  }
+
+  function splitHighlightedNodesByLine(nodeList) {
+    const lines = [[]];
+    const appendText = (txt, classChain) => {
+      const parts = String(txt ?? '').split('\n');
+      for (let i = 0; i < parts.length; i += 1) {
+        if (i > 0) lines.push([]);
+        const piece = parts[i];
+        if (!piece) continue;
+        let leaf = document.createTextNode(piece);
+        for (let c = classChain.length - 1; c >= 0; c -= 1) {
+          const span = document.createElement('span');
+          span.className = classChain[c];
+          span.append(leaf);
+          leaf = span;
+        }
+        lines[lines.length - 1].push(leaf);
+      }
+    };
+    const walk = (nodes, classChain) => {
+      for (const n of nodes) {
+        if (n.nodeType === 3) {
+          appendText(n.nodeValue, classChain);
+        } else if (n.nodeType === 1) {
+          const nextChain = n.className ? [...classChain, n.className] : classChain;
+          walk(n.childNodes, nextChain);
+        }
+      }
+    };
+    walk(nodeList, []);
+    return lines;
+  }
+
+  function renderHighlightedCodeLinesInto(preEl, content, filePath, { startLine = null, endLine = null } = {}) {
+    if (!preEl) return null;
+    const text = String(content ?? '').replace(/\r\n/g, '\n');
+    const lang = inferLanguageFromPath(filePath);
+    const holder = document.createElement('code');
+    highlightCodeInto(holder, text, lang, { plainOnly: text.length > 80 * 1024 });
+    const splitLines = splitHighlightedNodesByLine(holder.childNodes);
+
+    const hasRange = Number.isInteger(startLine) && startLine > 0;
+    const rangeEnd = hasRange ? (Number.isInteger(endLine) && endLine >= startLine ? endLine : startLine) : null;
+    const frag = document.createDocumentFragment();
+    let firstHighlighted = null;
+
+    for (let idx = 0; idx < splitLines.length; idx += 1) {
+      const lineNo = idx + 1;
+      const inRange = hasRange && lineNo >= startLine && lineNo <= rangeEnd;
+      const row = document.createElement('span');
+      row.className = inRange ? 'fv-line is-highlighted' : 'fv-line';
+      row.dataset.line = String(lineNo);
+
+      const ln = document.createElement('span');
+      ln.className = 'fv-ln';
+      ln.textContent = String(lineNo);
+
+      const codeSpan = document.createElement('span');
+      codeSpan.className = 'fv-code';
+      const nodes = splitLines[idx];
+      if (nodes.length) {
+        for (const n of nodes) codeSpan.append(n);
+      }
+      codeSpan.append(document.createTextNode('\n'));
+
+      row.append(ln, codeSpan);
+      if (inRange && !firstHighlighted) firstHighlighted = row;
+      frag.append(row);
+    }
+
+    preEl.replaceChildren(frag);
+    return firstHighlighted;
+  }
+
+  root.renderSafeMarkdown = renderSafeMarkdown;
+  root.renderSafeMarkdownInto = renderSafeMarkdownInto;
+  root.renderHighlightedCodeLinesInto = renderHighlightedCodeLinesInto;
+})(globalThis);

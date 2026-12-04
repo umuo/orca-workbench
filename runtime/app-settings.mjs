@@ -1,4 +1,6 @@
+import { existsSync, realpathSync } from 'node:fs';
 import { readFile, writeFile, rename } from 'node:fs/promises';
+import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { DEFAULT_POLICY } from './policy.mjs';
 import { DEFAULT_ACP_COMPLIANCE_POLICY, sanitizeAcpCompliancePolicy } from './acp-compliance.mjs';
@@ -8,6 +10,20 @@ import {
   normalizeRuntimeMode,
   normalizeInteractionMode,
 } from './permission-policy.mjs';
+
+export const BUILTIN_DUO_PRESETS = Object.freeze([
+  Object.freeze({
+    id: 'preset-agy-codex',
+    name: '反重力施工 · Codex 主导验收',
+    leadAgentId: 'codex',
+    builderAgentId: 'antigravity',
+    leadModel: '',
+    builderModel: '',
+    maxRounds: 4,
+    acceptanceCriteria: '',
+    builtin: true,
+  }),
+]);
 
 export const DEFAULT_APP_SETTINGS = Object.freeze({
   // General & Appearance
@@ -26,12 +42,21 @@ export const DEFAULT_APP_SETTINGS = Object.freeze({
   taskTimeoutSec: 120,
   autoDispatchReady: false,
 
+  // Dual-Agent Collaboration (Lead + Builder)
+  duoDefaultLeadAgentId: '',
+  duoDefaultBuilderAgentId: '',
+  duoDefaultLeadModel: '',
+  duoDefaultBuilderModel: '',
+  duoDefaultMaxRounds: 4,
+  duoPresets: [],
+
   // Git & Workspace
   defaultTaskMode: 'read-only', // 'read-only' | 'workspace-write'
   worktreeRootMode: 'tmpdir',   // 'tmpdir' | 'custom'
   customWorktreeDir: '',
   lastProjectRoot: '',
   recentProjects: [],
+  projectMeta: {},
   protectDirtyWorktree: true,
   requireMergeApproval: true,
   preserveFailedWorktree: true,
@@ -46,17 +71,91 @@ export const DEFAULT_APP_SETTINGS = Object.freeze({
   ...DEFAULT_ACP_COMPLIANCE_POLICY,
 });
 
+const MAX_RECENT_PROJECTS = 30;
+
+export function canonicalizeProjectDir(dirPath) {
+  if (typeof dirPath !== 'string') return '';
+  const trimmed = dirPath.trim();
+  if (!trimmed || !path.isAbsolute(trimmed)) return '';
+  let resolved = path.resolve(trimmed);
+  try {
+    if (existsSync(resolved)) resolved = realpathSync(resolved);
+  } catch {}
+  if (resolved.length > 1) resolved = resolved.replace(/\/+$/, '');
+  return resolved.slice(0, 512);
+}
+
 function sanitizeRecentProjects(list) {
   if (!Array.isArray(list)) return [];
   const seen = new Set();
   const out = [];
   for (const item of list) {
-    if (typeof item !== 'string') continue;
-    const trimmed = item.trim();
-    if (!trimmed || !trimmed.startsWith('/') || seen.has(trimmed)) continue;
-    seen.add(trimmed);
-    out.push(trimmed.slice(0, 512));
-    if (out.length >= 8) break;
+    const clean = canonicalizeProjectDir(item);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= MAX_RECENT_PROJECTS) break;
+  }
+  return out;
+}
+
+function sanitizeProjectMeta(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out = {};
+  let count = 0;
+  for (const [key, val] of Object.entries(raw)) {
+    const cleanKey = canonicalizeProjectDir(key);
+    if (!cleanKey || !val || typeof val !== 'object') continue;
+    const cleanName = typeof val.name === 'string'
+      ? val.name.trim().replace(/[\r\n\t]+/g, ' ').slice(0, 80)
+      : '';
+    if (!cleanName) continue;
+    out[cleanKey] = { name: cleanName };
+    count += 1;
+    if (count >= 60) break;
+  }
+  return out;
+}
+
+function sanitizeModelId(val) {
+  if (typeof val !== 'string') return '';
+  return val.trim().replace(/[\r\n\t\x00-\x1f]+/g, '').slice(0, 120);
+}
+
+export function sanitizeDuoPresets(raw) {
+  if (!Array.isArray(raw)) return [];
+  const builtinIds = new Set(BUILTIN_DUO_PRESETS.map(p => p.id));
+  const seen = new Set();
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rawId = typeof item.id === 'string' ? item.id.trim().replace(/[\r\n\t\x00-\x1f]+/g, '') : '';
+    const id = rawId && !builtinIds.has(rawId) ? rawId.slice(0, 64) : `preset-${out.length + 1}`;
+    if (seen.has(id) || builtinIds.has(id)) continue;
+    const name = typeof item.name === 'string'
+      ? item.name.trim().replace(/[\r\n\t\x00-\x1f]+/g, ' ').slice(0, 60)
+      : '';
+    const leadAgentId = typeof item.leadAgentId === 'string'
+      ? item.leadAgentId.trim().replace(/[\r\n\t\x00-\x1f]+/g, '').slice(0, 80)
+      : '';
+    const builderAgentId = typeof item.builderAgentId === 'string'
+      ? item.builderAgentId.trim().replace(/[\r\n\t\x00-\x1f]+/g, '').slice(0, 80)
+      : '';
+    if (!name || !leadAgentId || !builderAgentId) continue;
+    seen.add(id);
+    out.push({
+      id,
+      name,
+      leadAgentId,
+      builderAgentId,
+      leadModel: sanitizeModelId(item.leadModel),
+      builderModel: sanitizeModelId(item.builderModel),
+      maxRounds: clampInt(item.maxRounds, 1, 12, 4),
+      acceptanceCriteria: typeof item.acceptanceCriteria === 'string'
+        ? item.acceptanceCriteria.replace(/\x00/g, '').trim().slice(0, 2000)
+        : '',
+    });
+    if (out.length >= 20) break;
   }
   return out;
 }
@@ -84,11 +183,27 @@ export function sanitizeAppSettings(raw = {}, base = DEFAULT_APP_SETTINGS) {
     taskTimeoutSec: clampInt(merged.taskTimeoutSec, 30, 600, base.taskTimeoutSec),
     autoDispatchReady: Boolean(merged.autoDispatchReady),
 
+    duoDefaultLeadAgentId: typeof merged.duoDefaultLeadAgentId === 'string'
+      ? merged.duoDefaultLeadAgentId.trim().replace(/[\r\n\t\x00-\x1f]+/g, '').slice(0, 80)
+      : base.duoDefaultLeadAgentId,
+    duoDefaultBuilderAgentId: typeof merged.duoDefaultBuilderAgentId === 'string'
+      ? merged.duoDefaultBuilderAgentId.trim().replace(/[\r\n\t\x00-\x1f]+/g, '').slice(0, 80)
+      : base.duoDefaultBuilderAgentId,
+    duoDefaultLeadModel: typeof merged.duoDefaultLeadModel === 'string'
+      ? sanitizeModelId(merged.duoDefaultLeadModel)
+      : sanitizeModelId(base.duoDefaultLeadModel),
+    duoDefaultBuilderModel: typeof merged.duoDefaultBuilderModel === 'string'
+      ? sanitizeModelId(merged.duoDefaultBuilderModel)
+      : sanitizeModelId(base.duoDefaultBuilderModel),
+    duoDefaultMaxRounds: clampInt(merged.duoDefaultMaxRounds, 1, 12, base.duoDefaultMaxRounds),
+    duoPresets: sanitizeDuoPresets(merged.duoPresets ?? base.duoPresets),
+
     defaultTaskMode: merged.defaultTaskMode === 'workspace-write' ? 'workspace-write' : 'read-only',
     worktreeRootMode: merged.worktreeRootMode === 'custom' ? 'custom' : 'tmpdir',
     customWorktreeDir: typeof merged.customWorktreeDir === 'string' ? merged.customWorktreeDir.trim().slice(0, 512) : '',
-    lastProjectRoot: typeof merged.lastProjectRoot === 'string' ? merged.lastProjectRoot.trim().slice(0, 512) : '',
+    lastProjectRoot: canonicalizeProjectDir(merged.lastProjectRoot) || (typeof merged.lastProjectRoot === 'string' ? merged.lastProjectRoot.trim().slice(0, 512) : ''),
     recentProjects: sanitizeRecentProjects(merged.recentProjects ?? base.recentProjects),
+    projectMeta: sanitizeProjectMeta(merged.projectMeta ?? base.projectMeta),
     protectDirtyWorktree: Boolean(merged.protectDirtyWorktree),
     requireMergeApproval: Boolean(merged.requireMergeApproval),
     preserveFailedWorktree: Boolean(merged.preserveFailedWorktree),
@@ -150,13 +265,71 @@ export class AppSettings {
     return this.save({ ...DEFAULT_APP_SETTINGS });
   }
 
-  async recordRecentProject(dirPath) {
-    if (typeof dirPath !== 'string' || !dirPath.trim().startsWith('/')) {
-      return this.load();
-    }
-    const clean = dirPath.trim();
+  async recordRecentProject(dirPath, { preserveOrder = false } = {}) {
+    const clean = canonicalizeProjectDir(dirPath);
+    if (!clean) return this.load();
     const current = await this.load();
-    const recentProjects = [clean, ...(current.recentProjects || []).filter(p => p !== clean)].slice(0, 8);
+    const existing = Array.isArray(current.recentProjects) ? current.recentProjects : [];
+    if (preserveOrder && existing.includes(clean)) {
+      return this.save({ lastProjectRoot: clean, recentProjects: existing });
+    }
+    const recentProjects = [clean, ...existing.filter(p => p !== clean)].slice(0, MAX_RECENT_PROJECTS);
     return this.save({ lastProjectRoot: clean, recentProjects });
+  }
+
+  async updateProjectEntry({ oldPath, newPath = null, displayName = undefined } = {}) {
+    const oldClean = canonicalizeProjectDir(oldPath);
+    if (!oldClean) throw new Error('INVALID_PROJECT_PATH');
+    const newClean = newPath ? canonicalizeProjectDir(newPath) : oldClean;
+    if (!newClean) throw new Error('INVALID_PROJECT_PATH');
+
+    const current = await this.load();
+    const existing = Array.isArray(current.recentProjects) ? current.recentProjects : [];
+    const nextRecent = [];
+    let replaced = false;
+    for (const item of existing) {
+      const target = item === oldClean ? newClean : item;
+      if (item === oldClean) replaced = true;
+      if (!nextRecent.includes(target)) nextRecent.push(target);
+    }
+    if (!replaced && !nextRecent.includes(newClean)) {
+      nextRecent.unshift(newClean);
+    }
+
+    const prevLast = canonicalizeProjectDir(current.lastProjectRoot) || current.lastProjectRoot;
+    const nextLast = prevLast === oldClean ? newClean : current.lastProjectRoot;
+
+    const nextMeta = { ...(current.projectMeta || {}) };
+    const inherited = nextMeta[oldClean] ? { ...nextMeta[oldClean] } : {};
+    if (oldClean !== newClean) delete nextMeta[oldClean];
+    if (displayName !== undefined) {
+      const cleanName = typeof displayName === 'string'
+        ? displayName.trim().replace(/[\r\n\t]+/g, ' ').slice(0, 80)
+        : '';
+      if (cleanName) inherited.name = cleanName;
+      else delete inherited.name;
+    }
+    if (Object.keys(inherited).length > 0) nextMeta[newClean] = inherited;
+    else delete nextMeta[newClean];
+
+    return this.save({
+      recentProjects: nextRecent.slice(0, MAX_RECENT_PROJECTS),
+      lastProjectRoot: nextLast,
+      projectMeta: nextMeta,
+    });
+  }
+
+  async removeRecentProject(dirPath) {
+    const clean = canonicalizeProjectDir(dirPath);
+    const rawTrimmed = typeof dirPath === 'string' ? dirPath.trim() : '';
+    const current = await this.load();
+    const existing = Array.isArray(current.recentProjects) ? current.recentProjects : [];
+    const nextRecent = existing.filter(p => p !== clean && p !== rawTrimmed);
+    const prevLast = canonicalizeProjectDir(current.lastProjectRoot) || current.lastProjectRoot;
+    const nextLast = (prevLast === clean || prevLast === rawTrimmed) ? (nextRecent[0] || '') : current.lastProjectRoot;
+    const nextMeta = { ...(current.projectMeta || {}) };
+    if (clean) delete nextMeta[clean];
+    if (rawTrimmed) delete nextMeta[rawTrimmed];
+    return this.save({ lastProjectRoot: nextLast, recentProjects: nextRecent, projectMeta: nextMeta });
   }
 }

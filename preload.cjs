@@ -39,8 +39,25 @@ contextBridge.exposeInMainWorld('desktop', {
   readLogs: limit => ipcRenderer.invoke('diagnostics:logs', limit),
 
   // Project / Workspace, File Diffs, Tree & Test Runner
-  pickProject: () => ipcRenderer.invoke('project:pick'),
-  selectRecentProject: dirPath => ipcRenderer.invoke('project:select_recent', dirPath),
+  pickProject: opts => ipcRenderer.invoke('project:pick', opts),
+  selectRecentProject: (dirPath, opts) => ipcRenderer.invoke('project:select_recent', dirPath, opts),
+  removeRecentProject: dirPath => ipcRenderer.invoke('project:remove_recent', dirPath),
+  updateProject: payload => ipcRenderer.invoke('project:update', payload),
+  removeProject: payload => ipcRenderer.invoke('project:remove', payload),
+  canTrashProject: dirPath => ipcRenderer.invoke('project:can_trash', dirPath),
+  openProjectInFinder: dirPath => ipcRenderer.invoke('project:open_in_finder', dirPath),
+  getDefaultParentDir: () => ipcRenderer.invoke('project:default_parent_dir'),
+  pickProjectParentDir: defaultPath => ipcRenderer.invoke('project:pick_parent_dir', defaultPath),
+  createLocalProject: payload => ipcRenderer.invoke('project:create', payload),
+  cloneRemoteRepo: payload => ipcRenderer.invoke('project:clone', payload),
+  cancelCloneRemoteRepo: () => ipcRenderer.invoke('project:clone_cancel'),
+  setConversationProject: (conversationId, dirPath) => ipcRenderer.invoke('conversations:set_project', conversationId, dirPath),
+  onProjectCloneProgress: callback => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('project:clone_progress', listener);
+    return () => ipcRenderer.removeListener('project:clone_progress', listener);
+  },
   inspectProject: () => ipcRenderer.invoke('project:inspect'),
   projectChanges: () => ipcRenderer.invoke('project:changes'),
   projectFileDiff: filePath => ipcRenderer.invoke('project:file_diff', filePath),
@@ -136,6 +153,8 @@ contextBridge.exposeInMainWorld('desktop', {
   resumeWorkflow: workId => ipcRenderer.invoke('workflow:resume', workId),
   retryWorkflowVerification: workId => ipcRenderer.invoke('workflow:retry_verify', workId),
   addWorkflowGuidance: payload => ipcRenderer.invoke('workflow:add_guidance', payload),
+  stopWorkflow: (workId, reason) => ipcRenderer.invoke('workflow:stop', { workId, reason }),
+  listDuoPresets: () => ipcRenderer.invoke('duo:presets'),
   listWorkflowHandoffs: workId => ipcRenderer.invoke('workflow:handoffs', workId),
   replayEvents: (runId, afterSeq, limit) =>
     ipcRenderer.invoke('events:replay', runId, afterSeq, limit),

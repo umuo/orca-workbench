@@ -14,6 +14,7 @@ const {
   deriveLiveRunProgress,
   partitionSubtasks,
   groupAndSortThreads,
+  groupThreadsByProject,
   getConversationDeleteInfo,
 } = globalThis.SuperAgentSidebar;
 
@@ -309,17 +310,21 @@ test('sidebar filters untouched blank drafts unless active, adds workflow/queue 
     runId: 'run-r2',
     workflowSession: {
       workId: 'work-1',
-      mode: 'agy_codex_accept',
-      phase: 'verifying',
+      mode: 'duo',
+      leadAgentId: 'codex',
+      leadAgentName: 'Codex',
+      builderAgentId: 'antigravity',
+      builderAgentName: 'Antigravity',
+      phase: 'lead_reviewing',
       currentRoundNo: 2,
       priorFailedCount: 2,
-      ownerRole: 'verifier',
+      ownerRole: 'lead',
       ownerLabel: 'Codex',
-      nextStep: 'Codex 正在第 2 轮独立验收（优先复验 2 个失败用例）',
+      nextStep: 'Codex 正在第 2 轮检查（优先复检 2 个失败用例）',
       paused: false,
     },
     queue: { items: [{ id: 'q1', content: '补日志' }, { id: 'q2', content: '补单测' }], paused: false },
-    plan: [{ taskId: 'tv2', runId: 'run-r2', kind: 'verify', state: 'RUNNING', agent: 'codex', roleName: 'Codex', latestTool: 'npm test' }],
+    plan: [{ taskId: 'tv2', runId: 'run-r2', kind: 'review', state: 'RUNNING', agent: 'codex', roleName: 'Codex', latestTool: 'npm test' }],
   };
 
   assert.equal(isBlankUnsentDraft(blankOther), true);
@@ -333,20 +338,40 @@ test('sidebar filters untouched blank drafts unless active, adds workflow/queue 
 
   const wfState = deriveThreadState(activeWfDraft);
   assert.equal(wfState.group, 'active');
-  assert.equal(wfState.subtitle, 'Codex 复验中 · 2 条排队');
+  assert.equal(wfState.subtitle, '主导者 (Codex) 检查中 · 2 条排队');
 
   const wfCodingState = deriveThreadState({
     id: 'conv-coding',
-    workflowSession: { workId: 'w2', mode: 'agy_codex_accept', phase: 'developing', currentRoundNo: 1, paused: false },
+    workflowSession: {
+      workId: 'w2',
+      mode: 'duo',
+      leadAgentId: 'codex',
+      leadAgentName: 'Codex',
+      builderAgentId: 'antigravity',
+      builderAgentName: 'Antigravity',
+      phase: 'building',
+      currentRoundNo: 1,
+      paused: false,
+    },
     queue: { items: [{ id: 'q1', content: 'x' }, { id: 'q2', content: 'y' }], paused: false },
-    plan: [{ taskId: 'te1', state: 'RUNNING', roleName: '反重力' }],
+    plan: [{ taskId: 'te1', state: 'RUNNING', roleName: 'Antigravity' }],
   });
-  assert.equal(wfCodingState.subtitle, '反重力开发中 · 2 条排队');
+  assert.equal(wfCodingState.subtitle, '施工方 (Antigravity) 施工中 · 2 条排队');
 
   const mergeApprovalState = deriveThreadState({
     id: 'conv-merge',
     approvals: [{ id: 'ap1', kind: 'git_merge', decision: 'pending' }],
-    workflowSession: { workId: 'w3', mode: 'agy_codex_accept', phase: 'waiting_user_confirmation', currentRoundNo: 2, paused: false },
+    workflowSession: {
+      workId: 'w3',
+      mode: 'duo',
+      leadAgentId: 'codex',
+      leadAgentName: 'Codex',
+      builderAgentId: 'antigravity',
+      builderAgentName: 'Antigravity',
+      phase: 'waiting_user_confirmation',
+      currentRoundNo: 2,
+      paused: false,
+    },
     plan: [{ taskId: 'tm1', state: 'WAITING_APPROVAL' }],
   });
   assert.equal(mergeApprovalState.group, 'attention');
@@ -376,6 +401,76 @@ test('sidebar filters untouched blank drafts unless active, adds workflow/queue 
   assert.equal(multiTaskProgress.cta?.label, '审批合并');
 
   const wfVerifyProgress = deriveLiveRunProgress(activeWfDraft, { runId: 'run-r2', workId: 'work-1', workflowSession: activeWfDraft.workflowSession, tasks: activeWfDraft.plan }, { replying: true });
-  assert.match(wfVerifyProgress.headline, /Codex 正在复验 2 个失败用例.*第 2 轮/);
-  assert.equal(wfVerifyProgress.stopLabel, '停止Codex');
+  assert.match(wfVerifyProgress.headline, /主导者 · Codex 正在复检 2 个失败项.*第 2 轮/);
+  assert.equal(wfVerifyProgress.stopLabel, '停止协作');
+});
+
+test('groupThreadsByProject organizes threads under projects, preserves order, and filters cleanly', () => {
+  const projA = '/tmp/work/orca-workbench';
+  const projB = '/tmp/work/demo-api';
+  const projEmpty = '/tmp/work/empty-notes';
+
+  const drafts = [
+    { id: 'c1', title: '修复样式', projectRoot: projA, orderTs: 100, messages: [{ role: 'user', content: 'hi' }] },
+    {
+      id: 'c2',
+      title: '合并主分支',
+      projectRoot: projA,
+      orderTs: 50,
+      plan: [{ taskId: 't1', state: 'WAITING_APPROVAL' }],
+      approvals: [{ id: 'ap1', kind: 'git_merge', decision: 'pending', payload: { targetBranch: 'main' } }],
+    },
+    { id: 'c3', title: '开发接口', projectRoot: projB, orderTs: 300, messages: [{ role: 'user', content: 'api' }] },
+    { id: 'c-legacy', title: '无绑定旧对话', orderTs: 200, messages: [{ role: 'user', content: 'legacy' }] },
+    { id: 'c-blank-inactive', body: '', messages: [], projectRoot: projB, orderTs: 500 },
+    { id: 'c-blank-active', body: '', messages: [], projectRoot: projB, orderTs: 600 },
+  ];
+
+  const folders = groupThreadsByProject(drafts, {
+    projects: [projA, projB, projEmpty],
+    activeProjectRoot: projA,
+    activeId: 'c-blank-active',
+  });
+
+  assert.deepEqual(folders.map(f => f.projectRoot), [projA, projB, projEmpty]);
+  assert.equal(folders[0].name, 'orca-workbench');
+  assert.equal(folders[0].isActiveProject, true);
+  assert.equal(folders[0].dot, 'waiting');
+  // c2 (attention) sorts ahead of c-legacy (200) and c1 (100) inside projA
+  assert.deepEqual(folders[0].items.map(i => i.draft.id), ['c2', 'c-legacy', 'c1']);
+  // blank inactive hidden, blank active kept
+  assert.deepEqual(folders[1].items.map(i => i.draft.id), ['c-blank-active', 'c3']);
+  assert.equal(folders[2].totalCount, 0);
+
+  // Query matching project folder name shows all threads inside that folder
+  const filteredByFolder = groupThreadsByProject(drafts, {
+    projects: [projA, projB, projEmpty],
+    activeProjectRoot: projA,
+    query: 'demo-api',
+    activeId: 'c-blank-active',
+  });
+  assert.deepEqual(filteredByFolder.map(f => f.projectRoot), [projB]);
+  assert.equal(filteredByFolder[0].items.length, 2);
+
+  // Query matching thread title narrows to matching folder + matching thread
+  const filteredByThread = groupThreadsByProject(drafts, {
+    projects: [projA, projB, projEmpty],
+    activeProjectRoot: projA,
+    query: '合并主分支',
+    activeId: 'c-blank-active',
+  });
+  assert.equal(filteredByThread.length, 1);
+  assert.deepEqual(filteredByThread[0].items.map(i => i.draft.id), ['c2']);
+
+  // Custom display names from projectMeta take precedence and remain searchable
+  const aliased = groupThreadsByProject(drafts, {
+    projects: [projA, projB],
+    projectMeta: { [projA]: { name: '核心工作台' } },
+    activeProjectRoot: projA,
+    query: '核心工作台',
+    activeId: 'c-blank-active',
+  });
+  assert.equal(aliased.length, 1);
+  assert.equal(aliased[0].name, '核心工作台');
+  assert.equal(aliased[0].folderName, 'orca-workbench');
 });

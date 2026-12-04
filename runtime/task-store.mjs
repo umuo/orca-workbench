@@ -422,6 +422,22 @@ export class TaskStore {
     this.#ensureColumn('sa_conversations', 'runtime_mode', 'TEXT');
     this.#ensureColumn('sa_conversations', 'interaction_mode', 'TEXT');
 
+    this.#ensureColumn('sa_workflow_sessions', 'lead_session_ref', 'TEXT');
+    this.#ensureColumn('sa_workflow_sessions', 'builder_session_ref', 'TEXT');
+    this.#ensureColumn('sa_workflow_sessions', 'lead_worktree_path', 'TEXT');
+    this.#ensureColumn('sa_workflow_sessions', 'builder_worktree_path', 'TEXT');
+    this.#ensureColumn('sa_workflow_sessions', 'builder_branch', 'TEXT');
+    this.#ensureColumn('sa_workflow_sessions', 'preset_id', 'TEXT');
+    this.#ensureColumn('sa_workflow_sessions', 'lead_session_mode', 'TEXT');
+    this.#ensureColumn('sa_workflow_sessions', 'builder_session_mode', 'TEXT');
+    this.#ensureColumn('sa_workflow_sessions', 'consecutive_no_progress', 'INTEGER NOT NULL DEFAULT 0');
+    this.#ensureColumn('sa_workflow_sessions', 'pending_question', 'TEXT');
+    this.#ensureColumn('sa_workflow_sessions', 'token_usage_json', "TEXT NOT NULL DEFAULT '{}'");
+    this.#ensureColumn('sa_workflow_sessions', 'lead_agent_name', 'TEXT');
+    this.#ensureColumn('sa_workflow_sessions', 'builder_agent_name', 'TEXT');
+    this.#ensureColumn('sa_workflow_sessions', 'lead_model', 'TEXT');
+    this.#ensureColumn('sa_workflow_sessions', 'builder_model', 'TEXT');
+
     this.#migrateConversations();
   }
 
@@ -1030,6 +1046,86 @@ export class TaskStore {
       payload: { runtimeMode: nextRuntime, interactionMode: nextInteraction },
     });
     return { conversationId: id, runtimeMode: nextRuntime, interactionMode: nextInteraction };
+  }
+
+  getConversationProjectRoot(id) {
+    if (!id || typeof id !== 'string') return null;
+    const row = this.db.prepare('SELECT project_root FROM sa_conversations WHERE id=?').get(id);
+    return typeof row?.project_root === 'string' && row.project_root.trim() ? row.project_root.trim() : null;
+  }
+
+  setConversationProjectRoot(id, projectRoot) {
+    if (!id || typeof id !== 'string') throw new Error('INVALID_CONVERSATION_ID');
+    const cleanRoot = typeof projectRoot === 'string' && projectRoot.trim()
+      ? path.resolve(projectRoot.trim())
+      : null;
+    const nowIso = new Date().toISOString();
+    const existing = this.db.prepare('SELECT id FROM sa_conversations WHERE id=?').get(id);
+    if (!existing) {
+      this.db.prepare(`
+        INSERT INTO sa_conversations(id, title, project_root, latest_run_id, archived, manual_title, created, updated)
+        VALUES(?,?,?,NULL,0,0,?,?)
+      `).run(id, '新对话', cleanRoot, nowIso, nowIso);
+    } else {
+      this.db.prepare('UPDATE sa_conversations SET project_root=?, updated=? WHERE id=?')
+        .run(cleanRoot, nowIso, id);
+    }
+    this.#emit({
+      schemaVersion: 1,
+      eventId: randomUUID(),
+      type: 'conversation.updated',
+      conversationId: id,
+      timestamp: nowIso,
+      payload: { projectRoot: cleanRoot },
+    });
+    return { conversationId: id, projectRoot: cleanRoot };
+  }
+
+  listConversationIdsByProjectRoot(projectRoots = []) {
+    const variants = [...new Set(
+      (Array.isArray(projectRoots) ? projectRoots : [projectRoots])
+        .filter(p => typeof p === 'string' && p.trim())
+        .map(p => p.trim()),
+    )];
+    if (!variants.length) return [];
+    const placeholders = variants.map(() => '?').join(',');
+    const rows = this.db.prepare(`
+      SELECT DISTINCT id FROM (
+        SELECT id FROM sa_conversations WHERE archived = 0 AND project_root IN (${placeholders})
+        UNION
+        SELECT c.id FROM sa_conversations c
+        JOIN sa_runs r ON r.id = c.latest_run_id
+        WHERE c.archived = 0 AND c.project_root IS NULL AND r.project_root IN (${placeholders})
+      )
+    `).all(...variants, ...variants);
+    return rows.map(r => r.id).filter(Boolean);
+  }
+
+  relocateProjectRoot(oldRoots, newRoot) {
+    if (typeof newRoot !== 'string' || !newRoot.trim()) throw new Error('INVALID_PROJECT_ROOT');
+    const cleanNew = normalizeProjectRootPath(newRoot.trim());
+    const variants = [...new Set(
+      (Array.isArray(oldRoots) ? oldRoots : [oldRoots])
+        .filter(p => typeof p === 'string' && p.trim())
+        .flatMap(p => [p.trim(), normalizeProjectRootPath(p.trim())])
+        .filter(Boolean),
+    )];
+    if (!variants.length) return { updatedConversations: 0, updatedRuns: 0, projectRoot: cleanNew };
+    const placeholders = variants.map(() => '?').join(',');
+    const nowIso = new Date().toISOString();
+    return this.transaction(() => {
+      const convRes = this.db.prepare(`
+        UPDATE sa_conversations SET project_root=?, updated=? WHERE project_root IN (${placeholders})
+      `).run(cleanNew, nowIso, ...variants);
+      const runRes = this.db.prepare(`
+        UPDATE sa_runs SET project_root=? WHERE project_root IN (${placeholders})
+      `).run(cleanNew, ...variants);
+      return {
+        updatedConversations: Number(convRes?.changes || 0),
+        updatedRuns: Number(runRes?.changes || 0),
+        projectRoot: cleanNew,
+      };
+    });
   }
 
   renameConversation(id, title) {
@@ -1950,20 +2046,44 @@ export class TaskStore {
         priorFailedCount = (Array.isArray(fc) && fc.length > 0) ? fc.length : failedChks.length;
       }
     }
+    const isLegacyMode = r.mode === 'agy_codex_accept';
+    const normalizedMode = isLegacyMode ? 'duo' : r.mode;
+    const builderAgentId = r.executor_agent_id || (isLegacyMode ? 'antigravity' : '');
+    const leadAgentId = r.verifier_agent_id || (isLegacyMode ? 'codex' : '');
+    const tokenUsage = this.#safeJsonParse(r.token_usage_json || '{}', {});
+
     return {
       workId: r.work_id,
       conversationId: r.conversation_id ?? null,
-      mode: r.mode,
+      mode: normalizedMode,
+      rawMode: r.mode,
       projectRoot: r.project_root ?? null,
       originalGoal: r.original_goal,
       acceptanceCriteria: r.acceptance_criteria ?? '',
-      executorAgentId: r.executor_agent_id,
-      verifierAgentId: r.verifier_agent_id,
+      leadAgentId,
+      builderAgentId,
+      leadAgentName: r.lead_agent_name || leadAgentId,
+      builderAgentName: r.builder_agent_name || builderAgentId,
+      leadModel: r.lead_model ?? null,
+      builderModel: r.builder_model ?? null,
+      executorAgentId: builderAgentId,
+      verifierAgentId: leadAgentId,
+      leadSessionRef: r.lead_session_ref ?? null,
+      builderSessionRef: r.builder_session_ref ?? null,
+      leadWorktreePath: r.lead_worktree_path ?? null,
+      builderWorktreePath: r.builder_worktree_path ?? null,
+      builderBranch: r.builder_branch ?? null,
+      presetId: r.preset_id ?? null,
+      leadSessionMode: r.lead_session_mode ?? null,
+      builderSessionMode: r.builder_session_mode ?? null,
+      consecutiveNoProgress: Number(r.consecutive_no_progress || 0),
+      pendingQuestion: r.pending_question ?? null,
+      tokenUsage: tokenUsage && typeof tokenUsage === 'object' ? tokenUsage : {},
       currentRunId: r.current_run_id ?? null,
       currentRoundNo: roundNo,
       priorFailedCount,
-      phase: r.phase || 'developing',
-      ownerRole: r.owner_role || 'executor',
+      phase: r.phase || 'lead_planning',
+      ownerRole: r.owner_role || 'lead',
       ownerLabel: r.owner_label || '',
       nextStep: r.next_step || '',
       paused: Boolean(r.paused),
@@ -2008,16 +2128,33 @@ export class TaskStore {
   createWorkflowSession({
     workId,
     conversationId = null,
-    mode = 'agy_codex_accept',
+    mode = 'duo',
     projectRoot = null,
     originalGoal,
     acceptanceCriteria = '',
-    executorAgentId = 'antigravity',
-    verifierAgentId = 'codex',
+    leadAgentId = null,
+    builderAgentId = null,
+    leadAgentName = null,
+    builderAgentName = null,
+    leadModel = null,
+    builderModel = null,
+    executorAgentId = null,
+    verifierAgentId = null,
+    leadSessionRef = null,
+    builderSessionRef = null,
+    leadWorktreePath = null,
+    builderWorktreePath = null,
+    builderBranch = null,
+    presetId = null,
+    leadSessionMode = null,
+    builderSessionMode = null,
+    consecutiveNoProgress = 0,
+    pendingQuestion = null,
+    tokenUsage = {},
     currentRunId = null,
     currentRoundNo = 1,
-    phase = 'developing',
-    ownerRole = 'executor',
+    phase = 'lead_planning',
+    ownerRole = 'lead',
     ownerLabel = '',
     nextStep = '',
     maxRounds = 4,
@@ -2026,26 +2163,54 @@ export class TaskStore {
     targetBranch = null,
   } = {}) {
     if (!workId || typeof workId !== 'string') throw new Error('WORK_ID_REQUIRED');
+    const isLegacyCompat = mode === 'agy_codex_accept';
+    const resolvedBuilderId = String(builderAgentId ?? executorAgentId ?? (isLegacyCompat ? 'antigravity' : '')).trim();
+    const resolvedLeadId = String(leadAgentId ?? verifierAgentId ?? (isLegacyCompat ? 'codex' : '')).trim();
+    if (!resolvedLeadId || !resolvedBuilderId) {
+      throw new Error('DUO_ROLE_AGENT_REQUIRED');
+    }
+    const normalizedMode = isLegacyCompat ? 'duo' : (mode || 'duo');
     const nowIso = new Date().toISOString();
     const safeGoal = redactSecrets(String(originalGoal || '').trim().slice(0, 8000));
     const safeCriteria = redactSecrets(String(acceptanceCriteria || '').trim().slice(0, 8000));
     const guidanceJson = JSON.stringify(Array.isArray(userGuidance) ? userGuidance : []);
+    const tokenUsageJson = JSON.stringify(tokenUsage && typeof tokenUsage === 'object' ? tokenUsage : {});
     this.db.prepare(`
       INSERT INTO sa_workflow_sessions(
         work_id, conversation_id, mode, project_root, original_goal, acceptance_criteria,
-        executor_agent_id, verifier_agent_id, current_run_id, current_round_no,
+        executor_agent_id, verifier_agent_id, lead_agent_name, builder_agent_name,
+        lead_model, builder_model,
+        lead_session_ref, builder_session_ref, lead_worktree_path, builder_worktree_path,
+        builder_branch, preset_id, lead_session_mode, builder_session_mode,
+        consecutive_no_progress, pending_question, token_usage_json,
+        current_run_id, current_round_no,
         phase, owner_role, owner_label, next_step, paused, pause_reason, blocking_reason,
         max_rounds, user_guidance_json, test_command, target_branch, created, updated
-      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL,NULL,?,?,?,?,?,?)
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL,NULL,?,?,?,?,?,?)
     `).run(
       workId,
       conversationId,
-      mode,
+      normalizedMode,
       projectRoot,
       safeGoal,
       safeCriteria,
-      executorAgentId,
-      verifierAgentId,
+      resolvedBuilderId,
+      resolvedLeadId,
+      leadAgentName || resolvedLeadId,
+      builderAgentName || resolvedBuilderId,
+      leadModel || null,
+      builderModel || null,
+      leadSessionRef,
+      builderSessionRef,
+      leadWorktreePath,
+      builderWorktreePath,
+      builderBranch,
+      presetId,
+      leadSessionMode,
+      builderSessionMode,
+      Number(consecutiveNoProgress || 0),
+      pendingQuestion,
+      tokenUsageJson,
       currentRunId || workId,
       Number(currentRoundNo || 1),
       phase,
@@ -2112,6 +2277,22 @@ export class TaskStore {
         : existing.user_guidance_json;
       const nextTestCommand = patch.testCommand !== undefined ? patch.testCommand : existing.test_command;
       const nextTargetBranch = patch.targetBranch !== undefined ? patch.targetBranch : existing.target_branch;
+      const nextLeadSessionRef = patch.leadSessionRef !== undefined ? patch.leadSessionRef : existing.lead_session_ref;
+      const nextBuilderSessionRef = patch.builderSessionRef !== undefined ? patch.builderSessionRef : existing.builder_session_ref;
+      const nextLeadWorktreePath = patch.leadWorktreePath !== undefined ? patch.leadWorktreePath : existing.lead_worktree_path;
+      const nextBuilderWorktreePath = patch.builderWorktreePath !== undefined ? patch.builderWorktreePath : existing.builder_worktree_path;
+      const nextBuilderBranch = patch.builderBranch !== undefined ? patch.builderBranch : existing.builder_branch;
+      const nextLeadSessionMode = patch.leadSessionMode !== undefined ? patch.leadSessionMode : existing.lead_session_mode;
+      const nextBuilderSessionMode = patch.builderSessionMode !== undefined ? patch.builderSessionMode : existing.builder_session_mode;
+      const nextNoProgress = patch.consecutiveNoProgress !== undefined
+        ? Number(patch.consecutiveNoProgress || 0)
+        : Number(existing.consecutive_no_progress || 0);
+      const nextPendingQuestion = patch.pendingQuestion !== undefined ? patch.pendingQuestion : existing.pending_question;
+      const nextTokenUsageJson = patch.tokenUsage !== undefined
+        ? JSON.stringify(patch.tokenUsage && typeof patch.tokenUsage === 'object' ? patch.tokenUsage : {})
+        : (existing.token_usage_json || '{}');
+      const nextLeadModel = patch.leadModel !== undefined ? (patch.leadModel || null) : existing.lead_model;
+      const nextBuilderModel = patch.builderModel !== undefined ? (patch.builderModel || null) : existing.builder_model;
 
       this.db.prepare(`
         UPDATE sa_workflow_sessions
@@ -2128,6 +2309,18 @@ export class TaskStore {
             user_guidance_json=?,
             test_command=?,
             target_branch=?,
+            lead_session_ref=?,
+            builder_session_ref=?,
+            lead_worktree_path=?,
+            builder_worktree_path=?,
+            builder_branch=?,
+            lead_session_mode=?,
+            builder_session_mode=?,
+            consecutive_no_progress=?,
+            pending_question=?,
+            token_usage_json=?,
+            lead_model=?,
+            builder_model=?,
             updated=?
         WHERE work_id=?
       `).run(
@@ -2144,6 +2337,18 @@ export class TaskStore {
         nextGuidanceJson,
         nextTestCommand,
         nextTargetBranch,
+        nextLeadSessionRef,
+        nextBuilderSessionRef,
+        nextLeadWorktreePath,
+        nextBuilderWorktreePath,
+        nextBuilderBranch,
+        nextLeadSessionMode,
+        nextBuilderSessionMode,
+        nextNoProgress,
+        nextPendingQuestion,
+        nextTokenUsageJson,
+        nextLeadModel,
+        nextBuilderModel,
         nowIso,
         workId,
       );
@@ -2154,14 +2359,15 @@ export class TaskStore {
     return formatted;
   }
 
-  appendWorkflowGuidance(workId, content) {
+  appendWorkflowGuidance(workId, content, { targetRole = 'lead' } = {}) {
     if (!workId || typeof workId !== 'string') throw new Error('WORK_ID_REQUIRED');
     const clean = redactSecrets(String(content ?? '').trim().slice(0, 4000));
     if (!clean) {
-      const err = new Error('请输入要补充的验收引导说明');
+      const err = new Error('请输入要补充的引导说明');
       err.code = 'EMPTY_GUIDANCE';
       throw err;
     }
+    const cleanRole = targetRole === 'builder' ? 'builder' : 'lead';
     const nowIso = new Date().toISOString();
     const result = this.transaction(() => {
       const existing = this.db.prepare('SELECT * FROM sa_workflow_sessions WHERE work_id=?').get(workId);
@@ -2174,6 +2380,7 @@ export class TaskStore {
       const entry = {
         id: randomUUID(),
         content: clean,
+        targetRole: cleanRole,
         createdAt: nowIso,
         appliedInRound: null,
         appliedStage: null,
@@ -2897,7 +3104,10 @@ export class TaskStore {
       workId,
       parentRunId: row.parent_run_id ?? null,
       deliveryRound,
-      workflowMode: row.workflow_mode ?? workflowSession?.mode ?? null,
+      workflowMode: (() => {
+        const raw = row.workflow_mode ?? workflowSession?.mode ?? null;
+        return raw === 'agy_codex_accept' ? 'duo' : raw;
+      })(),
       goal: row.goal,
       conversationId: row.conversation,
       mentions: JSON.parse(row.mentions_json || '[]'),
@@ -3098,7 +3308,9 @@ export class TaskStore {
     const safeMentions = redactSecrets(Array.isArray(mentions) ? mentions : []);
     const safeDirectives = redactSecrets(directives && typeof directives === 'object' ? directives : {});
     const safeTeam = Array.isArray(team) ? team.filter(x => typeof x === 'string') : [];
-    const safeMode = ['auto', 'agy_codex_accept'].includes(executionMode) ? executionMode : 'step';
+    const safeMode = executionMode === 'agy_codex_accept'
+      ? 'duo'
+      : (['auto', 'duo'].includes(executionMode) ? executionMode : 'step');
 
     const result = this.transaction(() => {
       this.upsertConversation({ id: conversationId, title: clean.slice(0, 120), latestRunId: runId });
@@ -3672,9 +3884,10 @@ export class TaskStore {
       return [];
     }
     const nowIso = new Date().toISOString();
-    const actorLabel = targetAgentName || (stage === 'verifying' ? 'Codex' : '反重力');
+    const isLeadStage = stage === 'verifying' || stage === 'lead_reviewing' || stage === 'lead_planning';
+    const actorLabel = targetAgentName || (isLeadStage ? '主导者' : '施工方');
     const detail = redactSecrets(
-      `已送达给 ${actorLabel}${roundNo ? `（第 ${roundNo} 轮${stage === 'verifying' ? '验收' : '开发'}检查点）` : ''}`,
+      `已送达给 ${actorLabel}${roundNo ? `（第 ${roundNo} 轮${isLeadStage ? '检查' : '施工'}检查点）` : ''}`,
     );
     const agentFilter = typeof targetAgentId === 'string' && targetAgentId.trim() ? targetAgentId.trim() : null;
 

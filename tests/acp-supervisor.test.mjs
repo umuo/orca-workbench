@@ -9,7 +9,15 @@ import { TaskStore } from '../runtime/task-store.mjs';
 import { Orchestrator } from '../runtime/orchestrator.mjs';
 import { handleUserTurn, superviseRun } from '../runtime/supervisor.mjs';
 import { followUpWithSession } from '../runtime/planner.mjs';
-import { extractJsonObject, extractStreamingReplyPreview, handleUserTurnWithAcp } from '../runtime/acp-supervisor.mjs';
+import { readFileSync } from 'node:fs';
+import {
+  extractJsonObject,
+  extractStreamingReplyPreview,
+  handleUserTurnWithAcp,
+  evictWarmAcpSession,
+  shutdownAllWarmAcpSessions,
+  getWarmAcpSessionCount,
+} from '../runtime/acp-supervisor.mjs';
 import { defaultAcpComplianceGuard } from '../runtime/acp-compliance.mjs';
 import { extractAcpModels } from '../runtime/providers/acp-runtime.mjs';
 import { DEFAULT_CAPABILITIES } from '../runtime/providers/drivers.mjs';
@@ -527,6 +535,115 @@ rl.on('line', async line => {
     assert.ok(events.some(e => e.kind === 'reply' && e.text.includes('print([1, 2, 3])')));
     assert.ok(events.some(e => e.kind === 'permission' && e.status === 'approved'));
   } finally {
+    shutdownAllWarmAcpSessions();
+    defaultAcpComplianceGuard.resetAll();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('Direct-first ACP keeps warm session alive across turns and evicts cleanly', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'sa-acp-warm-'));
+  const countersFile = path.join(dir, 'counters.json');
+  try {
+    shutdownAllWarmAcpSessions();
+    defaultAcpComplianceGuard.resetAll();
+    const scriptPath = path.join(dir, 'mock-warm.mjs');
+    await writeFile(scriptPath, `
+import readline from 'node:readline';
+import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+let turnInProc = 0;
+
+function bumpCounter(key) {
+  let obj = { initCount: 0, newSessionCount: 0, promptCount: 0 };
+  if (existsSync(${JSON.stringify(countersFile)})) {
+    try { obj = JSON.parse(readFileSync(${JSON.stringify(countersFile)}, 'utf8')); } catch {}
+  }
+  obj[key] = (obj[key] || 0) + 1;
+  writeFileSync(${JSON.stringify(countersFile)}, JSON.stringify(obj), 'utf8');
+  return obj;
+}
+
+function send(msg) {
+  process.stdout.write(JSON.stringify(msg) + '\\n');
+}
+
+rl.on('line', line => {
+  if (!line.trim()) return;
+  const req = JSON.parse(line);
+  if (req.method === 'initialize') {
+    bumpCounter('initCount');
+    send({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, agentInfo: { name: 'warm-mock', version: '1.0' } } });
+  } else if (req.method === 'session/new') {
+    bumpCounter('newSessionCount');
+    send({ jsonrpc: '2.0', id: req.id, result: { sessionId: 'warm-sess-1' } });
+  } else if (req.method === 'session/prompt') {
+    turnInProc += 1;
+    bumpCounter('promptCount');
+    const sid = req.params.sessionId;
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: sid,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'turn=' + turnInProc } },
+      },
+    });
+    send({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } });
+  }
+});
+`, 'utf8');
+
+    const profile = {
+      id: 'warm-mock-agent',
+      name: 'Warm Mock',
+      vendor: 'Local',
+      driverKind: 'custom-acp',
+      command: process.execPath,
+      args: [scriptPath],
+      environment: {},
+      nativeAcp: true,
+      canExecute: true,
+      enabled: true,
+      capabilities: { ...DEFAULT_CAPABILITIES, sessions: true, cancel: true },
+    };
+
+    const res1 = await handleUserTurnWithAcp({
+      goal: '第一句你好',
+      team: [profile],
+      roles: [],
+      model: { transport: 'acp', providerId: 'acp', agentProfile: profile },
+      projectRoot: dir,
+      scopeKey: 'warm-conv-1',
+      validatePlan: p => p.tasks,
+      timeoutMs: 15000,
+    });
+    assert.equal(res1.reply, 'turn=1');
+    assert.equal(getWarmAcpSessionCount(), 1);
+
+    const res2 = await handleUserTurnWithAcp({
+      goal: '第二句继续',
+      team: [profile],
+      roles: [],
+      model: { transport: 'acp', providerId: 'acp', agentProfile: profile },
+      projectRoot: dir,
+      scopeKey: 'warm-conv-1',
+      validatePlan: p => p.tasks,
+      timeoutMs: 15000,
+    });
+    assert.equal(res2.reply, 'turn=2');
+    assert.equal(getWarmAcpSessionCount(), 1);
+
+    const counters = JSON.parse(readFileSync(countersFile, 'utf8'));
+    assert.equal(counters.initCount, 1);
+    assert.equal(counters.newSessionCount, 1);
+    assert.equal(counters.promptCount, 2);
+
+    assert.equal(evictWarmAcpSession('warm-conv-1'), true);
+    assert.equal(getWarmAcpSessionCount(), 0);
+  } finally {
+    shutdownAllWarmAcpSessions();
     defaultAcpComplianceGuard.resetAll();
     await rm(dir, { recursive: true, force: true });
   }

@@ -4,7 +4,7 @@ import { inspectRepository, integrateBranches, applyApprovedMerge } from './work
 import { redactText } from './policy.mjs';
 import { resolveApprovalEvidence } from './approval-evidence.mjs';
 import { runWorkspaceTests } from './test-runner.mjs';
-import { AgyCodexWorkflowRunner } from './agy-codex-workflow.mjs';
+import { DuoWorkflowRunner } from './duo-workflow.mjs';
 import { defaultAcpComplianceGuard } from './acp-compliance.mjs';
 
 const REVIEW_FAIL_RE = /\b(REVIEW_FAILED|REJECTED|REJECT|FAILED_REVIEW)\b|审查未通过|验收不通过/i;
@@ -18,31 +18,60 @@ export class Orchestrator {
     this.cancelGraceMs = options.cancelGraceMs ?? 5000;
     this.defaultEnablePermissionBridge = options.defaultEnablePermissionBridge === true;
     this.activeWorkflows = new Set();
-    this.agyCodexWorkflow = new AgyCodexWorkflowRunner({ store: this.store, orchestrator: this });
+    this.duoWorkflow = new DuoWorkflowRunner({ store: this.store, orchestrator: this });
+    this.agyCodexWorkflow = this.duoWorkflow;
   }
 
   isWorkflowRunning(runId) {
-    return this.activeWorkflows.has(runId) || this.agyCodexWorkflow.isRunRunning(runId);
+    return this.activeWorkflows.has(runId) || this.duoWorkflow.isRunRunning(runId);
+  }
+
+  startDuoWorkflow(options = {}) {
+    return this.duoWorkflow.start(options);
+  }
+
+  pauseDuoWorkflow(workId, reason) {
+    return this.duoWorkflow.pause(workId, reason);
+  }
+
+  resumeDuoWorkflow(workId, options = {}) {
+    return this.duoWorkflow.resume(workId, options);
+  }
+
+  retryDuoVerification(workId, options = {}) {
+    return this.duoWorkflow.retryVerification(workId, options);
+  }
+
+  addDuoGuidance(workId, content, options = {}) {
+    return this.duoWorkflow.addGuidance(workId, content, options);
+  }
+
+  stopDuoWorkflow(workId, reason) {
+    return this.duoWorkflow.stop(workId, reason);
+  }
+
+  resolveDuoPermissionApproval(approval) {
+    return this.duoWorkflow.resolvePermissionApproval(approval);
   }
 
   startAgyCodexWorkflow(options = {}) {
-    return this.agyCodexWorkflow.start(options);
+    return this.startDuoWorkflow(options);
   }
 
   pauseAgyCodexWorkflow(workId, reason) {
-    return this.agyCodexWorkflow.pause(workId, reason);
+    return this.pauseDuoWorkflow(workId, reason);
   }
 
   resumeAgyCodexWorkflow(workId, options = {}) {
-    return this.agyCodexWorkflow.resume(workId, options);
+    return this.resumeDuoWorkflow(workId, options);
   }
 
   retryAgyCodexVerification(workId, options = {}) {
-    return this.agyCodexWorkflow.retryVerification(workId, options);
+    return this.retryDuoWorkflow ? this.retryDuoVerification(workId, options) : this.duoWorkflow.retryVerification(workId, options);
   }
 
   addAgyCodexGuidance(workId, content) {
-    return this.agyCodexWorkflow.addGuidance(workId, content);
+    return this.addDuoGuidance(workId, content);
   }
 
   startAutomatedWorkflow(runId, options = {}) {
@@ -154,6 +183,10 @@ export class Orchestrator {
   }
 
   cancelRun(runId, options = {}) {
+    const wf = this.store.getWorkflowSessionByRun?.(runId);
+    if (wf && this.duoWorkflow.isWorkRunning(wf.workId)) {
+      this.duoWorkflow.stop(wf.workId, '用户已停止运行');
+    }
     return cancelRun(this.store, runId, { graceMs: this.cancelGraceMs, ...options });
   }
 
@@ -507,7 +540,9 @@ export class Orchestrator {
   async resolveApproval(approvalId, decision, actionDigest) {
     const resolved = this.store.resolveApproval(approvalId, decision, actionDigest);
     if (resolved.kind === 'acp_permission') {
-      const forwarded = resolvePermissionApproval(this.store, resolved);
+      const forwarded = resolved.payload?.duoWorkId
+        ? this.duoWorkflow.resolvePermissionApproval(resolved)
+        : resolvePermissionApproval(this.store, resolved);
       return { approval: resolved, executed: resolved.decision === 'approved', ...forwarded };
     }
 

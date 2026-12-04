@@ -151,12 +151,12 @@ export async function mount(container, hostApi) {
 
   function roundStatusMeta(round) {
     const h = round?.handoff;
-    if (h?.verdict === 'changes_requested') return { text: 'Codex: 需要修改', tone: 'warn' };
-    if (h?.verdict === 'blocked') return { text: 'Codex: 验收受阻', tone: 'danger' };
+    if (h?.verdict === 'changes_requested') return { text: '主导者: 需要修改', tone: 'warn' };
+    if (h?.verdict === 'blocked') return { text: '主导者: 验收受阻', tone: 'danger' };
     if (h?.verdict === 'passed') {
       return round?.delivery?.acceptanceStatus === 'accepted'
         ? { text: '已验收通过', tone: 'success' }
-        : { text: 'Codex: 通过', tone: 'success' };
+        : { text: '主导者: 通过', tone: 'success' };
     }
     const d = round?.delivery;
     const tasks = round?.tasks || [];
@@ -524,7 +524,7 @@ export async function mount(container, hostApi) {
     setTextIfChanged(card._badgeEl, badgeText);
     setTextIfChanged(card._convEl, cardModel.conversationTitle);
     setTextIfChanged(card._objEl, cardModel.objectiveText);
-    const isWf = cardModel.workflowMode === 'agy_codex_accept';
+    const isWf = cardModel.workflowMode === 'duo' || cardModel.workflowMode === 'agy_codex_accept';
     setTextIfChanged(card._actorLabelEl, isWf ? '当前责任方' : '执行者');
     setTextIfChanged(card._actorEl, cardModel.actorText);
 
