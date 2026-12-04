@@ -9,9 +9,18 @@ import { createTaskWorktree, commitAndCollectWorktreeDiff } from './workspace.mj
 import { resolveUnpackedPath } from './providers/drivers.mjs';
 import { logger } from './logger.mjs';
 import { defaultAcpComplianceGuard, ACP_COMPLIANCE_SYSTEM_NOTICE } from './acp-compliance.mjs';
+import {
+  DEFAULT_RUNTIME_MODE,
+  DEFAULT_INTERACTION_MODE,
+  SessionPermissionGrants,
+  normalizeRuntimeMode,
+  normalizeInteractionMode,
+  selectPermissionOptionId,
+} from './permission-policy.mjs';
 
 const workers = new Map();
 const pendingPermissionApprovals = new Map();
+export const sessionPermissionGrants = new SessionPermissionGrants();
 
 export function getActiveWorkerCount() {
   return workers.size;
@@ -52,6 +61,10 @@ export function resolvePermissionApproval(store, approval) {
   const worker = workers.get(bridge.taskId);
   if (!worker) return { forwarded: false };
 
+  if (approval.decision === 'approved' && approval.grantSession && bridge.scopeKey && bridge.toolKey) {
+    sessionPermissionGrants.grant(bridge.scopeKey, bridge.toolKey);
+  }
+
   try {
     const currentTask = store.get(bridge.taskId);
     if (currentTask.state === 'WAITING_APPROVAL') {
@@ -59,14 +72,21 @@ export function resolvePermissionApproval(store, approval) {
     }
   } catch {}
 
+  const rawDecision = approval.rawDecision || (approval.decision === 'approved' ? 'accept' : 'cancel');
+  const optionId = approval.decision === 'approved'
+    ? (approval.grantSession ? (bridge.allowAlwaysOptionId || bridge.allowOptionId) : bridge.allowOptionId)
+    : (rawDecision === 'decline' ? bridge.rejectOptionId : null);
+
   try {
     worker.child.send({
       type: 'permission_response',
       requestId: bridge.requestId,
       decision: approval.decision,
-      optionId: approval.decision === 'approved' ? bridge.allowOptionId : bridge.rejectOptionId,
+      rawDecision,
+      toolKey: bridge.toolKey || null,
+      optionId,
     });
-    return { forwarded: true };
+    return { forwarded: true, grantSession: Boolean(approval.grantSession), toolKey: bridge.toolKey || null };
   } catch {
     return { forwarded: false };
   }
@@ -175,9 +195,23 @@ export async function dispatch(store, id, options = {}) {
     ...store.buildContextPackage(task),
     compliancePolicy: ACP_COMPLIANCE_SYSTEM_NOTICE,
   };
-  const runRow = store.db.prepare('SELECT project_root FROM sa_runs WHERE id=?').get(task.runId);
+  const runRow = store.db.prepare('SELECT project_root, conversation FROM sa_runs WHERE id=?').get(task.runId);
   const projectRoot = options.projectRoot ?? runRow?.project_root ?? null;
-  const isWriteMode = task.mode === 'workspace-write' && Boolean(projectRoot);
+  const convModes = runRow?.conversation
+    ? store.getConversationModes(runRow.conversation)
+    : { runtimeMode: null, interactionMode: null };
+  const resolvedRuntimeMode = options.autoApprovePermissions === true
+    ? 'full-access'
+    : normalizeRuntimeMode(
+        options.runtimeMode ?? convModes.runtimeMode ?? store.policy?.defaultRuntimeMode,
+        DEFAULT_RUNTIME_MODE,
+      );
+  const resolvedInteractionMode = normalizeInteractionMode(
+    options.interactionMode ?? convModes.interactionMode ?? store.policy?.defaultInteractionMode,
+    DEFAULT_INTERACTION_MODE,
+  );
+  const scopeKey = runRow?.conversation || task.runId;
+  const isWriteMode = task.mode === 'workspace-write' && Boolean(projectRoot) && resolvedInteractionMode !== 'plan';
   const effectiveMode = isWriteMode ? 'workspace-write' : 'read-only';
 
   let cwd;
@@ -276,19 +310,34 @@ export async function dispatch(store, id, options = {}) {
         } else if (message.type === 'tool') {
           store.event(id, attempt, message.phase === 'started' ? 'tool.started' : 'tool.finished', {
             toolName: message.toolName,
+            toolCallId: message.toolCallId ?? null,
+            kind: message.kind ?? null,
+            locations: Array.isArray(message.locations) ? message.locations : [],
+            phase: message.phase,
           });
         } else if (message.type === 'permission_auto_approved') {
           store.event(id, attempt, 'permission.auto_approved', {
             optionId: message.optionId ?? null,
-            toolName: message.toolCall?.title || message.toolCall?.toolName || message.toolCall?.kind || null,
+            toolName: message.summary || message.toolCall?.title || message.toolCall?.toolName || message.toolCall?.kind || null,
+            category: message.category ?? null,
+            toolKey: message.toolKey ?? null,
+            reason: message.reason ?? null,
+          });
+        } else if (message.type === 'permission_denied') {
+          store.event(id, attempt, 'permission.denied', {
+            toolName: message.summary || message.toolCall?.title || message.toolCall?.toolName || message.toolCall?.kind || null,
+            category: message.category ?? null,
+            toolKey: message.toolKey ?? null,
+            reason: message.reason ?? null,
           });
         } else if (message.type === 'permission_request') {
           // Bidirectional ACP Permission Bridge (T3 Code pattern):
           // Pause task in WAITING_APPROVAL, create signed sa_approvals card, await user decision.
           const opts = Array.isArray(message.options) ? message.options : [];
-          const allowOpt = opts.find(o => /allow_once|allow/i.test(String(o.kind || o.optionId || ''))) || opts[0];
-          const rejectOpt = opts.find(o => /reject|deny|cancel/i.test(String(o.kind || o.optionId || '')));
-          const toolTitle = message.toolCall?.title || message.toolCall?.toolName || message.toolCall?.kind || '外部 Agent 操作';
+          const allowOptionId = selectPermissionOptionId(opts, 'accept');
+          const allowAlwaysOptionId = selectPermissionOptionId(opts, 'acceptForSession');
+          const rejectOptionId = selectPermissionOptionId(opts, 'decline');
+          const toolTitle = message.summary || message.toolCall?.title || message.toolCall?.toolName || message.toolCall?.kind || '外部 Agent 操作';
 
           try {
             store.transitionTask(id, 'WAITING_APPROVAL', {
@@ -300,20 +349,29 @@ export async function dispatch(store, id, options = {}) {
               taskId: id,
               attemptId: attempt,
               kind: 'acp_permission',
-              title: `${profile.name} 请求执行权限：${toolTitle}`,
-              description: `任务 [${task.planKey || task.id}] 中的 ${profile.name} 请求执行权限。\n参数摘要：${JSON.stringify(message.toolCall ?? {}).slice(0, 600)}`,
+              title: `${profile.name} 请求权限：${toolTitle}`,
+              description: `${message.reason ? `${message.reason}\n` : ''}任务 [${task.planKey || task.id}] · 参数：${JSON.stringify(message.toolCall ?? {}).slice(0, 600)}`,
               payload: {
                 taskId: id,
                 requestId: message.requestId,
                 toolCall: message.toolCall ?? {},
-                allowOptionId: allowOpt?.optionId ?? null,
+                allowOptionId,
+                allowAlwaysOptionId,
+                category: message.category ?? 'other',
+                toolKey: message.toolKey ?? null,
+                summary: toolTitle,
+                hardRedline: Boolean(message.hardRedline),
+                reason: message.reason ?? null,
               },
             });
             pendingPermissionApprovals.set(approval.id, {
               taskId: id,
               requestId: message.requestId,
-              allowOptionId: allowOpt?.optionId ?? null,
-              rejectOptionId: rejectOpt?.optionId ?? null,
+              scopeKey,
+              toolKey: message.toolKey ?? null,
+              allowOptionId,
+              allowAlwaysOptionId,
+              rejectOptionId,
             });
           } catch {
             try {
@@ -325,7 +383,7 @@ export async function dispatch(store, id, options = {}) {
         }
       } catch {
         // Task/conversation may have been deleted concurrently while worker was winding down
-        if (!['session', 'activity', 'tool', 'permission_request', 'permission_auto_approved'].includes(message.type)) {
+        if (!['session', 'activity', 'tool', 'permission_request', 'permission_auto_approved', 'permission_denied'].includes(message.type)) {
           reply = message;
         }
       }
@@ -497,6 +555,9 @@ export async function dispatch(store, id, options = {}) {
         ? `${ACP_COMPLIANCE_SYSTEM_NOTICE}\n\n${options.promptText}`
         : null,
       sessionMode: typeof options.sessionMode === 'string' ? options.sessionMode : null,
+      runtimeMode: resolvedRuntimeMode,
+      interactionMode: resolvedInteractionMode,
+      sessionGrantedKeys: sessionPermissionGrants.list(scopeKey),
       autoApprovePermissions: options.autoApprovePermissions === true,
     });
 

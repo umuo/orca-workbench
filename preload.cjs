@@ -46,6 +46,9 @@ contextBridge.exposeInMainWorld('desktop', {
   projectFileDiff: filePath => ipcRenderer.invoke('project:file_diff', filePath),
   projectTree: relDir => ipcRenderer.invoke('project:tree', relDir),
   projectReadFile: relPath => ipcRenderer.invoke('project:read_file', relPath),
+  searchProjectFiles: query => ipcRenderer.invoke('project:search_files', query),
+  pickAttachments: () => ipcRenderer.invoke('attachments:pick'),
+  stageAttachmentBytes: payload => ipcRenderer.invoke('attachments:stage_bytes', payload),
   cleanupWorktrees: runId => ipcRenderer.invoke('workspace:cleanup', runId),
   runWorkspaceTests: opts => ipcRenderer.invoke('workspace:run_tests', opts),
   onWorkspaceChanged: callback => {
@@ -80,6 +83,7 @@ contextBridge.exposeInMainWorld('desktop', {
 
   // Conversations, Runs, Multi-Turn & Orchestration
   history: () => ipcRenderer.invoke('runs:history'),
+  setConversationModes: (conversationId, modes) => ipcRenderer.invoke('conversations:set_modes', conversationId, modes),
   renameConversation: (conversationId, title) => ipcRenderer.invoke('conversations:rename', conversationId, title),
   deleteConversation: conversationId => ipcRenderer.invoke('conversations:delete', conversationId),
   rollbackConversation: (conversationId, messageId, inclusive) =>

@@ -2,6 +2,12 @@ import { readFile, writeFile, rename } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { DEFAULT_POLICY } from './policy.mjs';
 import { DEFAULT_ACP_COMPLIANCE_POLICY, sanitizeAcpCompliancePolicy } from './acp-compliance.mjs';
+import {
+  DEFAULT_RUNTIME_MODE,
+  DEFAULT_INTERACTION_MODE,
+  normalizeRuntimeMode,
+  normalizeInteractionMode,
+} from './permission-policy.mjs';
 
 export const DEFAULT_APP_SETTINGS = Object.freeze({
   // General & Appearance
@@ -31,6 +37,8 @@ export const DEFAULT_APP_SETTINGS = Object.freeze({
   preserveFailedWorktree: true,
 
   // Security & Approvals
+  defaultRuntimeMode: DEFAULT_RUNTIME_MODE,       // 'approval-required' | 'auto-accept-edits' | 'auto' | 'full-access'
+  defaultInteractionMode: DEFAULT_INTERACTION_MODE, // 'default' | 'plan'
   approvalTtlMin: 30,
   cancelGraceSec: 5,
 
@@ -85,6 +93,8 @@ export function sanitizeAppSettings(raw = {}, base = DEFAULT_APP_SETTINGS) {
     requireMergeApproval: Boolean(merged.requireMergeApproval),
     preserveFailedWorktree: Boolean(merged.preserveFailedWorktree),
 
+    defaultRuntimeMode: normalizeRuntimeMode(merged.defaultRuntimeMode, base.defaultRuntimeMode),
+    defaultInteractionMode: normalizeInteractionMode(merged.defaultInteractionMode, base.defaultInteractionMode),
     approvalTtlMin: clampInt(merged.approvalTtlMin, 5, 120, base.approvalTtlMin),
     cancelGraceSec: clampInt(merged.cancelGraceSec, 2, 30, base.cancelGraceSec),
     ...sanitizeAcpCompliancePolicy(merged, base),
@@ -99,6 +109,8 @@ export function toRuntimePolicy(settings) {
     maxRetriesPerTask: settings.maxRetriesPerTask,
     maxRepairRounds: settings.maxRepairRounds,
     maxTasksPerRun: settings.maxTasksPerRun,
+    defaultRuntimeMode: normalizeRuntimeMode(settings.defaultRuntimeMode, DEFAULT_RUNTIME_MODE),
+    defaultInteractionMode: normalizeInteractionMode(settings.defaultInteractionMode, DEFAULT_INTERACTION_MODE),
     approvalTtlMs: settings.approvalTtlMin * 60 * 1000,
     requireMergeApproval: settings.requireMergeApproval,
     allowAutoPush: false, // Hard security invariant (TDD §10 & §13)

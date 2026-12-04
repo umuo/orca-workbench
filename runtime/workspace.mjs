@@ -520,6 +520,86 @@ export async function removeVerificationWorktree({ projectRoot, worktreePath } =
   return true;
 }
 
+const IGNORED_SEARCH_DIRS = new Set([
+  '.git',
+  'node_modules',
+  'dist',
+  'build',
+  '.next',
+  '.nuxt',
+  '.cache',
+  '__pycache__',
+  '.venv',
+  'venv',
+  '.turbo',
+  'coverage',
+]);
+const projectFileSearchCache = new Map();
+const FILE_SEARCH_CACHE_TTL_MS = 8000;
+
+export function invalidateProjectFileCache(projectRoot = null) {
+  if (!projectRoot) {
+    projectFileSearchCache.clear();
+    return;
+  }
+  projectFileSearchCache.delete(path.resolve(projectRoot));
+}
+
+async function scanWorkspaceFileIndex(projectRoot, { maxDepth = 6, maxEntries = 1500 } = {}) {
+  if (!projectRoot || typeof projectRoot !== 'string') return [];
+  const root = path.resolve(projectRoot);
+  const cached = projectFileSearchCache.get(root);
+  if (cached && Date.now() - cached.ts < FILE_SEARCH_CACHE_TTL_MS) {
+    return cached.entries;
+  }
+
+  const entries = [];
+  const queue = [{ dir: root, rel: '', depth: 0 }];
+  while (queue.length > 0 && entries.length < maxEntries) {
+    const cur = queue.shift();
+    let dirents;
+    try {
+      dirents = await readdir(cur.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    dirents.sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name));
+    for (const d of dirents) {
+      if (d.name === '.DS_Store' || IGNORED_SEARCH_DIRS.has(d.name)) continue;
+      if (d.isSymbolicLink()) continue;
+      const relPath = cur.rel ? `${cur.rel}/${d.name}` : d.name;
+      const kind = d.isDirectory() ? 'dir' : 'file';
+      entries.push({ path: relPath, name: d.name, kind });
+      if (entries.length >= maxEntries) break;
+      if (d.isDirectory() && cur.depth < maxDepth) {
+        queue.push({ dir: path.join(cur.dir, d.name), rel: relPath, depth: cur.depth + 1 });
+      }
+    }
+  }
+
+  projectFileSearchCache.set(root, { ts: Date.now(), entries });
+  return entries;
+}
+
+export async function searchProjectFiles(projectRoot, query = '', { limit = 120 } = {}) {
+  const safeRoot = typeof projectRoot === 'string' && projectRoot.trim() ? path.resolve(projectRoot.trim()) : null;
+  if (!safeRoot) return { rootPath: null, files: [] };
+  const all = await scanWorkspaceFileIndex(safeRoot);
+  const q = typeof query === 'string' ? query.trim().toLowerCase() : '';
+  const maxItems = Math.min(300, Math.max(1, Number(limit) || 120));
+  if (!q) {
+    return { rootPath: safeRoot, files: all.slice(0, maxItems) };
+  }
+  const matched = [];
+  for (const item of all) {
+    if (item.path.toLowerCase().includes(q) || item.name.toLowerCase().includes(q)) {
+      matched.push(item);
+      if (matched.length >= maxItems) break;
+    }
+  }
+  return { rootPath: safeRoot, files: matched };
+}
+
 function randomUUIDLike() {
   return Math.random().toString(16).slice(2, 10);
 }

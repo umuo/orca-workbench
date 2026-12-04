@@ -46,6 +46,63 @@
     return frag;
   }
 
+  // Syntax highlighting is delegated to highlight.js (window.hljs, loaded from node_modules).
+  // hljs returns an escaped HTML string; we parse it in an inert DOMParser document and
+  // rebuild only <span class="hljs-*"> + text nodes, so this renderer never assigns innerHTML.
+  const HL_MAX_CHARS = 100000;
+  const HL_AUTO_MAX_CHARS = 20000;
+  const PLAIN_LANGS = new Set(['text', 'txt', 'plain', 'plaintext', 'log', 'output']);
+
+  function cloneHighlightedNodes(src, out) {
+    for (const node of src.childNodes) {
+      if (node.nodeType === Node.TEXT_NODE) {
+        out.append(document.createTextNode(node.nodeValue));
+      } else if (node.nodeType === Node.ELEMENT_NODE) {
+        if (node.tagName === 'SPAN') {
+          const span = document.createElement('span');
+          const cls = [...node.classList].filter(c => /^(hljs|language)-[\w-]+$/.test(c) || /^[\w-]+_$/.test(c));
+          if (cls.length) span.className = cls.join(' ');
+          cloneHighlightedNodes(node, span);
+          out.append(span);
+        } else {
+          out.append(document.createTextNode(node.textContent || ''));
+        }
+      }
+    }
+  }
+
+  function highlightCodeInto(code, text, lang) {
+    const hljs = window.hljs;
+    const name = String(lang || '').trim().toLowerCase().split(/[\s{]/)[0];
+    if (!hljs || !text || text.length > HL_MAX_CHARS || PLAIN_LANGS.has(name)) {
+      code.textContent = text;
+      return;
+    }
+    try {
+      let result = null;
+      if (name && hljs.getLanguage(name)) {
+        result = hljs.highlight(text, { language: name, ignoreIllegals: true });
+      } else if (!name && text.length <= HL_AUTO_MAX_CHARS) {
+        const auto = hljs.highlightAuto(text);
+        if (auto.relevance >= 5) result = auto;
+      }
+      if (!result) {
+        code.textContent = text;
+        return;
+      }
+      // Inert document: no script execution, no resource loading.
+      const doc = new DOMParser().parseFromString(`<pre>${result.value}</pre>`, 'text/html');
+      const holder = doc.body.firstElementChild;
+      const frag = document.createDocumentFragment();
+      cloneHighlightedNodes(holder, frag);
+      code.replaceChildren(frag);
+      code.classList.add('hljs');
+      if (result.language) code.dataset.lang = result.language;
+    } catch {
+      code.textContent = text;
+    }
+  }
+
   function buildCodeBlock(lang, codeText) {
     const wrap = document.createElement('div');
     wrap.className = 'md-code-block';
@@ -64,7 +121,7 @@
 
     const pre = document.createElement('pre');
     const code = document.createElement('code');
-    code.textContent = codeText;
+    highlightCodeInto(code, codeText, lang);
     pre.append(code);
 
     wrap.append(head, pre);

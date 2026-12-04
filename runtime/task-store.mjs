@@ -5,6 +5,11 @@ import path from 'node:path';
 import { DEFAULT_ROLES } from './roles.mjs';
 import { DEFAULT_POLICY, computeActionDigest, computeSha256, redactSecrets } from './policy.mjs';
 import { resolveApprovalEvidence, resolveDeliveryEvidence } from './approval-evidence.mjs';
+import {
+  RUNTIME_MODES,
+  INTERACTION_MODES,
+  normalizeApprovalDecision,
+} from './permission-policy.mjs';
 
 function normalizeProjectRootPath(dirPath) {
   if (!dirPath || typeof dirPath !== 'string' || !dirPath.trim()) return null;
@@ -414,6 +419,8 @@ export class TaskStore {
     this.#ensureColumn('sa_events', 'agent_id', 'TEXT');
 
     this.#ensureColumn('sa_conversations', 'manual_title', 'INTEGER NOT NULL DEFAULT 0');
+    this.#ensureColumn('sa_conversations', 'runtime_mode', 'TEXT');
+    this.#ensureColumn('sa_conversations', 'interaction_mode', 'TEXT');
 
     this.#migrateConversations();
   }
@@ -964,6 +971,65 @@ export class TaskStore {
       );
     }
     return this.db.prepare('SELECT * FROM sa_conversations WHERE id=?').get(id);
+  }
+
+  getConversationModes(id) {
+    if (!id || typeof id !== 'string') {
+      return { runtimeMode: null, interactionMode: null };
+    }
+    const row = this.db.prepare('SELECT runtime_mode, interaction_mode FROM sa_conversations WHERE id=?').get(id);
+    return {
+      runtimeMode: row?.runtime_mode && RUNTIME_MODES.includes(row.runtime_mode) ? row.runtime_mode : null,
+      interactionMode: row?.interaction_mode && INTERACTION_MODES.includes(row.interaction_mode) ? row.interaction_mode : null,
+    };
+  }
+
+  setConversationModes(id, { runtimeMode, interactionMode } = {}) {
+    if (!id || typeof id !== 'string') throw new Error('INVALID_CONVERSATION_ID');
+    const nowIso = new Date().toISOString();
+    let existing = this.db.prepare('SELECT * FROM sa_conversations WHERE id=?').get(id);
+    if (!existing) {
+      this.db.prepare(`
+        INSERT INTO sa_conversations(id, title, project_root, latest_run_id, archived, manual_title, created, updated)
+        VALUES(?,?,NULL,NULL,0,0,?,?)
+      `).run(id, '新对话', nowIso, nowIso);
+      existing = this.db.prepare('SELECT * FROM sa_conversations WHERE id=?').get(id);
+    }
+
+    let nextRuntime = existing?.runtime_mode ?? null;
+    if (runtimeMode !== undefined) {
+      if (runtimeMode === null || runtimeMode === '') {
+        nextRuntime = null;
+      } else if (typeof runtimeMode === 'string' && RUNTIME_MODES.includes(runtimeMode.trim())) {
+        nextRuntime = runtimeMode.trim();
+      } else {
+        throw new Error(`INVALID_RUNTIME_MODE: ${String(runtimeMode)}`);
+      }
+    }
+
+    let nextInteraction = existing?.interaction_mode ?? null;
+    if (interactionMode !== undefined) {
+      if (interactionMode === null || interactionMode === '') {
+        nextInteraction = null;
+      } else if (typeof interactionMode === 'string' && INTERACTION_MODES.includes(interactionMode.trim())) {
+        nextInteraction = interactionMode.trim();
+      } else {
+        throw new Error(`INVALID_INTERACTION_MODE: ${String(interactionMode)}`);
+      }
+    }
+
+    this.db.prepare('UPDATE sa_conversations SET runtime_mode=?, interaction_mode=?, updated=? WHERE id=?')
+      .run(nextRuntime, nextInteraction, nowIso, id);
+
+    this.#emit({
+      schemaVersion: 1,
+      eventId: randomUUID(),
+      type: 'conversation.updated',
+      conversationId: id,
+      timestamp: nowIso,
+      payload: { runtimeMode: nextRuntime, interactionMode: nextInteraction },
+    });
+    return { conversationId: id, runtimeMode: nextRuntime, interactionMode: nextInteraction };
   }
 
   renameConversation(id, title) {
@@ -2776,6 +2842,8 @@ export class TaskStore {
       };
     });
     const usage = this.getRunUsage(runId);
+    const convModes = row.conversation ? this.getConversationModes(row.conversation) : { runtimeMode: null, interactionMode: null };
+    const events = this.replayEvents(runId, 0, 200);
     const messages = row.conversation ? this.listMessages(row.conversation) : [];
     const steers = row.conversation ? this.listSteers(row.conversation, runId) : [];
     const queue = row.conversation ? this.getQueueState(row.conversation) : null;
@@ -2856,6 +2924,9 @@ export class TaskStore {
       usage,
       steers,
       queue,
+      events,
+      runtimeMode: convModes.runtimeMode,
+      interactionMode: convModes.interactionMode,
     };
   }
 
@@ -2890,7 +2961,7 @@ export class TaskStore {
 
   history() {
     const convs = this.db.prepare(`
-      SELECT id, title, project_root, latest_run_id, manual_title, created, updated
+      SELECT id, title, project_root, latest_run_id, manual_title, runtime_mode, interaction_mode, created, updated
       FROM sa_conversations
       WHERE archived = 0
       ORDER BY updated ASC, rowid ASC
@@ -2908,6 +2979,8 @@ export class TaskStore {
         id: conv.id,
         title: conv.title,
         manualTitle: Boolean(conv.manual_title),
+        runtimeMode: conv.runtime_mode && RUNTIME_MODES.includes(conv.runtime_mode) ? conv.runtime_mode : null,
+        interactionMode: conv.interaction_mode && INTERACTION_MODES.includes(conv.interaction_mode) ? conv.interaction_mode : null,
         body: conv.title,
         projectRoot: conv.project_root || runRow?.project_root || null,
         runId,
@@ -2917,6 +2990,7 @@ export class TaskStore {
         delivery,
         runStatus: runRow?.status || null,
         plan: runId ? this.tasks(runId) : [],
+        events: runId ? this.replayEvents(runId, 0, 200) : [],
         messages: this.listMessages(conv.id),
         approvals: runId ? this.listApprovals(runId) : [],
         workspaces: runId ? this.listWorkspaces(runId) : [],
@@ -4373,7 +4447,7 @@ export class TaskStore {
   }
 
   resolveApproval(approvalId, decision, actionDigest) {
-    if (!['approved', 'rejected'].includes(decision)) throw new Error('INVALID_APPROVAL_DECISION');
+    const { storedDecision, rawDecision, grantSession } = normalizeApprovalDecision(decision);
     return this.transaction(() => {
       const approval = this.getApproval(approvalId);
       if (approval.decision !== 'pending') {
@@ -4392,13 +4466,23 @@ export class TaskStore {
         err.code = 'APPROVAL_EXPIRED';
         throw err;
       }
-      this.db.prepare('UPDATE sa_approvals SET decision=?, resolved_at=CURRENT_TIMESTAMP WHERE id=?').run(decision, approvalId);
+      this.db.prepare('UPDATE sa_approvals SET decision=?, resolved_at=CURRENT_TIMESTAMP WHERE id=?').run(storedDecision, approvalId);
       if (approval.taskId) {
         this.event(approval.taskId, approval.attemptId, 'approval.resolved', {
-          approvalId, decision, actionDigest,
+          approvalId,
+          decision: storedDecision,
+          rawDecision,
+          grantSession,
+          actionDigest,
+          title: approval.title,
+          toolName: approval.payload?.summary || approval.payload?.toolCall?.title || approval.title,
         }, { runId: approval.runId });
       }
-      return this.getApproval(approvalId);
+      return {
+        ...this.getApproval(approvalId),
+        rawDecision,
+        grantSession,
+      };
     });
   }
 

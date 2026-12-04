@@ -16,6 +16,7 @@ export class Orchestrator {
     this.worktreeBaseDir = options.worktreeBaseDir;
     this.taskTimeoutMs = options.taskTimeoutMs ?? 120000;
     this.cancelGraceMs = options.cancelGraceMs ?? 5000;
+    this.defaultEnablePermissionBridge = options.defaultEnablePermissionBridge === true;
     this.activeWorkflows = new Set();
     this.agyCodexWorkflow = new AgyCodexWorkflowRunner({ store: this.store, orchestrator: this });
   }
@@ -93,6 +94,7 @@ export class Orchestrator {
     const agents = options.agents ?? await this.getAgents();
     return dispatch(this.store, taskId, {
       timeoutMs: this.taskTimeoutMs,
+      enablePermissionBridge: this.defaultEnablePermissionBridge,
       ...options,
       agents,
       worktreeBaseDir: options.worktreeBaseDir ?? this.worktreeBaseDir,
@@ -103,6 +105,7 @@ export class Orchestrator {
     const agents = options.agents ?? await this.getAgents();
     return dispatchParallel(this.store, taskIds, {
       timeoutMs: this.taskTimeoutMs,
+      enablePermissionBridge: this.defaultEnablePermissionBridge,
       ...options,
       agents,
       worktreeBaseDir: options.worktreeBaseDir ?? this.worktreeBaseDir,

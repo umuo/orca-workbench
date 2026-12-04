@@ -5,11 +5,19 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { ClientSideConnection, ndJsonStream, PROTOCOL_VERSION } from '@agentclientprotocol/sdk';
 import { defaultProviderRegistry } from './providers/registry.mjs';
-import { applyAcpSessionConfig } from './providers/acp-runtime.mjs';
-import { redactText } from './policy.mjs';
+import { applyAcpSessionConfig, applyAcpSessionMode } from './providers/acp-runtime.mjs';
+import { redactSecrets, redactText } from './policy.mjs';
 import { runWorkspaceTests } from './test-runner.mjs';
 import { logger } from './logger.mjs';
 import { defaultAcpComplianceGuard, ACP_COMPLIANCE_SYSTEM_NOTICE } from './acp-compliance.mjs';
+import {
+  DEFAULT_RUNTIME_MODE,
+  DEFAULT_INTERACTION_MODE,
+  evaluatePermissionRequest,
+  normalizeRuntimeMode,
+  normalizeInteractionMode,
+  selectPermissionOptionId,
+} from './permission-policy.mjs';
 
 export function isAcpSupervisorModel(model) {
   return Boolean(model && typeof model === 'object' && model.transport === 'acp' && model.agentProfile);
@@ -161,7 +169,19 @@ export function extractStreamingReplyPreview(rawText) {
 export async function withAcpSupervisorSession(
   profile,
   callback,
-  { timeoutMs = 120000, modelId = null, configValues = null, onRegisterLive = null, onProgress = null } = {},
+  {
+    timeoutMs = 120000,
+    modelId = null,
+    configValues = null,
+    projectRoot = null,
+    runtimeMode = DEFAULT_RUNTIME_MODE,
+    interactionMode = DEFAULT_INTERACTION_MODE,
+    sessionGrants = null,
+    scopeKey = null,
+    onPermissionRequest = null,
+    onRegisterLive = null,
+    onProgress = null,
+  } = {},
 ) {
   if (!profile?.command || !profile.canExecute) {
     const err = new Error(`ACP 主 Agent 不可用：${profile?.name || profile?.id || '未选择'}`);
@@ -170,7 +190,10 @@ export async function withAcpSupervisorSession(
   }
 
   const complianceLease = await defaultAcpComplianceGuard.acquire(profile.id, { operation: 'supervisor' });
-  const cwd = await mkdtemp(path.join(tmpdir(), 'super-agent-sup-acp-'));
+  const tempDir = projectRoot ? null : await mkdtemp(path.join(tmpdir(), 'super-agent-sup-acp-'));
+  const cwd = projectRoot || tempDir;
+  const effRuntimeMode = normalizeRuntimeMode(runtimeMode, DEFAULT_RUNTIME_MODE);
+  const effInteractionMode = normalizeInteractionMode(interactionMode, DEFAULT_INTERACTION_MODE);
   const launchEnv = defaultProviderRegistry.buildLaunchEnv(profile, { mode: 'read-only', cwd });
   if (profile.command === process.execPath || profile.environment?.ELECTRON_RUN_AS_NODE) {
     launchEnv.ELECTRON_RUN_AS_NODE = '1';
@@ -276,8 +299,12 @@ export async function withAcpSupervisorSession(
           if (update.sessionUpdate === 'tool_call') {
             const toolCallId = typeof update.toolCallId === 'string' ? update.toolCallId : '';
             const toolName = redactText(String(update.title || update.kind || 'tool').slice(0, 160));
-            if (toolCallId) toolNames.set(toolCallId, toolName);
-            emitProgress({ kind: 'tool', phase: 'started', toolCallId, toolName });
+            const toolKind = typeof update.kind === 'string' ? update.kind : null;
+            const locations = Array.isArray(update.locations)
+              ? update.locations.slice(0, 8).map(l => (typeof l?.path === 'string' ? l.path : '')).filter(Boolean)
+              : [];
+            if (toolCallId) toolNames.set(toolCallId, { toolName, toolKind, locations });
+            emitProgress({ kind: 'tool', phase: 'started', toolCallId, toolName, toolKind, locations });
             return;
           }
 
@@ -285,17 +312,24 @@ export async function withAcpSupervisorSession(
             const status = String(update.status || '');
             if (status === 'completed' || status === 'failed') {
               const toolCallId = typeof update.toolCallId === 'string' ? update.toolCallId : '';
+              const prev = toolCallId ? toolNames.get(toolCallId) : null;
               const toolName = redactText(String(
                 update.title ||
-                (toolCallId ? toolNames.get(toolCallId) : null) ||
+                prev?.toolName ||
                 update.kind ||
                 'tool',
               ).slice(0, 160));
+              const toolKind = typeof update.kind === 'string' ? update.kind : (prev?.toolKind || null);
+              const locations = Array.isArray(update.locations)
+                ? update.locations.slice(0, 8).map(l => (typeof l?.path === 'string' ? l.path : '')).filter(Boolean)
+                : (prev?.locations || []);
               emitProgress({
                 kind: 'tool',
                 phase: status === 'failed' ? 'failed' : 'finished',
                 toolCallId,
                 toolName,
+                toolKind,
+                locations,
               });
             }
             return;
@@ -314,7 +348,75 @@ export async function withAcpSupervisorSession(
             }
           }
         },
-        requestPermission: async () => ({ outcome: { outcome: 'cancelled' } }),
+        requestPermission: async params => {
+          if (manuallyAborted) return { outcome: { outcome: 'cancelled' } };
+          const safeToolCall = redactSecrets(params?.toolCall ?? {});
+          const safeOptions = Array.isArray(params?.options) ? redactSecrets(params.options) : [];
+          const evaluation = evaluatePermissionRequest(safeToolCall, {
+            runtimeMode: effRuntimeMode,
+            interactionMode: effInteractionMode,
+            cwd,
+            sessionGrants,
+            scopeKey,
+          });
+
+          if (evaluation.disposition === 'allow') {
+            const optId = selectPermissionOptionId(
+              safeOptions,
+              evaluation.isSessionGranted ? 'acceptForSession' : 'accept',
+            );
+            if (optId) {
+              emitProgress({
+                kind: 'permission',
+                status: 'auto_approved',
+                category: evaluation.category,
+                toolKey: evaluation.toolKey,
+                toolName: evaluation.summary,
+                reason: evaluation.reason,
+              });
+              return { outcome: { outcome: 'selected', optionId: optId } };
+            }
+          }
+
+          if (evaluation.disposition === 'deny' || typeof onPermissionRequest !== 'function') {
+            emitProgress({
+              kind: 'permission',
+              status: 'denied',
+              category: evaluation.category,
+              toolKey: evaluation.toolKey,
+              toolName: evaluation.summary,
+              reason: evaluation.reason,
+            });
+            const rejectId = selectPermissionOptionId(safeOptions, 'decline');
+            return rejectId
+              ? { outcome: { outcome: 'selected', optionId: rejectId } }
+              : { outcome: { outcome: 'cancelled' } };
+          }
+
+          const decision = await onPermissionRequest({
+            toolCall: safeToolCall,
+            options: safeOptions,
+            evaluation,
+            agentName: profile.name,
+            agentId: profile.id,
+          });
+          const optId = selectPermissionOptionId(safeOptions, decision || 'cancel');
+          const approved = decision === 'accept' || decision === 'acceptForSession' || decision === 'approved';
+          if (decision === 'acceptForSession' && sessionGrants && scopeKey && evaluation.toolKey) {
+            sessionGrants.grant(scopeKey, evaluation.toolKey);
+          }
+          emitProgress({
+            kind: 'permission',
+            status: approved ? 'approved' : 'denied',
+            category: evaluation.category,
+            toolKey: evaluation.toolKey,
+            toolName: evaluation.summary,
+            reason: approved ? '已由人工批准' : '已被人工拒绝',
+          });
+          return optId
+            ? { outcome: { outcome: 'selected', optionId: optId } }
+            : { outcome: { outcome: 'cancelled' } };
+        },
       }),
       stream,
     );
@@ -341,6 +443,9 @@ export async function withAcpSupervisorSession(
       const mergedConfig = { ...(profile.selectedConfig || {}), ...(configValues || {}) };
       stage = 'configure_session';
       emitProgress({ kind: 'stage', stage, label: '正在配置模型…' });
+      if (effInteractionMode === 'plan') {
+        await applyAcpSessionMode(connection, sessionId, 'plan').catch(() => {});
+      }
       await applyAcpSessionConfig(connection, sessionId, {
         modelId: targetModel,
         configValues: mergedConfig,
@@ -421,7 +526,9 @@ export async function withAcpSupervisorSession(
     try { child?.stdin?.end(); } catch {}
     try { child?.kill('SIGTERM'); } catch {}
     setTimeout(() => { try { child?.kill('SIGKILL'); } catch {} }, 1500).unref();
-    await rm(cwd, { recursive: true, force: true }).catch(() => {});
+    if (tempDir) {
+      await rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    }
   }
 }
 
@@ -515,13 +622,21 @@ export async function handleUserTurnWithAcp({
   skillContexts = [],
   goalMode = false,
   acpCommand = null,
+  projectRoot = null,
+  runtimeMode = DEFAULT_RUNTIME_MODE,
+  interactionMode = DEFAULT_INTERACTION_MODE,
+  sessionGrants = null,
+  scopeKey = null,
+  onPermissionRequest = null,
   model,
   validatePlan,
   timeoutMs = 120000,
   onRegisterLive = null,
   onProgress = null,
 }) {
-  const mustDelegate = resolvedMentions.length > 0 || (goalMode && team.length > 0);
+  const effInteractionMode = normalizeInteractionMode(interactionMode, DEFAULT_INTERACTION_MODE);
+  const isPlanOnly = effInteractionMode === 'plan';
+  const mustDelegate = !isPlanOnly && (resolvedMentions.length > 0 || (goalMode && team.length > 0));
   const mentionHint = resolvedMentions.length
     ? `\n用户明确指派了以下成员（必须选择 action="create_plan" 并分配给对应执行者，禁止静默替换）：${resolvedMentions.map(m => `${m.label} -> agentId="${m.agentId}"${m.roleId ? ` (roleId="${m.roleId}")` : ''}`).join('；')}。`
     : '';
@@ -531,18 +646,23 @@ export async function handleUserTurnWithAcp({
   const goalHint = goalMode
     ? '\n【/goal 持续自治目标模式】用户期望彻底达成目标：请拆解为可验证、可闭环执行的清晰子任务（含实现与验收），不要半途而废。'
     : '';
+  const planModeHint = isPlanOnly
+    ? '\n【Plan 仅规划模式】你当前只能调研、分析并输出清晰的结构化方案，严禁修改文件、执行命令或返回 action="create_plan"，请返回 {"action":"direct","reply":"你的结构化实施计划"}。'
+    : '';
   const historyText = historyMessages.slice(-8)
     .map(m => `${m.role === 'user' ? '用户' : 'Orca'}: ${m.content.slice(0, 400)}`)
     .join('\n');
 
   const initialPrompt = [
-    '你是用户的私人 AI 管家（Orca），随时响应用户的对话、咨询与团队管理需求。你本身不是亲自写代码干活的人，而是负责理解意图、识别任务类型、自然沟通，并在需要工程落地时调度手底下的执行 Agent 去干活。不要直接修改磁盘文件。',
+    '你是用户的私人 AI 管家（Orca），随时响应用户的对话、咨询与团队管理需求。',
     team.length ? `你手底下当前可用的执行团队与职位绑定：\n${formatTeamCatalog(team, roles)}` : '当前暂无可用手下执行 Agent（请直接作为私人 AI 回答用户）。',
-    mustDelegate
-      ? '本次需要委派手下执行：请返回 action="create_plan" 及合法 tasks 数组（每个子任务目标清晰、验收明确）。'
-      : '请先自然判断用户意图类型，不要强行拆解规划：\n' +
-        '- 日常交流、概念咨询、方案讨论、头脑风暴、询问建议或询问手下团队情况：直接返回 {"action":"direct","reply":"你的自然中文回复"}，绝不强行建任务！\n' +
-        '- 明确要求写代码、改造项目、审查代码、多步骤工程落地或明确委派执行：返回 {"action":"create_plan","reply":"向用户简短汇报你将安排哪些手下去做","tasks":[...]}（独立任务 dependsOn 为空以便并行）。',
+    isPlanOnly
+      ? planModeHint
+      : (mustDelegate
+          ? '本次需要委派手下执行：请返回 action="create_plan" 及合法 tasks 数组（每个子任务目标清晰、验收明确）。'
+          : '请先自然判断用户意图类型，不要强行拆解规划：\n' +
+            '- 日常交流、概念咨询、方案讨论、头脑风暴、询问建议或询问手下团队情况：直接返回 {"action":"direct","reply":"你的自然中文回复"}，绝不强行建任务！\n' +
+            '- 明确要求写代码、改造项目、审查代码、多步骤工程落地或明确委派执行：返回 {"action":"create_plan","reply":"向用户简短汇报你将安排哪些手下去做","tasks":[...]}（独立任务 dependsOn 为空以便并行）。'),
     mentionHint,
     goalHint,
     skillsHint,
@@ -551,14 +671,16 @@ export async function handleUserTurnWithAcp({
     '',
     '请仅输出一个 ```json 代码块：',
     '```json',
-    mustDelegate
-      ? '{"action":"create_plan","reply":"简短中文说明","tasks":[{"id":"t1","agentId":"...","roleId":null,"kind":"execute","mode":"read-only","objective":"...","acceptance":"...","dependsOn":[]}]}'
-      : '{"action":"direct","reply":"自然清晰的中文回复"}  或  {"action":"create_plan","reply":"简短中文说明","tasks":[{"id":"t1","agentId":"...","roleId":null,"kind":"execute","mode":"read-only","objective":"...","acceptance":"...","dependsOn":[]}]}',
+    isPlanOnly
+      ? '{"action":"direct","reply":"结构化的只读分析与实现方案"}'
+      : (mustDelegate
+          ? '{"action":"create_plan","reply":"简短中文说明","tasks":[{"id":"t1","agentId":"...","roleId":null,"kind":"execute","mode":"read-only","objective":"...","acceptance":"...","dependsOn":[]}]}'
+          : '{"action":"direct","reply":"自然清晰的中文回复"}  或  {"action":"create_plan","reply":"简短中文说明","tasks":[{"id":"t1","agentId":"...","roleId":null,"kind":"execute","mode":"read-only","objective":"...","acceptance":"...","dependsOn":[]}]}'),
     '```',
   ].filter(Boolean).join('\n');
 
   const configValues = { ...(model.acpConfig || {}) };
-  if (acpCommand === 'plan') configValues.collaboration_mode = 'plan';
+  if (acpCommand === 'plan' || isPlanOnly) configValues.collaboration_mode = 'plan';
 
   return withAcpSupervisorSession(model.agentProfile, async ({ prompt, sessionId }) => {
     let raw = await prompt(initialPrompt);
@@ -574,7 +696,7 @@ export async function handleUserTurnWithAcp({
         continue;
       }
 
-      if (parsed.action === 'direct' && !mustDelegate) {
+      if (isPlanOnly || (parsed.action === 'direct' && !mustDelegate)) {
         const reply = String(parsed.reply || raw || '').trim();
         if (!reply) throw new Error('Empty supervisor response');
         return { mode: 'direct', plan: null, resolvedMentions, reply, sessionId };
@@ -610,7 +732,19 @@ export async function handleUserTurnWithAcp({
       raw = await prompt('本次需要委派执行，请输出合法的 {"action":"create_plan","tasks":[...]} JSON 代码块。');
     }
     throw new Error('Empty supervisor response');
-  }, { timeoutMs, modelId: model.acpModel ?? null, configValues, onRegisterLive, onProgress });
+  }, {
+    timeoutMs,
+    modelId: model.acpModel ?? null,
+    configValues,
+    projectRoot,
+    runtimeMode,
+    interactionMode: effInteractionMode,
+    sessionGrants,
+    scopeKey,
+    onPermissionRequest,
+    onRegisterLive,
+    onProgress,
+  });
 }
 
 /**
@@ -625,6 +759,12 @@ export async function followUpWithAcpSupervisor({
   resolvedMentions = [],
   skillContexts = [],
   goalMode = false,
+  projectRoot = null,
+  runtimeMode = DEFAULT_RUNTIME_MODE,
+  interactionMode = DEFAULT_INTERACTION_MODE,
+  sessionGrants = null,
+  scopeKey = null,
+  onPermissionRequest = null,
   model,
   store,
   orchestrator,
@@ -633,6 +773,8 @@ export async function followUpWithAcpSupervisor({
   onRegisterLive = null,
   onProgress = null,
 }) {
+  const effInteractionMode = normalizeInteractionMode(interactionMode, DEFAULT_INTERACTION_MODE);
+  const isPlanOnly = effInteractionMode === 'plan';
   const existingKeys = run.tasks.map(t => t.planKey || t.id);
   const taskSummary = run.tasks.map(t =>
     `- [${t.planKey}] owner=${t.agentId}${t.roleName ? ` (@${t.roleName})` : ''} kind=${t.kind} state=${t.state} acceptance=${t.acceptanceState} objective="${t.objective.slice(0, 120)}"${t.result ? ` result="${String(t.result).slice(0, 160)}"` : ''}`
@@ -728,7 +870,19 @@ export async function followUpWithAcpSupervisor({
       }
     }
     return { reply: '已收到指令。', addedTasks, sentInstructions, reviewCreated };
-  }, { timeoutMs, modelId: model.acpModel ?? null, onRegisterLive, onProgress });
+  }, {
+    timeoutMs,
+    modelId: model.acpModel ?? null,
+    configValues: isPlanOnly ? { ...(model.acpConfig || {}), collaboration_mode: 'plan' } : undefined,
+    projectRoot: projectRoot || run?.projectRoot || null,
+    runtimeMode,
+    interactionMode: effInteractionMode,
+    sessionGrants,
+    scopeKey: scopeKey || run?.conversationId || run?.runId || null,
+    onPermissionRequest,
+    onRegisterLive,
+    onProgress,
+  });
 }
 
 /**

@@ -3,8 +3,19 @@ import { randomUUID } from 'node:crypto';
 import { AcpAgent } from '@mastra/acp';
 import { applyAcpSessionConfig, applyAcpSessionMode } from './providers/acp-runtime.mjs';
 import { redactText, redactSecrets } from './policy.mjs';
+import {
+  DEFAULT_RUNTIME_MODE,
+  DEFAULT_INTERACTION_MODE,
+  evaluatePermissionRequest,
+  normalizeRuntimeMode,
+  normalizeInteractionMode,
+  selectPermissionOptionId,
+} from './permission-policy.mjs';
 
-const UNSAFE_AUTO_PERMISSION_RE = /(?:\bgit\s+push\b|\brm\s+-rf\s+\/(?:\s|$))/i;
+const PLAN_MODE_SYSTEM_NOTICE = [
+  '【当前处于 Plan 仅规划模式】',
+  '你只能读取或分析代码/文件并输出结构化方案与建议；严禁修改、写入、删除文件，也严禁执行写命令或状态变更命令。',
+].join('\n');
 
 process.once('message', async ({
   profile,
@@ -14,10 +25,19 @@ process.once('message', async ({
   enablePermissionBridge,
   promptText = null,
   sessionMode = null,
+  runtimeMode = null,
+  interactionMode = null,
+  sessionGrantedKeys = [],
   autoApprovePermissions = false,
 }) => {
   const pendingPermissions = new Map();
   let cancelling = false;
+
+  const effectiveRuntimeMode = autoApprovePermissions === true
+    ? 'full-access'
+    : normalizeRuntimeMode(runtimeMode, DEFAULT_RUNTIME_MODE);
+  const effectiveInteractionMode = normalizeInteractionMode(interactionMode, DEFAULT_INTERACTION_MODE);
+  const grantedToolKeys = new Set(Array.isArray(sessionGrantedKeys) ? sessionGrantedKeys : []);
 
   const allowInteractivePermission = mode === 'workspace-write' || enablePermissionBridge === true;
 
@@ -37,27 +57,56 @@ process.once('message', async ({
         }
         const safeToolCall = redactSecrets(params?.toolCall ?? {});
         const safeOptions = Array.isArray(params?.options) ? redactSecrets(params.options) : [];
-        if (autoApprovePermissions === true) {
-          const serialized = JSON.stringify(safeToolCall ?? {});
-          const isUnsafe = UNSAFE_AUTO_PERMISSION_RE.test(serialized);
-          const allowOpt = !isUnsafe
-            ? (safeOptions.find(o => /allow_once|allow_always|allow/i.test(String(o.kind || o.optionId || ''))) || safeOptions[0])
-            : null;
-          if (!isUnsafe && allowOpt?.optionId) {
+        const evaluation = evaluatePermissionRequest(safeToolCall, {
+          runtimeMode: effectiveRuntimeMode,
+          interactionMode: effectiveInteractionMode,
+          cwd,
+          sessionGrants: grantedToolKeys,
+        });
+
+        if (evaluation.disposition === 'allow') {
+          const optId = selectPermissionOptionId(
+            safeOptions,
+            evaluation.isSessionGranted ? 'acceptForSession' : 'accept',
+          );
+          if (optId) {
             try {
               process.send({
                 type: 'permission_auto_approved',
                 toolCall: safeToolCall,
-                optionId: allowOpt.optionId,
+                optionId: optId,
+                category: evaluation.category,
+                toolKey: evaluation.toolKey,
+                summary: evaluation.summary,
+                reason: evaluation.reason,
                 session: agent.connection.sessionId ?? null,
               });
             } catch {}
-            return { outcome: { outcome: 'selected', optionId: allowOpt.optionId } };
+            return { outcome: { outcome: 'selected', optionId: optId } };
           }
-          if (isUnsafe && !enablePermissionBridge) {
+          if (!allowInteractivePermission) {
             return { outcome: { outcome: 'cancelled' } };
           }
         }
+
+        if (evaluation.disposition === 'deny') {
+          try {
+            process.send({
+              type: 'permission_denied',
+              toolCall: safeToolCall,
+              category: evaluation.category,
+              toolKey: evaluation.toolKey,
+              summary: evaluation.summary,
+              reason: evaluation.reason,
+              session: agent.connection.sessionId ?? null,
+            });
+          } catch {}
+          const rejectOptId = selectPermissionOptionId(safeOptions, 'decline');
+          return rejectOptId
+            ? { outcome: { outcome: 'selected', optionId: rejectOptId } }
+            : { outcome: { outcome: 'cancelled' } };
+        }
+
         if (!allowInteractivePermission) {
           return { outcome: { outcome: 'cancelled' } };
         }
@@ -70,6 +119,11 @@ process.once('message', async ({
               requestId,
               toolCall: safeToolCall,
               options: safeOptions,
+              category: evaluation.category,
+              toolKey: evaluation.toolKey,
+              summary: evaluation.summary,
+              hardRedline: evaluation.hardRedline,
+              reason: evaluation.reason,
               session: agent.connection.sessionId ?? null,
             });
           } catch {
@@ -87,7 +141,12 @@ process.once('message', async ({
       const resolver = pendingPermissions.get(message.requestId);
       if (!resolver) return;
       pendingPermissions.delete(message.requestId);
+      if (message.rawDecision === 'acceptForSession' && message.toolKey) {
+        grantedToolKeys.add(String(message.toolKey));
+      }
       if (message.decision === 'approved' && message.optionId) {
+        resolver({ outcome: { outcome: 'selected', optionId: message.optionId } });
+      } else if (message.decision === 'rejected' && message.optionId) {
         resolver({ outcome: { outcome: 'selected', optionId: message.optionId } });
       } else {
         resolver({ outcome: { outcome: 'cancelled' } });
@@ -121,15 +180,16 @@ process.once('message', async ({
 
   const interval = setInterval(flush, 120);
   try {
+    const effectiveSessionMode = sessionMode || (effectiveInteractionMode === 'plan' ? 'plan' : null);
     const hasConfig = Boolean(
-      sessionMode ||
+      effectiveSessionMode ||
       profile.selectedModel ||
       (profile.selectedConfig && Object.keys(profile.selectedConfig).length > 0),
     );
     if (hasConfig) {
       await agent.connection.ensureConnected();
-      if (sessionMode) {
-        await applyAcpSessionMode(agent.connection.connection, agent.connection.sessionId, sessionMode);
+      if (effectiveSessionMode) {
+        await applyAcpSessionMode(agent.connection.connection, agent.connection.sessionId, effectiveSessionMode);
       }
       if (profile.selectedModel || (profile.selectedConfig && Object.keys(profile.selectedConfig).length > 0)) {
         await applyAcpSessionConfig(agent.connection.connection, agent.connection.sessionId, {
@@ -138,11 +198,14 @@ process.once('message', async ({
         });
       }
     }
-    const promptPayload = typeof promptText === 'string' && promptText.trim()
+    const basePromptPayload = typeof promptText === 'string' && promptText.trim()
       ? promptText
       : JSON.stringify(context);
+    const promptPayload = effectiveInteractionMode === 'plan'
+      ? `${PLAN_MODE_SYSTEM_NOTICE}\n\n${basePromptPayload}`
+      : basePromptPayload;
     let output = '';
-    const toolNames = new Map();
+    const toolMeta = new Map();
     for await (const chunk of agent.connection.promptStream(promptPayload)) {
       if (agent.connection.sessionId && !sessionSent) {
         sessionSent = true;
@@ -152,10 +215,17 @@ process.once('message', async ({
         const update = chunk.update;
         if (update.sessionUpdate === 'tool_call') {
           const name = String(update.title || update.kind || 'tool').slice(0, 160);
-          if (update.toolCallId) toolNames.set(update.toolCallId, name);
+          const locations = Array.isArray(update.locations)
+            ? update.locations.slice(0, 8).map(l => (typeof l?.path === 'string' ? l.path : '')).filter(Boolean)
+            : [];
+          const kind = typeof update.kind === 'string' ? update.kind : null;
+          if (update.toolCallId) toolMeta.set(update.toolCallId, { name, kind, locations });
           process.send({
             type: 'tool',
             phase: 'started',
+            toolCallId: update.toolCallId ?? null,
+            kind,
+            locations,
             toolName: redactText(name),
             session: agent.connection.sessionId ?? null,
           });
@@ -163,15 +233,18 @@ process.once('message', async ({
           update.sessionUpdate === 'tool_call_update' &&
           (update.status === 'completed' || update.status === 'failed')
         ) {
-          const name = String(
-            update.title ||
-            (update.toolCallId ? toolNames.get(update.toolCallId) : null) ||
-            update.kind ||
-            'tool',
-          ).slice(0, 160);
+          const prev = update.toolCallId ? toolMeta.get(update.toolCallId) : null;
+          const name = String(update.title || prev?.name || update.kind || 'tool').slice(0, 160);
+          const locations = Array.isArray(update.locations)
+            ? update.locations.slice(0, 8).map(l => (typeof l?.path === 'string' ? l.path : '')).filter(Boolean)
+            : (prev?.locations || []);
+          const kind = typeof update.kind === 'string' ? update.kind : (prev?.kind || null);
           process.send({
             type: 'tool',
-            phase: 'finished',
+            phase: update.status === 'failed' ? 'failed' : 'finished',
+            toolCallId: update.toolCallId ?? null,
+            kind,
+            locations,
             toolName: redactText(name),
             session: agent.connection.sessionId ?? null,
           });

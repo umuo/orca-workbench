@@ -9,13 +9,22 @@ import { AppSettings, toRuntimePolicy } from './runtime/app-settings.mjs';
 import { TaskStore } from './runtime/task-store.mjs';
 import { Orchestrator } from './runtime/orchestrator.mjs';
 import { TurnQueueCoordinator } from './runtime/turn-queue.mjs';
-import { getActiveWorkerCount, shutdownAllWorkers } from './runtime/executor.mjs';
+import { getActiveWorkerCount, shutdownAllWorkers, sessionPermissionGrants } from './runtime/executor.mjs';
+import {
+  DEFAULT_RUNTIME_MODE,
+  DEFAULT_INTERACTION_MODE,
+  normalizeRuntimeMode,
+  normalizeInteractionMode,
+  normalizeApprovalDecision,
+} from './runtime/permission-policy.mjs';
 import {
   inspectRepository,
   getWorkingTreeChanges,
   getWorkingTreeFileDiff,
   listProjectTree,
   readSafeProjectFile,
+  searchProjectFiles,
+  invalidateProjectFileCache,
   cleanupCompletedWorktrees,
 } from './runtime/workspace.mjs';
 import { runWorkspaceTests } from './runtime/test-runner.mjs';
@@ -320,6 +329,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       policy: toRuntimePolicy(currentSettings),
     });
     const orchestrator = new Orchestrator(store, {
+      defaultEnablePermissionBridge: true,
       worktreeBaseDir: currentSettings.worktreeRootMode === 'custom' && currentSettings.customWorktreeDir
         ? currentSettings.customWorktreeDir
         : undefined,
@@ -416,6 +426,185 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       }
     }
     store.subscribe(emitRuntimeEvent);
+
+    const reportedTaskResults = new Set();
+    store.subscribe(evt => {
+      if (evt?.type !== 'task.updated' || evt?.payload?.state !== 'SUCCEEDED' || !evt.taskId) return;
+      if (reportedTaskResults.has(evt.taskId)) return;
+      queueMicrotask(() => {
+        try {
+          if (reportedTaskResults.has(evt.taskId)) return;
+          const task = store.get(evt.taskId);
+          const run = store.getRun(task.runId);
+          if (!run?.conversationId) return;
+          if (
+            run.workflowMode !== 'agy_codex_accept' &&
+            task.kind === 'execute' &&
+            typeof task.result === 'string' &&
+            task.result.trim() &&
+            !run.messages.some(m => m.metadata?.taskId === task.taskId)
+          ) {
+            reportedTaskResults.add(task.taskId);
+            const workLogEvents = (run.events || []).filter(e =>
+              e.taskId === task.taskId &&
+              ['tool.started', 'tool.finished', 'permission.auto_approved', 'permission.denied', 'approval.resolved'].includes(e.type),
+            );
+            store.addMessage({
+              conversationId: run.conversationId,
+              runId: task.runId,
+              role: 'assistant',
+              content: task.result.trim(),
+              metadata: {
+                kind: 'task_result',
+                taskId: task.taskId,
+                planKey: task.planKey,
+                agentId: task.agentId,
+                agentName: task.agent,
+                workLogEvents,
+              },
+            });
+          }
+          if (
+            run.workflowMode !== 'agy_codex_accept' &&
+            run.status === 'ACTIVE' &&
+            run.tasks.length > 0 &&
+            run.tasks.every(t => t.state === 'SUCCEEDED') &&
+            !run.approvals.some(a => a.decision === 'pending')
+          ) {
+            store.setRunStatus(run.runId, 'COMPLETED');
+          }
+        } catch {}
+      });
+    });
+
+    const pendingDirectApprovals = new Map();
+    function createDirectPermissionHandler(conversationId) {
+      return ({ toolCall, options, evaluation, agentName, agentId }) => new Promise(resolve => {
+        const approvalId = `direct-ap-${randomUUID()}`;
+        const actionDigest = `direct-${randomUUID()}`;
+        const toolTitle = evaluation?.summary || toolCall?.title || toolCall?.toolName || '外部 Agent 操作';
+        const approval = {
+          id: approvalId,
+          runId: null,
+          taskId: null,
+          conversationId,
+          kind: 'acp_permission',
+          title: `${agentName || agentId || '主 Agent'} 请求权限：${toolTitle}`,
+          description: evaluation?.reason || '主 Agent 请求执行敏感或需确认的操作。',
+          actionDigest,
+          decision: 'pending',
+          isDirect: true,
+          payload: {
+            toolCall: toolCall || {},
+            options: Array.isArray(options) ? options : [],
+            category: evaluation?.category || 'other',
+            toolKey: evaluation?.toolKey || null,
+            summary: toolTitle,
+            hardRedline: Boolean(evaluation?.hardRedline),
+            reason: evaluation?.reason || null,
+          },
+          expiresAt: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+          created: new Date().toISOString(),
+        };
+        pendingDirectApprovals.set(approvalId, { approval, resolve });
+        emitRuntimeEvent({
+          schemaVersion: 1,
+          eventId: randomUUID(),
+          type: 'direct.approval_requested',
+          conversationId,
+          payload: { approval },
+          timestamp: new Date().toISOString(),
+        });
+      });
+    }
+
+    function resolveEffectiveConversationModes(conversationId, extra = {}) {
+      const convModes = conversationId ? store.getConversationModes(conversationId) : { runtimeMode: null, interactionMode: null };
+      const runtimeMode = normalizeRuntimeMode(
+        extra?.runtimeMode ?? convModes.runtimeMode ?? currentSettings.defaultRuntimeMode,
+        DEFAULT_RUNTIME_MODE,
+      );
+      const interactionMode = normalizeInteractionMode(
+        extra?.interactionMode ?? convModes.interactionMode ?? currentSettings.defaultInteractionMode,
+        DEFAULT_INTERACTION_MODE,
+      );
+      return { runtimeMode, interactionMode };
+    }
+
+    const stagedAttachmentsDir = path.join(userDataDir, 'staged-attachments');
+    const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+    const TEXT_EXT_RE = /\.(?:txt|md|markdown|json|ya?ml|toml|xml|csv|html?|css|scss|less|js|mjs|cjs|ts|tsx|jsx|py|rb|go|rs|java|kt|swift|c|cpp|h|hpp|sh|zsh|bash|sql|env|log)$/i;
+    const IMAGE_EXT_RE = /\.(?:png|jpe?g|gif|webp|bmp|svg)$/i;
+
+    async function stageAttachmentBuffer(name, mimeType, buf) {
+      if (!Buffer.isBuffer(buf) || buf.length === 0) throw new Error('附件内容为空');
+      if (buf.length > MAX_ATTACHMENT_BYTES) throw new Error('单个附件不能超过 10 MB');
+      await mkdir(stagedAttachmentsDir, { recursive: true, mode: 0o700 });
+      const rawName = path.basename(String(name || 'attachment')).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 96) || 'attachment';
+      const id = randomUUID();
+      const stagedPath = path.join(stagedAttachmentsDir, `${id}-${rawName}`);
+      await writeFile(stagedPath, buf, { mode: 0o600 });
+      const isImage = Boolean((mimeType && mimeType.startsWith('image/')) || IMAGE_EXT_RE.test(rawName));
+      let textExcerpt = null;
+      if (!isImage && (TEXT_EXT_RE.test(rawName) || (mimeType && mimeType.startsWith('text/')))) {
+        const sliced = buf.subarray(0, 4096).toString('utf8');
+        if (!sliced.includes('\u0000')) textExcerpt = sliced;
+      }
+      return {
+        id,
+        name: path.basename(String(name || rawName)).slice(0, 120),
+        mimeType: typeof mimeType === 'string' && mimeType ? mimeType : (isImage ? 'image/png' : 'application/octet-stream'),
+        size: buf.length,
+        kind: isImage ? 'image' : 'file',
+        stagedPath,
+        textExcerpt,
+      };
+    }
+
+    async function buildTurnAttachmentAndFileContext(extra = {}) {
+      const blocks = [];
+      const cleanAttachments = [];
+      if (Array.isArray(extra?.attachments)) {
+        for (const att of extra.attachments.slice(0, 6)) {
+          if (!att || typeof att !== 'object') continue;
+          const clean = {
+            id: String(att.id || randomUUID()),
+            name: String(att.name || 'file').slice(0, 120),
+            kind: att.kind === 'image' ? 'image' : 'file',
+            mimeType: typeof att.mimeType === 'string' ? att.mimeType : 'application/octet-stream',
+            size: Number(att.size || 0),
+            stagedPath: typeof att.stagedPath === 'string' ? att.stagedPath : null,
+          };
+          cleanAttachments.push(clean);
+          const excerpt = typeof att.textExcerpt === 'string' && att.textExcerpt.trim()
+            ? `\n内容片段：\n\`\`\`\n${att.textExcerpt.slice(0, 2400)}\n\`\`\``
+            : '';
+          blocks.push(`- 附件 [${clean.kind}] ${clean.name} (${clean.size} bytes${clean.stagedPath ? `, stagedPath=${clean.stagedPath}` : ''})${excerpt}`);
+        }
+      }
+
+      const cleanFileRefs = [];
+      if (Array.isArray(extra?.fileReferences)) {
+        for (const rel of extra.fileReferences.slice(0, 10)) {
+          if (typeof rel !== 'string' || !rel.trim()) continue;
+          const relPath = rel.trim().replace(/^@/, '').slice(0, 512);
+          cleanFileRefs.push(relPath);
+          try {
+            const fileData = await readSafeProjectFile(activeProjectRoot, relPath);
+            if (fileData?.content && !fileData.binary) {
+              blocks.push(`- 引用工作区文件 \`${relPath}\`:\n\`\`\`\n${String(fileData.content).slice(0, 3000)}\n\`\`\``);
+            } else {
+              blocks.push(`- 引用工作区路径 \`${relPath}\``);
+            }
+          } catch {
+            blocks.push(`- 引用工作区路径 \`${relPath}\``);
+          }
+        }
+      }
+
+      const contextText = blocks.length ? `\n\n【附加文件与工作区上下文】\n${blocks.join('\n')}` : '';
+      return { contextText, cleanAttachments, cleanFileRefs };
+    }
 
     let latestCoordinatorMeta = {
       agentId: 'super-agent',
@@ -863,6 +1052,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       try {
         fsWatcher = watch(dirPath, { persistent: false }, (_eventType, filename) => {
           if (filename && (filename === '.git' || filename === 'node_modules')) return;
+          invalidateProjectFileCache(dirPath);
           clearTimeout(watchDebounce);
           watchDebounce = setTimeout(() => {
             if (mainWin && !mainWin.isDestroyed()) {
@@ -948,6 +1138,28 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       }
       return readSafeProjectFile(activeProjectRoot, relPath);
     });
+    handle('project:search_files', query => searchProjectFiles(activeProjectRoot, typeof query === 'string' ? query : ''));
+    handle('attachments:pick', async () => {
+      const result = await dialog.showOpenDialog(mainWin, {
+        title: '选择附件或图片',
+        properties: ['openFile', 'multiSelections'],
+        defaultPath: activeProjectRoot,
+      });
+      if (result.canceled || !result.filePaths?.length) return [];
+      const staged = [];
+      for (const filePath of result.filePaths.slice(0, 6)) {
+        const buf = await readFile(filePath);
+        staged.push(await stageAttachmentBuffer(path.basename(filePath), '', buf));
+      }
+      return staged;
+    });
+    handle('attachments:stage_bytes', async payload => {
+      if (!payload || typeof payload !== 'object') throw new Error('Invalid attachment payload');
+      const { name, mimeType = '', bytesBase64 } = payload;
+      if (typeof bytesBase64 !== 'string' || !bytesBase64) throw new Error('Empty attachment data');
+      const buf = Buffer.from(bytesBase64, 'base64');
+      return stageAttachmentBuffer(name, mimeType, buf);
+    });
     handle('workspace:cleanup', async runId => {
       if (typeof runId !== 'string' || !runId) throw new Error('Invalid runId');
       const run = store.getRun(runId);
@@ -961,6 +1173,10 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     });
 
     // Conversations & Runs
+    handle('conversations:set_modes', (conversationId, modes = {}) => {
+      if (typeof conversationId !== 'string' || !conversationId) throw new Error('Invalid conversationId');
+      return store.setConversationModes(conversationId, modes && typeof modes === 'object' ? modes : {});
+    });
     handle('conversations:rename', (conversationId, title) => {
       if (typeof conversationId !== 'string' || !conversationId) throw new Error('Invalid conversationId');
       return store.renameConversation(conversationId, title);
@@ -1200,6 +1416,8 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       const model = await settings.resolve();
       const coordMeta = await syncCoordinatorMeta();
 
+      const { runtimeMode, interactionMode } = resolveEffectiveConversationModes(run.conversationId, extra);
+      const { contextText, cleanAttachments, cleanFileRefs } = await buildTurnAttachmentAndFileContext(extra);
       if (run.conversationId && !isSteerCheckpoint) {
         store.addMessage({
           conversationId: run.conversationId,
@@ -1211,13 +1429,18 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
             kind: 'followup',
             goalMode: directives.goalMode,
             skills: directives.skillIds,
+            runtimeMode,
+            interactionMode,
+            ...(cleanAttachments.length ? { attachments: cleanAttachments } : {}),
+            ...(cleanFileRefs.length ? { fileReferences: cleanFileRefs } : {}),
           },
         });
       }
 
-      const followUpPromptText = isSteerCheckpoint
+      const rawFollowUp = isSteerCheckpoint
         ? `【用户实时引导（已于当前检查点送达，请先响应此引导并在必要时调整或补充任务）】\n${directives.text}`
         : directives.text;
+      const followUpPromptText = contextText ? `${rawFollowUp}${contextText}` : rawFollowUp;
 
       const { followUpWithSession } = await import('./runtime/planner.mjs');
       const turnHandle = run.conversationId
@@ -1234,6 +1457,8 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       }
       let outcome = 'succeeded';
       let errorMessage = null;
+      const directWorkLogEvents = [];
+      const turnStartedAtMs = Date.now();
       try {
         const result = await followUpWithSession({
           run,
@@ -1244,12 +1469,21 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
           resolvedMentions,
           skillContexts: directives.skillContexts,
           goalMode: directives.goalMode,
+          projectRoot: run.projectRoot || activeProjectRoot,
+          runtimeMode,
+          interactionMode,
+          sessionGrants: sessionPermissionGrants,
+          scopeKey: run.conversationId || runId,
+          onPermissionRequest: run.conversationId ? createDirectPermissionHandler(run.conversationId) : null,
           model,
           store,
           orchestrator,
           timeoutMs: currentSettings.planningTimeoutSec * 1000,
           onRegisterLive: live => (turnHandle ? turnHandle.registerLiveSession(live) : () => {}),
           onProgress: evt => {
+            if (evt && ['tool', 'permission'].includes(evt.kind)) {
+              directWorkLogEvents.push({ ...evt, ts: Date.now() });
+            }
             if (run.conversationId) emitConversationStream(run.conversationId, evt, runId);
           },
         });
@@ -1269,6 +1503,11 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
               kind: isSteerCheckpoint ? 'steer_applied_reply' : 'followup_reply',
               addedTaskCount: result.addedTasks.length,
               goalMode: directives.goalMode,
+              runtimeMode,
+              interactionMode,
+              ...(directWorkLogEvents.length
+                ? { workLogEvents: directWorkLogEvents, startedAtMs: turnStartedAtMs, endedAtMs: Date.now() }
+                : {}),
             },
           });
         }
@@ -1333,11 +1572,19 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       if (previous) return previous;
 
       const historyMessages = store.listMessages(conversation);
+      const { runtimeMode, interactionMode } = resolveEffectiveConversationModes(conversation, extra);
+      const { contextText, cleanAttachments, cleanFileRefs } = await buildTurnAttachmentAndFileContext(extra);
       store.upsertConversation({
         id: conversation,
         title: goal.trim().slice(0, 120) || '新对话',
         projectRoot: activeProjectRoot,
       });
+      if (extra?.runtimeMode !== undefined || extra?.interactionMode !== undefined) {
+        store.setConversationModes(conversation, {
+          ...(extra?.runtimeMode !== undefined ? { runtimeMode: extra.runtimeMode } : {}),
+          ...(extra?.interactionMode !== undefined ? { interactionMode: extra.interactionMode } : {}),
+        });
+      }
       const userMsg = store.addMessage({
         conversationId: conversation,
         runId: null,
@@ -1348,6 +1595,10 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
           kind: 'direct_user',
           skills: directives.skillIds,
           goalMode: directives.goalMode,
+          runtimeMode,
+          interactionMode,
+          ...(cleanAttachments.length ? { attachments: cleanAttachments } : {}),
+          ...(cleanFileRefs.length ? { fileReferences: cleanFileRefs } : {}),
           ...(executionMode === 'agy_codex_accept' ? { workflowMode: 'agy_codex_accept' } : {}),
         },
       });
@@ -1355,6 +1606,8 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       let emittedRunId = null;
       let outcomeState = 'succeeded';
       let errorMessage = null;
+      const directWorkLogEvents = [];
+      const turnStartedAtMs = Date.now();
       const turnHandle = turnQueue.beginTurn({
         conversationId: conversation,
         runId: null,
@@ -1366,7 +1619,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       try {
         if (executionMode === 'agy_codex_accept') {
           const started = await orchestrator.startAgyCodexWorkflow({
-            goal: directives.text || goal.trim(),
+            goal: `${directives.text || goal.trim()}${contextText}`,
             conversationId: conversation,
             projectRoot: activeProjectRoot,
             request,
@@ -1393,8 +1646,9 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
 
         const model = await settings.resolve();
         const { handleUserTurn } = await import('./runtime/supervisor.mjs');
+        const effectiveGoal = contextText ? `${directives.text}${contextText}` : directives.text;
         const outcome = await handleUserTurn({
-          goal: directives.text,
+          goal: effectiveGoal,
           teamIds: team,
           model,
           roles,
@@ -1404,9 +1658,20 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
           skillContexts: directives.skillContexts,
           goalMode: directives.goalMode,
           acpCommand: directives.acpCommand,
+          projectRoot: activeProjectRoot,
+          runtimeMode,
+          interactionMode,
+          sessionGrants: sessionPermissionGrants,
+          scopeKey: conversation,
+          onPermissionRequest: createDirectPermissionHandler(conversation),
           timeoutMs: currentSettings.planningTimeoutSec * 1000,
           onRegisterLive: live => turnHandle.registerLiveSession(live),
-          onProgress: evt => emitConversationStream(conversation, evt, emittedRunId),
+          onProgress: evt => {
+            if (evt && ['tool', 'permission'].includes(evt.kind)) {
+              directWorkLogEvents.push({ ...evt, ts: Date.now() });
+            }
+            emitConversationStream(conversation, evt, emittedRunId);
+          },
         });
 
         if (outcome.mode === 'direct') {
@@ -1418,7 +1683,12 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
             content: outcome.reply,
             metadata: {
               kind: 'direct_reply',
+              runtimeMode,
+              interactionMode,
               ...(outcome.sessionId ? { sessionId: outcome.sessionId } : {}),
+              ...(directWorkLogEvents.length
+                ? { workLogEvents: directWorkLogEvents, startedAtMs: turnStartedAtMs, endedAtMs: Date.now() }
+                : {}),
             },
           });
           return {
@@ -1433,8 +1703,10 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
         const skillInstructions = directives.skillContexts.map(
           s => `[Skill: ${s.name}]\n${s.instructions.slice(0, 1500)}`,
         );
-        const enrichedPlan = skillInstructions.length
-          ? outcome.plan.map(t => ({ ...t, instructions: [...(t.instructions || []), ...skillInstructions] }))
+        const contextInstructions = contextText ? [contextText.trim()] : [];
+        const extraInstructions = [...skillInstructions, ...contextInstructions];
+        const enrichedPlan = extraInstructions.length
+          ? outcome.plan.map(t => ({ ...t, instructions: [...(t.instructions || []), ...extraInstructions] }))
           : outcome.plan;
 
         const recorded = store.record(goal, enrichedPlan, request, {
@@ -1540,9 +1812,36 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     handle('tasks:merge', (runId, targetBranch) =>
       orchestrator.requestMerge(runId, { targetBranch: typeof targetBranch === 'string' ? targetBranch : undefined })
     );
-    handle('approval:resolve', (approvalId, decision, actionDigest) =>
-      orchestrator.resolveApproval(approvalId, decision, actionDigest)
-    );
+    handle('approval:resolve', (approvalId, decision, actionDigest) => {
+      const directEntry = pendingDirectApprovals.get(approvalId);
+      if (directEntry) {
+        if (directEntry.approval.actionDigest !== actionDigest) {
+          const err = new Error('Approval actionDigest mismatch: operation parameters changed');
+          err.code = 'APPROVAL_DIGEST_MISMATCH';
+          throw err;
+        }
+        const { storedDecision, rawDecision, grantSession } = normalizeApprovalDecision(decision);
+        pendingDirectApprovals.delete(approvalId);
+        if (grantSession && directEntry.approval.conversationId && directEntry.approval.payload?.toolKey) {
+          sessionPermissionGrants.grant(directEntry.approval.conversationId, directEntry.approval.payload.toolKey);
+        }
+        emitRuntimeEvent({
+          schemaVersion: 1,
+          eventId: randomUUID(),
+          type: 'direct.approval_resolved',
+          conversationId: directEntry.approval.conversationId,
+          payload: { approvalId, decision: storedDecision, rawDecision, grantSession },
+          timestamp: new Date().toISOString(),
+        });
+        directEntry.resolve(rawDecision);
+        return {
+          approval: { ...directEntry.approval, decision: storedDecision, rawDecision, grantSession },
+          executed: storedDecision === 'approved',
+          direct: true,
+        };
+      }
+      return orchestrator.resolveApproval(approvalId, decision, actionDigest);
+    });
     handle('delivery:ensure', (runId, opts = {}) => store.ensureDeliveryForRun(runId, opts || {}));
     handle('delivery:accept', payload => orchestrator.acceptDelivery(payload || {}));
     handle('delivery:request_changes', payload => orchestrator.requestDeliveryChanges(payload || {}));
@@ -1596,6 +1895,10 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       }
       antigravityAuthManager.cancelAll();
       antigravityInstaller.cancel();
+      for (const [, entry] of pendingDirectApprovals.entries()) {
+        try { entry.resolve('cancel'); } catch {}
+      }
+      pendingDirectApprovals.clear();
       shutdownAllWorkers();
       pluginRegistry.shutdownAll();
       turnQueue.destroy();
