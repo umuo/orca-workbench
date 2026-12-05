@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, protocol, screen, shell } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain, Menu, Notification, protocol, screen, shell } from 'electron';
 import { existsSync, realpathSync, statSync, watch } from 'node:fs';
 import { mkdir, readFile, writeFile, rename } from 'node:fs/promises';
 import os from 'node:os';
@@ -26,6 +26,13 @@ import {
   inspectRepository,
   getWorkingTreeChanges,
   getWorkingTreeFileDiff,
+  stageWorkingTreeFiles,
+  unstageWorkingTreeFiles,
+  discardWorkingTreeFile,
+  commitWorkingTree,
+  switchOrCreateGitBranch,
+  pushCurrentBranchExplicit,
+  buildFallbackCommitMessage,
   listProjectTree,
   readSafeProjectFile,
   searchProjectFiles,
@@ -34,6 +41,7 @@ import {
   createLocalProject,
   cloneRemoteRepository,
 } from './runtime/workspace.mjs';
+import { createNotificationCoordinator } from './runtime/notifications.mjs';
 import { runWorkspaceTests } from './runtime/test-runner.mjs';
 import { extractMentionsFromText, resolveMentions, ROLE_CAPABILITIES, ROLE_IMPORT_MAX_BYTES, parseRoleExport } from './runtime/roles.mjs';
 import { discoverSkills, loadSkillBody } from './runtime/skills.mjs';
@@ -198,6 +206,12 @@ function installNativeMenu() {
     {
       label: '视图',
       submenu: [
+        {
+          label: '命令面板与全局搜索…',
+          accelerator: 'CmdOrCtrl+K',
+          click: () => sendMenuCommand('open-command-palette'),
+        },
+        { type: 'separator' },
         {
           label: '切换左侧栏',
           accelerator: 'CmdOrCtrl+B',
@@ -427,6 +441,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
         : undefined;
       orchestrator.taskTimeoutMs = next.taskTimeoutSec * 1000;
       orchestrator.cancelGraceMs = next.cancelGraceSec * 1000;
+      notificationCoordinator?.syncDockBadgeNow();
     }
 
     const activeDirectConversations = new Set();
@@ -461,6 +476,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       if (mainWin && !mainWin.isDestroyed()) {
         mainWin.webContents.send('runtime:event', evt);
       }
+      try { notificationCoordinator?.handleRuntimeEvent(evt); } catch {}
     }
     store.subscribe(emitRuntimeEvent);
 
@@ -515,6 +531,41 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     });
 
     const pendingDirectApprovals = new Map();
+    const notificationCoordinator = createNotificationCoordinator({
+      isWindowFocused: () => Boolean(mainWin && !mainWin.isDestroyed() && mainWin.isFocused() && !mainWin.isMinimized()),
+      isNotificationSupported: () => Notification.isSupported(),
+      isSuppressed: () => isE2E,
+      showNotification: ({ title, body, onClick }) => {
+        const n = new Notification({ title, body, silent: false });
+        n.on('click', () => {
+          if (mainWin && !mainWin.isDestroyed()) present(mainWin);
+          onClick?.();
+        });
+        n.show();
+      },
+      setDockBadge: text => {
+        if (process.platform === 'darwin' && app.dock?.setBadge) {
+          try { app.dock.setBadge(text); } catch {}
+        }
+      },
+      getSettings: () => currentSettings,
+      getAttentionCount: () => store.countPendingAttention() + pendingDirectApprovals.size,
+      getRunContext: runId => {
+        try {
+          const r = store.getRun(runId);
+          return { goal: r.goal, conversationId: r.conversationId };
+        } catch {
+          return {};
+        }
+      },
+      onNavigate: target => {
+        if (mainWin && !mainWin.isDestroyed()) {
+          present(mainWin);
+          mainWin.webContents.send('notification:navigate', target);
+        }
+      },
+    });
+    notificationCoordinator.syncDockBadgeNow();
     function clearPendingDirectApprovalsForConversation(conversationId) {
       if (!conversationId) return;
       for (const [approvalId, entry] of pendingDirectApprovals.entries()) {
@@ -1440,13 +1491,64 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       return clean;
     }
 
+    function emitWorkspaceChanged() {
+      if (mainWin && !mainWin.isDestroyed()) {
+        mainWin.webContents.send('workspace:changed', { projectRoot: activeProjectRoot });
+      }
+    }
+
+    handle('notifications:state', () => notificationCoordinator.getState());
+    handle('search:workspace', ({ query = '', projectRoot = null, limit = 30 } = {}) => {
+      const scopeRoot = projectRoot === undefined ? activeProjectRoot : projectRoot;
+      return store.searchWorkspaceContent(query, { projectRoot: scopeRoot, limit });
+    });
+    handle('templates:list', () => store.listTaskTemplates());
+    handle('templates:save', template => store.saveTaskTemplate(template));
+    handle('templates:delete', templateId => store.deleteTaskTemplate(templateId));
     handle('project:inspect', () => inspectRepository(activeProjectRoot));
     handle('project:changes', () => getWorkingTreeChanges(activeProjectRoot));
-    handle('project:file_diff', filePath => {
+    handle('project:file_diff', (filePath, opts = {}) => {
       if (typeof filePath !== 'string' || !filePath.trim() || filePath.length > 512) {
         throw new Error('Invalid file path');
       }
-      return getWorkingTreeFileDiff(activeProjectRoot, filePath);
+      return getWorkingTreeFileDiff(activeProjectRoot, filePath, opts && typeof opts === 'object' ? opts : {});
+    });
+    handle('project:stage', async paths => {
+      const res = await stageWorkingTreeFiles(activeProjectRoot, paths);
+      emitWorkspaceChanged();
+      return res;
+    });
+    handle('project:unstage', async paths => {
+      const res = await unstageWorkingTreeFiles(activeProjectRoot, paths);
+      emitWorkspaceChanged();
+      return res;
+    });
+    handle('project:discard', async filePath => {
+      if (typeof filePath !== 'string' || !filePath.trim() || filePath.length > 512) {
+        throw new Error('Invalid file path');
+      }
+      const res = await discardWorkingTreeFile(activeProjectRoot, filePath);
+      emitWorkspaceChanged();
+      return res;
+    });
+    handle('project:commit', async message => {
+      const res = await commitWorkingTree(activeProjectRoot, message);
+      emitWorkspaceChanged();
+      return res;
+    });
+    handle('project:switch_branch', async (payload = {}) => {
+      const res = await switchOrCreateGitBranch(activeProjectRoot, payload && typeof payload === 'object' ? payload : {});
+      emitWorkspaceChanged();
+      return res;
+    });
+    handle('project:push_explicit', async (payload = {}) => {
+      const res = await pushCurrentBranchExplicit(activeProjectRoot, payload && typeof payload === 'object' ? payload : {});
+      emitWorkspaceChanged();
+      return res;
+    });
+    handle('project:generate_commit_msg', async (opts = {}) => {
+      const fallback = await buildFallbackCommitMessage(activeProjectRoot, opts && typeof opts === 'object' ? opts : {});
+      return { message: fallback || 'Update project files' };
     });
     handle('workspace:run_tests', async ({ runId = null, taskId = null, command = null } = {}) => {
       let cwd = activeProjectRoot;
@@ -2581,6 +2683,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       shutdownAllWorkers();
       shutdownMastraWorker();
       pluginRegistry.shutdownAll();
+      notificationCoordinator.dispose();
       turnQueue.destroy();
       logger.info('app', 'Orca shutting down cleanly');
       try { store.db.close(); } catch {}

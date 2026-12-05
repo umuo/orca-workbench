@@ -266,38 +266,101 @@ export function resolveSafeWorkspacePath(workspaceRoot, relativeOrAbsPath) {
 export async function getWorkingTreeChanges(projectRoot) {
   const repo = await inspectRepository(projectRoot);
   if (!repo.isGit) {
-    return { isGit: false, branch: null, files: [], totalAdditions: 0, totalDeletions: 0 };
+    return {
+      isGit: false,
+      branch: null,
+      files: [],
+      totalAdditions: 0,
+      totalDeletions: 0,
+      stagedCount: 0,
+      unstagedCount: 0,
+      hasRemote: false,
+      remoteName: null,
+      ahead: 0,
+      behind: 0,
+      branches: [],
+    };
   }
 
-  const { stdout: statusOut } = await git(repo.rootPath, ['status', '--porcelain=v1', '-uall'], { raw: true });
+  const [statusRes, remotesRes, branchesRes, aheadBehindRes] = await Promise.all([
+    git(repo.rootPath, ['status', '--porcelain=v1', '-uall'], { raw: true }),
+    git(repo.rootPath, ['remote']).catch(() => ({ stdout: '' })),
+    git(repo.rootPath, ['for-each-ref', '--format=%(refname:short)', 'refs/heads']).catch(() => ({ stdout: '' })),
+    git(repo.rootPath, ['rev-list', '--left-right', '--count', '@{u}...HEAD']).catch(() => ({ stdout: '' })),
+  ]);
+
+  const remotes = remotesRes.stdout ? remotesRes.stdout.split('\n').map(s => s.trim()).filter(Boolean) : [];
+  const hasRemote = remotes.length > 0;
+  const remoteName = remotes.includes('origin') ? 'origin' : (remotes[0] || null);
+  const branches = branchesRes.stdout ? branchesRes.stdout.split('\n').map(s => s.trim()).filter(Boolean) : [];
+  if (repo.branch && repo.branch !== 'HEAD' && !branches.includes(repo.branch)) {
+    branches.unshift(repo.branch);
+  }
+  let ahead = 0;
+  let behind = 0;
+  if (aheadBehindRes.stdout) {
+    const parts = aheadBehindRes.stdout.trim().split(/\s+/);
+    if (parts.length >= 2) {
+      behind = Number(parts[0]) || 0;
+      ahead = Number(parts[1]) || 0;
+    }
+  }
+
+  const statusOut = statusRes.stdout;
   if (!statusOut.trim()) {
-    return { isGit: true, branch: repo.branch, files: [], totalAdditions: 0, totalDeletions: 0 };
+    return {
+      isGit: true,
+      branch: repo.branch,
+      files: [],
+      totalAdditions: 0,
+      totalDeletions: 0,
+      stagedCount: 0,
+      unstagedCount: 0,
+      hasRemote,
+      remoteName,
+      ahead,
+      behind,
+      branches,
+    };
   }
 
   const statsMap = new Map();
-  const parseNumstat = out => {
+  const stagedStatsMap = new Map();
+  const unstagedStatsMap = new Map();
+  const parseNumstat = (out, targetMap) => {
     for (const line of out.split('\n').filter(Boolean)) {
       const [add, del, ...rest] = line.split('\t');
       const file = rest.join('\t');
       if (!file) continue;
+      const aNum = add === '-' ? 0 : Number(add) || 0;
+      const dNum = del === '-' ? 0 : Number(del) || 0;
       const prev = statsMap.get(file) || { additions: 0, deletions: 0 };
-      prev.additions += add === '-' ? 0 : Number(add) || 0;
-      prev.deletions += del === '-' ? 0 : Number(del) || 0;
+      prev.additions += aNum;
+      prev.deletions += dNum;
       statsMap.set(file, prev);
+      if (targetMap) {
+        targetMap.set(file, { additions: aNum, deletions: dNum });
+      }
     }
   };
 
-  const unstaged = await git(repo.rootPath, ['diff', '--numstat']).catch(() => ({ stdout: '' }));
-  const staged = await git(repo.rootPath, ['diff', '--cached', '--numstat']).catch(() => ({ stdout: '' }));
-  parseNumstat(unstaged.stdout);
-  parseNumstat(staged.stdout);
+  const [unstagedRes, stagedRes] = await Promise.all([
+    git(repo.rootPath, ['diff', '--numstat']).catch(() => ({ stdout: '' })),
+    git(repo.rootPath, ['diff', '--cached', '--numstat']).catch(() => ({ stdout: '' })),
+  ]);
+  parseNumstat(unstagedRes.stdout, unstagedStatsMap);
+  parseNumstat(stagedRes.stdout, stagedStatsMap);
 
   const files = [];
   let totalAdditions = 0;
   let totalDeletions = 0;
+  let stagedCount = 0;
+  let unstagedCount = 0;
 
   for (const rawLine of statusOut.split('\n').filter(Boolean)) {
     const code = rawLine.slice(0, 2);
+    const indexStatus = code[0] || ' ';
+    const worktreeStatus = code[1] || ' ';
     let filePath = rawLine.slice(3).trim();
     if (filePath.includes(' -> ')) filePath = filePath.split(' -> ').pop().trim();
     if (filePath.startsWith('"') && filePath.endsWith('"')) filePath = filePath.slice(1, -1);
@@ -308,10 +371,30 @@ export async function getWorkingTreeChanges(projectRoot) {
     else if (code.includes('D')) status = 'D';
     else if (code.includes('R')) status = 'R';
 
+    const staged = indexStatus !== ' ' && indexStatus !== '?';
+    const unstaged = worktreeStatus !== ' ' || code === '??';
+    if (staged) stagedCount += 1;
+    if (unstaged) unstagedCount += 1;
+
     const st = statsMap.get(filePath) || { additions: 0, deletions: 0 };
+    const stagedStat = stagedStatsMap.get(filePath) || { additions: 0, deletions: 0 };
+    const unstagedStat = unstagedStatsMap.get(filePath) || { additions: 0, deletions: 0 };
     totalAdditions += st.additions;
     totalDeletions += st.deletions;
-    files.push({ path: filePath, status, additions: st.additions, deletions: st.deletions });
+    files.push({
+      path: filePath,
+      status,
+      indexStatus,
+      worktreeStatus,
+      staged,
+      unstaged,
+      additions: st.additions,
+      deletions: st.deletions,
+      stagedAdditions: stagedStat.additions,
+      stagedDeletions: stagedStat.deletions,
+      unstagedAdditions: unstagedStat.additions,
+      unstagedDeletions: unstagedStat.deletions,
+    });
   }
 
   return {
@@ -320,21 +403,34 @@ export async function getWorkingTreeChanges(projectRoot) {
     files,
     totalAdditions,
     totalDeletions,
+    stagedCount,
+    unstagedCount,
+    hasRemote,
+    remoteName,
+    ahead,
+    behind,
+    branches,
   };
 }
 
 /**
  * Read a single file's unified diff from the Git working tree (or new untracked file preview).
  */
-export async function getWorkingTreeFileDiff(projectRoot, filePath) {
+export async function getWorkingTreeFileDiff(projectRoot, filePath, options = {}) {
   const repo = await inspectRepository(projectRoot);
   if (!repo.isGit) return { path: filePath, diff: '' };
   const safeAbs = assertPathWithinRoot(repo.rootPath, filePath);
   const relPath = path.relative(repo.rootPath, safeAbs);
+  const scope = options?.scope === 'staged' || options?.scope === 'unstaged' ? options.scope : 'all';
 
-  // Try tracked diff against HEAD first (covers both staged + unstaged changes).
   let diff = '';
-  if (repo.headCommit) {
+  if (scope === 'staged') {
+    const res = await git(repo.rootPath, ['diff', '--cached', '--', relPath]).catch(() => ({ stdout: '' }));
+    diff = res.stdout;
+  } else if (scope === 'unstaged') {
+    const res = await git(repo.rootPath, ['diff', '--', relPath]).catch(() => ({ stdout: '' }));
+    diff = res.stdout;
+  } else if (repo.headCommit) {
     const res = await git(repo.rootPath, ['diff', 'HEAD', '--', relPath]).catch(() => ({ stdout: '' }));
     diff = res.stdout;
   } else {
@@ -342,21 +438,237 @@ export async function getWorkingTreeFileDiff(projectRoot, filePath) {
     diff = res.stdout;
   }
 
-  if (!diff) {
-    // Untracked file: generate unified diff via git diff --no-index or synthetic preview.
-    try {
-      await execFileAsync('git', ['diff', '--no-index', '--', '/dev/null', relPath], {
-        cwd: repo.rootPath,
-        maxBuffer: 2 * 1024 * 1024,
-      });
-    } catch (err) {
-      if (typeof err?.stdout === 'string' && err.stdout.trim()) {
-        diff = err.stdout.trim();
+  if (!diff && scope !== 'staged') {
+    // Only use --no-index when relPath is genuinely untracked (not already staged/tracked).
+    const untrackedCheck = await git(repo.rootPath, ['ls-files', '--others', '--exclude-standard', '--', relPath]).catch(() => ({ stdout: '' }));
+    if (untrackedCheck.stdout.trim()) {
+      try {
+        await execFileAsync('git', ['diff', '--no-index', '--', '/dev/null', relPath], {
+          cwd: repo.rootPath,
+          maxBuffer: 2 * 1024 * 1024,
+        });
+      } catch (err) {
+        if (typeof err?.stdout === 'string' && err.stdout.trim()) {
+          diff = err.stdout.trim();
+        }
       }
     }
   }
 
-  return { path: relPath, diff: diff.slice(0, 60000) };
+  return { path: relPath, scope, diff: diff.slice(0, 60000) };
+}
+
+function normalizeSafeRelPaths(rootPath, filePaths) {
+  if (!Array.isArray(filePaths) || filePaths.length === 0) return null;
+  const out = [];
+  for (const fp of filePaths) {
+    if (typeof fp !== 'string' || !fp.trim()) continue;
+    const safeAbs = assertPathWithinRoot(rootPath, fp.trim());
+    const rel = path.relative(rootPath, safeAbs);
+    if (rel) out.push(rel);
+  }
+  return out.length ? out : null;
+}
+
+function resolveBatchPathsInput(rootPath, input) {
+  if (input && typeof input === 'object' && !Array.isArray(input)) {
+    if (input.all === true) return { mode: 'all', relPaths: null };
+    if (Array.isArray(input.paths)) {
+      if (input.paths.length === 0) return { mode: 'noop', relPaths: null };
+      const relPaths = normalizeSafeRelPaths(rootPath, input.paths);
+      return relPaths ? { mode: 'paths', relPaths } : { mode: 'noop', relPaths: null };
+    }
+    return { mode: 'noop', relPaths: null };
+  }
+  if (Array.isArray(input)) {
+    if (input.length === 0) return { mode: 'noop', relPaths: null };
+    const relPaths = normalizeSafeRelPaths(rootPath, input);
+    return relPaths ? { mode: 'paths', relPaths } : { mode: 'noop', relPaths: null };
+  }
+  return { mode: 'all', relPaths: null };
+}
+
+export async function stageWorkingTreeFiles(projectRoot, input = null) {
+  const repo = await inspectRepository(projectRoot);
+  if (!repo.isGit) throw new Error('NOT_A_GIT_REPOSITORY');
+  const resolved = resolveBatchPathsInput(repo.rootPath, input);
+  if (resolved.mode === 'noop') {
+    return getWorkingTreeChanges(repo.rootPath);
+  }
+  if (resolved.mode === 'paths') {
+    await git(repo.rootPath, ['add', '--', ...resolved.relPaths]);
+  } else {
+    await git(repo.rootPath, ['add', '-A']);
+  }
+  return getWorkingTreeChanges(repo.rootPath);
+}
+
+export async function unstageWorkingTreeFiles(projectRoot, input = null) {
+  const repo = await inspectRepository(projectRoot);
+  if (!repo.isGit) throw new Error('NOT_A_GIT_REPOSITORY');
+  const resolved = resolveBatchPathsInput(repo.rootPath, input);
+  if (resolved.mode === 'noop') {
+    return getWorkingTreeChanges(repo.rootPath);
+  }
+  if (repo.headCommit) {
+    if (resolved.mode === 'paths') {
+      await git(repo.rootPath, ['reset', 'HEAD', '--', ...resolved.relPaths]);
+    } else {
+      await git(repo.rootPath, ['reset', 'HEAD']);
+    }
+  } else if (resolved.mode === 'paths') {
+    await git(repo.rootPath, ['rm', '-r', '--cached', '--ignore-unmatch', '--', ...resolved.relPaths]);
+  } else {
+    await git(repo.rootPath, ['rm', '-r', '--cached', '--ignore-unmatch', '.']);
+  }
+  return getWorkingTreeChanges(repo.rootPath);
+}
+
+export async function discardWorkingTreeFile(projectRoot, filePath) {
+  const repo = await inspectRepository(projectRoot);
+  if (!repo.isGit) throw new Error('NOT_A_GIT_REPOSITORY');
+  const safeAbs = assertPathWithinRoot(repo.rootPath, filePath);
+  const relPath = path.relative(repo.rootPath, safeAbs);
+  if (!relPath) throw new Error('INVALID_FILE_PATH');
+
+  const { stdout: statusOut } = await git(repo.rootPath, ['status', '--porcelain=v1', '--', relPath], { raw: true });
+  const line = statusOut.split('\n').find(Boolean) || '';
+  const code = line.slice(0, 2);
+
+  if (code === '??') {
+    await rm(safeAbs, { recursive: true, force: true });
+  } else {
+    let existsInHead = false;
+    if (repo.headCommit) {
+      try {
+        await git(repo.rootPath, ['cat-file', '-e', `HEAD:${relPath}`]);
+        existsInHead = true;
+      } catch {}
+    }
+    if (existsInHead) {
+      await git(repo.rootPath, ['checkout', 'HEAD', '--', relPath]);
+    } else {
+      await git(repo.rootPath, ['rm', '-f', '--ignore-unmatch', '--', relPath]);
+      await rm(safeAbs, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+  invalidateProjectFileCache(repo.rootPath);
+  return getWorkingTreeChanges(repo.rootPath);
+}
+
+export async function commitWorkingTree(projectRoot, input) {
+  const repo = await inspectRepository(projectRoot);
+  if (!repo.isGit) throw new Error('NOT_A_GIT_REPOSITORY');
+  const rawMessage = (input && typeof input === 'object') ? input.message : input;
+  const stageAllIfEmpty = Boolean(input && typeof input === 'object' && input.stageAllIfEmpty);
+  const cleanMsg = String(rawMessage ?? '').replace(/\x00/g, '').trim().slice(0, 2000);
+  if (!cleanMsg) throw new Error('请输入提交说明（Commit Message）');
+
+  let { stdout: stagedFiles } = await git(repo.rootPath, ['diff', '--cached', '--name-only']);
+  if (!stagedFiles.trim() && stageAllIfEmpty) {
+    await git(repo.rootPath, ['add', '-A']);
+    ({ stdout: stagedFiles } = await git(repo.rootPath, ['diff', '--cached', '--name-only']));
+  }
+  if (!stagedFiles.trim()) {
+    throw new Error('暂存区为空，请先暂存至少一个改动文件再提交');
+  }
+
+  const authorArgs = [];
+  const hasName = await git(repo.rootPath, ['config', 'user.name']).then(r => Boolean(r.stdout)).catch(() => false);
+  const hasEmail = await git(repo.rootPath, ['config', 'user.email']).then(r => Boolean(r.stdout)).catch(() => false);
+  if (!hasName) authorArgs.push('-c', 'user.name=Orca User');
+  if (!hasEmail) authorArgs.push('-c', 'user.email=orca@local');
+
+  await git(repo.rootPath, [...authorArgs, 'commit', '-m', cleanMsg]);
+  const { stdout: commitSha } = await git(repo.rootPath, ['rev-parse', 'HEAD']);
+  const changes = await getWorkingTreeChanges(repo.rootPath);
+  return {
+    ok: true,
+    commitSha,
+    branch: changes.branch || repo.branch,
+    message: cleanMsg,
+    changes,
+  };
+}
+
+export async function switchOrCreateGitBranch(projectRoot, { branch, create = false } = {}) {
+  const repo = await inspectRepository(projectRoot);
+  if (!repo.isGit) throw new Error('NOT_A_GIT_REPOSITORY');
+  const cleanBranch = String(branch ?? '').trim();
+  if (!cleanBranch || cleanBranch.length > 120) throw new Error('无效的分支名称');
+  await git(repo.rootPath, ['check-ref-format', '--branch', cleanBranch]);
+  if (create) {
+    await git(repo.rootPath, ['checkout', '-b', cleanBranch]);
+  } else {
+    await git(repo.rootPath, ['checkout', cleanBranch]);
+  }
+  invalidateProjectFileCache(repo.rootPath);
+  return {
+    ok: true,
+    branch: cleanBranch,
+    changes: await getWorkingTreeChanges(repo.rootPath),
+    repo: await inspectRepository(repo.rootPath),
+  };
+}
+
+export async function pushCurrentBranchExplicit(projectRoot, { remote = null } = {}) {
+  const repo = await inspectRepository(projectRoot);
+  if (!repo.isGit) throw new Error('NOT_A_GIT_REPOSITORY');
+  if (!repo.branch || repo.branch === 'HEAD') {
+    throw new Error('当前处于游离 HEAD 状态，请先切换到具体分支后再推送');
+  }
+  const { stdout: remoteOut } = await git(repo.rootPath, ['remote']);
+  const remotes = remoteOut ? remoteOut.split('\n').map(s => s.trim()).filter(Boolean) : [];
+  if (!remotes.length) {
+    throw new Error('当前仓库尚未配置远端（git remote）');
+  }
+  const targetRemote = (remote && remotes.includes(remote))
+    ? remote
+    : (remotes.includes('origin') ? 'origin' : remotes[0]);
+
+  const hasUpstream = await git(repo.rootPath, ['rev-parse', '--abbrev-ref', '@{u}']).then(() => true).catch(() => false);
+  const pushArgs = hasUpstream
+    ? ['push']
+    : ['push', '-u', targetRemote, repo.branch];
+  const { stdout, stderr } = await git(repo.rootPath, pushArgs);
+  return {
+    ok: true,
+    remote: targetRemote,
+    branch: repo.branch,
+    output: [stdout, stderr].filter(Boolean).join('\n').trim(),
+    changes: await getWorkingTreeChanges(repo.rootPath),
+  };
+}
+
+export async function buildFallbackCommitMessage(projectRoot, { onlyStaged = false } = {}) {
+  const repo = await inspectRepository(projectRoot);
+  if (!repo.isGit) return '';
+  let { stdout } = await git(repo.rootPath, ['diff', '--cached', '--name-status']).catch(() => ({ stdout: '' }));
+  if (!stdout.trim() && !onlyStaged) {
+    const { stdout: statusOut } = await git(repo.rootPath, ['status', '--porcelain=v1'], { raw: true }).catch(() => ({ stdout: '' }));
+    stdout = statusOut;
+  }
+  if (!stdout.trim()) return '';
+  const lines = stdout.split('\n').map(l => l.trim()).filter(Boolean);
+  if (!lines.length) return '';
+
+  const names = [];
+  const actions = new Set();
+  for (const line of lines) {
+    const parts = line.split(/\s+/);
+    const code = parts[0] || 'M';
+    const rawFile = parts.slice(1).join(' ').split(' -> ').pop() || '';
+    const base = path.basename(rawFile.replace(/^"|"$/g, ''));
+    if (base) names.push(base);
+    if (code.includes('A') || code.includes('?')) actions.add('Add');
+    else if (code.includes('D')) actions.add('Remove');
+    else actions.add('Update');
+  }
+
+  const verb = actions.size === 1 ? [...actions][0] : 'Update';
+  const preview = names.slice(0, 3).join(', ');
+  const suffix = names.length > 3 ? ` (+${names.length - 3} files)` : '';
+  return `${verb} ${preview || 'workspace changes'}${suffix}`.slice(0, 120);
 }
 
 const IGNORED_TREE_NAMES = new Set([

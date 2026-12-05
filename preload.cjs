@@ -67,7 +67,14 @@ contextBridge.exposeInMainWorld('desktop', {
   },
   inspectProject: () => ipcRenderer.invoke('project:inspect'),
   projectChanges: () => ipcRenderer.invoke('project:changes'),
-  projectFileDiff: filePath => ipcRenderer.invoke('project:file_diff', filePath),
+  projectFileDiff: (filePath, opts) => ipcRenderer.invoke('project:file_diff', filePath, opts),
+  stageProjectFiles: paths => ipcRenderer.invoke('project:stage', paths),
+  unstageProjectFiles: paths => ipcRenderer.invoke('project:unstage', paths),
+  discardProjectFile: filePath => ipcRenderer.invoke('project:discard', filePath),
+  commitProjectChanges: message => ipcRenderer.invoke('project:commit', message),
+  switchProjectBranch: payload => ipcRenderer.invoke('project:switch_branch', payload),
+  pushProjectBranch: payload => ipcRenderer.invoke('project:push_explicit', payload),
+  generateCommitMessage: opts => ipcRenderer.invoke('project:generate_commit_msg', opts),
   projectTree: relDir => ipcRenderer.invoke('project:tree', relDir),
   projectReadFile: relPath => ipcRenderer.invoke('project:read_file', relPath),
   searchProjectFiles: query => ipcRenderer.invoke('project:search_files', query),
@@ -166,7 +173,20 @@ contextBridge.exposeInMainWorld('desktop', {
   replayEvents: (runId, afterSeq, limit) =>
     ipcRenderer.invoke('events:replay', runId, afterSeq, limit),
 
-  // Real-time event stream push from main process
+  // Global Command Palette Search & Task Templates (Stages 3 & 4)
+  searchWorkspace: payload => ipcRenderer.invoke('search:workspace', payload),
+  listTaskTemplates: () => ipcRenderer.invoke('templates:list'),
+  saveTaskTemplate: template => ipcRenderer.invoke('templates:save', template),
+  deleteTaskTemplate: templateId => ipcRenderer.invoke('templates:delete', templateId),
+
+  // Notifications & Real-time event stream push from main process
+  getNotificationState: () => ipcRenderer.invoke('notifications:state'),
+  onNotificationNavigate: callback => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('notification:navigate', listener);
+    return () => ipcRenderer.removeListener('notification:navigate', listener);
+  },
   onRuntimeEvent: callback => {
     if (typeof callback !== 'function') return () => {};
     const listener = (_event, payload) => callback(payload);

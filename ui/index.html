@@ -17,6 +17,13 @@
   <script src="./conversation-tree.js" defer></script>
   <script src="./conversation-canvas.js" defer></script>
   <script src="../node_modules/tom-select/dist/js/tom-select.complete.min.js" defer></script>
+  <script src="../node_modules/diff2html/bundles/js/diff2html.min.js" defer></script>
+  <script src="./git-workbench.js" defer></script>
+  <script src="./project-files.js" defer></script>
+  <script src="./roles-panel.js" defer></script>
+  <script src="./settings-panel.js" defer></script>
+  <script src="./command-palette.js" defer></script>
+  <script src="./task-templates.js" defer></script>
   <script src="./app.js" defer></script>
 </head>
 <body data-view="workspace">
@@ -112,6 +119,11 @@
         <span id="run-status-pill" class="pill hidden"></span>
       </div>
       <div class="topbar-actions">
+        <button id="cmd-palette-trigger" type="button" class="cmd-palette-trigger" title="打开命令面板与全局搜索 (⌘K)" aria-label="打开命令面板与全局搜索">
+          <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="m10.4 10.4 3.2 3.2"/></svg>
+          <span>搜索 / 命令</span>
+          <kbd class="topbar-kbd">⌘K</kbd>
+        </button>
         <button id="open-canvas-btn" type="button" class="icon-btn" title="会话分支画布（脑图）" aria-label="切换会话分支画布" aria-pressed="false">
           <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="3.5" cy="8" r="1.6"/><circle cx="12.5" cy="4.2" r="1.6"/><circle cx="12.5" cy="11.8" r="1.6"/><path d="M5.1 8H8a2 2 0 0 0 2-2V4.2h.9M5.1 8H8a2 2 0 0 1 2 2v1.8h.9"/></svg>
         </button>
@@ -455,6 +467,10 @@
                 <button type="button" id="composer-duo-chip" class="meta-pill composer-duo-chip hidden" aria-expanded="false" aria-controls="duo-config-popover" title="点击修改双 Agent 协作角色、预设与验收标准">
                   <span id="composer-duo-chip-label">双 Agent · 未配置</span>
                 </button>
+                <button type="button" id="composer-templates-btn" class="meta-pill composer-templates-btn" title="打开可复用任务模板与批量派发队列" aria-label="任务模板与批量派发">
+                  <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="3" y="2.5" width="9.5" height="10.5" rx="1.6"/><path d="M5.5 6h4.5M5.5 8.8h4.5M2 5.5v7.2A1.8 1.8 0 0 0 3.8 14.5h6.7"/></svg>
+                  <span>模板 / 批量</span>
+                </button>
                 <span id="saved" class="saved-hint" role="status" aria-live="polite"></span>
               </div>
               <div class="composer-actions">
@@ -729,10 +745,32 @@
               </div>
               <label class="switch"><input id="set-confirm-quit" type="checkbox"><span></span></label>
             </div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>启用系统桌面通知</strong>
+                <span>任务完成、待人工审批或待确认交付时，发送原生系统通知并支持点击跳转定位。</span>
+              </div>
+              <label class="switch"><input id="set-desktop-notifications" type="checkbox"><span></span></label>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>仅在窗口未聚焦时通知</strong>
+                <span>应用处于前台阅读状态时不弹窗打扰，切换后台后正常推送系统提醒。</span>
+              </div>
+              <label class="switch"><input id="set-notify-unfocused" type="checkbox"><span></span></label>
+            </div>
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>显示 Dock 未处理角标</strong>
+                <span>在 Dock 图标实时汇总显示待审批、待确认交付与异常中断任务总数。</span>
+              </div>
+              <label class="switch"><input id="set-dock-badge" type="checkbox"><span></span></label>
+            </div>
           </div>
 
           <div class="setting-group">
             <div class="setting-group-label">快捷键</div>
+            <div class="setting-row compact-row"><div class="setting-info"><strong>命令面板与全局搜索</strong></div><kbd class="keycap">⌘ K</kbd></div>
             <div class="setting-row compact-row"><div class="setting-info"><strong>新建对话线程</strong></div><kbd class="keycap">⌘ N</kbd></div>
             <div class="setting-row compact-row"><div class="setting-info"><strong>提交并发送</strong></div><kbd class="keycap">⌘ ↵</kbd></div>
             <div class="setting-row compact-row"><div class="setting-info"><strong>折叠 / 展开左侧栏</strong></div><kbd class="keycap">⌘ B</kbd></div>
@@ -1297,7 +1335,14 @@
       <div id="ins-changes" class="ins-pane changes-pane">
         <div class="changes-header">
           <div class="changes-summary">
-            <span id="diff-branch" class="mono-tag">⎇ --</span>
+            <div class="branch-picker-wrap">
+              <button id="diff-branch-btn" type="button" class="diff-branch-btn" title="切换或新建 Git 分支">
+                <span id="diff-branch" class="mono-tag">⎇ --</span>
+                <span id="diff-ahead-badge" class="diff-ahead-badge hidden"></span>
+                <svg class="ico" viewBox="0 0 16 16"><path d="m4.5 6 3.5 3.5L11.5 6"/></svg>
+              </button>
+              <div id="branch-popover" class="branch-popover hidden"></div>
+            </div>
             <span id="diff-stats" class="diff-stats-inline"></span>
           </div>
           <div class="btn-row">
@@ -1326,11 +1371,36 @@
           </div>
         </div>
 
-        <!-- Unified Diff Preview -->
+        <!-- Git Commit & Explicit Push Workbench -->
+        <div id="git-commit-box" class="git-commit-box hidden">
+          <div class="diff-section-title">
+            <span>本地提交与远端交付</span>
+            <button id="git-gen-msg-btn" type="button" class="text-btn" title="根据改动文件自动生成提交说明">生成说明</button>
+          </div>
+          <textarea id="git-commit-msg" class="git-commit-msg" rows="2" placeholder="输入提交说明，如：feat: 优化任务面板与提交流程"></textarea>
+          <div class="git-commit-actions">
+            <button id="git-commit-btn" type="button" class="text-btn accent" disabled>本地提交</button>
+            <button id="git-push-btn" type="button" class="text-btn" disabled>推送远端</button>
+          </div>
+          <div id="git-push-confirm-row" class="git-push-confirm-row hidden">
+            <span id="git-push-confirm-label">确认推送至远端？</span>
+            <div class="btn-row">
+              <button id="git-push-confirm-btn" type="button" class="text-btn danger">确认推送</button>
+              <button id="git-push-cancel-btn" type="button" class="text-btn">取消</button>
+            </div>
+          </div>
+          <div id="git-action-status" class="git-action-status hidden"></div>
+        </div>
+
+        <!-- Unified / Split Diff Preview -->
         <div id="diff-viewer-box" class="diff-viewer-box hidden">
           <div class="diff-viewer-head">
             <strong id="diff-viewer-path"></strong>
             <div class="btn-row">
+              <div id="diff-mode-switch" class="diff-mode-switch hidden" role="group" aria-label="Diff 视图模式">
+                <button id="diff-mode-unified" type="button" class="text-btn active">行内</button>
+                <button id="diff-mode-split" type="button" class="text-btn">并排</button>
+              </div>
               <button id="diff-viewer-copy" type="button" class="text-btn" title="复制当前 Diff">复制</button>
               <button id="diff-viewer-close" type="button" class="text-btn" title="收起 Diff">收起</button>
             </div>
@@ -1617,6 +1687,104 @@
           <button id="proj-edit-submit" type="submit" class="btn-primary small">保存修改</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Global Command Palette & Cross-Conversation Search (Stage 3) -->
+  <div id="cmd-palette-backdrop" class="cmd-palette-backdrop hidden" aria-hidden="true">
+    <div id="cmd-palette-dialog" class="cmd-palette-dialog" role="dialog" aria-modal="true" aria-label="命令面板与全局搜索">
+      <div class="cmd-palette-head">
+        <svg class="ico cmd-search-ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="m10.4 10.4 3.2 3.2"/></svg>
+        <input id="cmd-palette-input" class="cmd-palette-input" type="search" autocomplete="off" placeholder="搜索会话、消息、子任务、产物、项目文件，或输入快捷命令…">
+        <kbd class="keycap">Esc</kbd>
+      </div>
+      <div id="cmd-palette-tabs" class="cmd-palette-tabs" role="tablist" aria-label="搜索分类">
+        <button type="button" class="cmd-tab-btn active" data-cat="all" aria-pressed="true">全部</button>
+        <button type="button" class="cmd-tab-btn" data-cat="commands" aria-pressed="false">快捷命令</button>
+        <button type="button" class="cmd-tab-btn" data-cat="messages" aria-pressed="false">对话与消息</button>
+        <button type="button" class="cmd-tab-btn" data-cat="tasks" aria-pressed="false">任务与产物</button>
+        <button type="button" class="cmd-tab-btn" data-cat="files" aria-pressed="false">项目文件</button>
+        <button type="button" class="cmd-tab-btn" data-cat="projects" aria-pressed="false">工作区</button>
+      </div>
+      <div id="cmd-palette-list" class="cmd-palette-list" role="listbox"></div>
+      <div class="cmd-palette-foot">
+        <span>↑↓ 选择</span>
+        <span>↵ 打开 / 执行</span>
+        <span>Esc 关闭</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- Reusable Task Templates & Batch Delegation Queue Modal (Stage 4) -->
+  <div id="templates-modal-backdrop" class="confirm-dialog-backdrop hidden" aria-hidden="true">
+    <div id="templates-modal-dialog" class="templates-modal-dialog" role="dialog" aria-modal="true" aria-label="任务模板与批量派发">
+      <div class="tpl-modal-head">
+        <div class="tpl-head-left">
+          <h3>任务模板与批量派发</h3>
+          <div class="tpl-tabs" role="tablist">
+            <button id="tpl-tab-templates" type="button" class="tpl-tab-btn active">任务模板</button>
+            <button id="tpl-tab-batch" type="button" class="tpl-tab-btn">
+              <span>批量派发队列</span>
+              <span id="tpl-batch-badge" class="mini-badge hidden">0</span>
+            </button>
+          </div>
+        </div>
+        <button id="tpl-modal-close" type="button" class="icon-btn" title="关闭 (Esc)" aria-label="关闭任务模板弹窗">×</button>
+      </div>
+
+      <div id="tpl-status-banner" class="tpl-status-banner hidden" role="status"></div>
+
+      <!-- Tab 1: Templates -->
+      <div id="tpl-pane-templates" class="tpl-pane">
+        <div class="tpl-split">
+          <div class="tpl-sidebar">
+            <div class="tpl-sidebar-top">
+              <input id="tpl-search-input" class="text-input" type="search" placeholder="筛选模板…">
+              <button id="tpl-new-btn" type="button" class="btn-secondary small">+ 新建模板</button>
+            </div>
+            <div id="tpl-list" class="tpl-list"></div>
+          </div>
+          <div id="tpl-detail" class="tpl-detail"></div>
+        </div>
+      </div>
+
+      <!-- Tab 2: Batch Queue -->
+      <div id="tpl-pane-batch" class="tpl-pane hidden">
+        <div class="batch-paste-box">
+          <label class="tpl-var-field">
+            <span>批量导入任务（每行一条；或用 <code>---</code> 分隔多段长任务；<code>#</code> 开头行忽略）</span>
+            <textarea id="batch-raw-input" rows="4" placeholder="1. 为 runtime/workspace.mjs 补充路径越界单元测试
+2. 优化右侧检查器 Diff 渲染性能
+3. 用 --- 可分隔包含多行背景说明的复杂任务"></textarea>
+          </label>
+          <div class="batch-controls-row">
+            <label class="tpl-check-row">
+              <input id="batch-autopilot-all" type="checkbox">
+              <span>统一开启无人值守（免审批托管，永不 push）</span>
+            </label>
+            <div class="btn-row">
+              <label class="batch-conc-label">
+                <span>并发波次</span>
+                <select id="batch-concurrency" class="setting-control">
+                  <option value="1">1</option>
+                  <option value="2" selected>2</option>
+                  <option value="3">3</option>
+                  <option value="5">5</option>
+                </select>
+              </label>
+              <button id="batch-parse-btn" type="button" class="btn-secondary small">解析加入队列</button>
+            </div>
+          </div>
+        </div>
+        <div id="batch-queue-list" class="batch-queue-list"></div>
+        <div class="tpl-batch-foot">
+          <button id="batch-clear-btn" type="button" class="ghost-btn">清空队列</button>
+          <div class="btn-row">
+            <button id="batch-open-board-btn" type="button" class="btn-secondary small">前往任务看板</button>
+            <button id="batch-start-btn" type="button" class="btn-primary small" disabled>开始批量派发 (0)</button>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 </body>

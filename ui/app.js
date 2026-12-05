@@ -13,10 +13,6 @@ let inspectedRunOverride = null; // { conversationId, runId, tasks, status, goal
 let activeRunRefreshSeq = 0;
 let eventStream = [];
 let eventCursor = 0;
-let selectedDiffPath = null;
-let lastDiffText = '';
-let currentTreeDir = '';
-let lastViewedFileContent = '';
 let editingThreadId = null;
 let editingMessageId = null;
 let selectedTaskId = null;
@@ -92,11 +88,6 @@ let duoLeadPicker = null;
 let duoBuilderPicker = null;
 let duoLeadModelPicker = null;
 let duoBuilderModelPicker = null;
-let setDuoLeadModelPicker = null;
-let setDuoBuilderModelPicker = null;
-let setDuoNewLeadModelPicker = null;
-let setDuoNewBuilderModelPicker = null;
-const settingsAgentModelPickers = [];
 let duoMoreMenuOpen = false;
 
 function isDuoModeValue(mode) {
@@ -306,6 +297,9 @@ let appSettings = {
   density: 'comfortable',
   autoExpandOutput: true,
   confirmOnQuit: true,
+  desktopNotifications: true,
+  notifyOnlyWhenUnfocused: true,
+  dockBadgeEnabled: true,
   maxConcurrency: 3,
   maxDelegationDepth: 1,
   maxRetriesPerTask: 2,
@@ -549,6 +543,10 @@ function syncComposerModelTrigger() {
   }
 }
 let lastModelSettings = null;
+const agentAuthFlows = new Map();
+const agentAuthDraftCodes = new Map();
+let agyCliInstallState = null;
+let agyCliAvailability = null;
 let currentView = 'workspace';
 let prevInspectorOpen = null;
 let renderedConversationId = null;
@@ -1269,7 +1267,7 @@ function switchInspectorTab(tab) {
   for (const id of ['changes', 'files', 'agents', 'events']) {
     el('ins-' + id).classList.toggle('hidden', id !== tab);
   }
-  if (tab === 'files') void loadProjectTree(currentTreeDir);
+  if (tab === 'files') void loadProjectTree();
 }
 
 for (const btn of document.querySelectorAll('.ins-tab')) {
@@ -1531,258 +1529,60 @@ function copyToClipboard(text, btn) {
   }
 }
 
+const gitWorkbench = window.createGitWorkbench({
+  el,
+  desktop: window.desktop,
+  copyToClipboard: (txt, btn) => copyToClipboard(txt, btn),
+  renderHighlightedLines: (lines, filePath) => window.highlightLinesToNodes?.(lines, filePath),
+  onAfterWorkspaceMutate: async () => {
+    if (el('ins-files') && !el('ins-files').classList.contains('hidden')) {
+      await loadProjectTree();
+    }
+  },
+});
+
 function renderUnifiedDiff(title, diffText) {
-  lastDiffText = diffText || '';
-  el('diff-viewer-path').textContent = title;
-  const body = el('diff-viewer-body');
-  const lines = lastDiffText.split('\n');
-  if (!lastDiffText.trim()) {
-    const empty = document.createElement('div');
-    empty.className = 'diff-empty';
-    empty.textContent = '暂无可展示的文本差异';
-    body.replaceChildren(empty);
-  } else {
-    body.replaceChildren(...lines.map(line => {
-      const div = document.createElement('div');
-      let cls = 'diff-line';
-      if (line.startsWith('@@')) cls += ' hunk';
-      else if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff --git') || line.startsWith('index ')) cls += ' meta';
-      else if (line.startsWith('+')) cls += ' add';
-      else if (line.startsWith('-')) cls += ' del';
-      div.className = cls;
-      div.textContent = line || ' ';
-      return div;
-    }));
-  }
-  el('diff-viewer-box').classList.remove('hidden');
+  return gitWorkbench.renderUnifiedDiff(title, diffText);
 }
 
-el('diff-viewer-copy').onclick = () => copyToClipboard(lastDiffText, el('diff-viewer-copy'));
-el('diff-viewer-close').onclick = () => {
-  selectedDiffPath = null;
-  lastDiffText = '';
-  el('diff-viewer-box').classList.add('hidden');
-  for (const row of el('changed-files-list').children) row.classList.remove('selected');
-};
+function openFileDiff(filePath, rowEl, scope) {
+  return gitWorkbench.openFileDiff(filePath, rowEl, scope);
+}
+
+function refreshProjectChanges() {
+  return gitWorkbench.refreshProjectChanges();
+}
 
 // ===== Right Panel Read-Only Project File Tree & Viewer =====
-function renderTreeBreadcrumb(relDir) {
-  const wrap = el('file-tree-breadcrumb');
-  if (!wrap) return;
-  const rootBtn = document.createElement('button');
-  rootBtn.type = 'button';
-  rootBtn.className = 'crumb-btn';
-  rootBtn.textContent = projectInfo?.rootPath ? projectInfo.rootPath.split('/').filter(Boolean).pop() : '根目录';
-  rootBtn.onclick = () => void loadProjectTree('');
-  const nodes = [rootBtn];
+const projectFileBrowser = window.createProjectFileBrowser({
+  el,
+  desktop: window.desktop,
+  showInspector,
+  switchInspectorTab,
+  copyToClipboard: (txt, btn) => copyToClipboard(txt, btn),
+  showSaveStatus: (msg, opts) => showSaveStatus(msg, opts),
+  getProjectRoot: () => projectInfo?.rootPath || '',
+});
 
-  if (relDir) {
-    const parts = relDir.split('/').filter(Boolean);
-    let acc = '';
-    for (const part of parts) {
-      acc = acc ? `${acc}/${part}` : part;
-      const sep = document.createElement('span');
-      sep.className = 'sep';
-      sep.textContent = '/';
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'crumb-btn';
-      btn.textContent = part;
-      const targetDir = acc;
-      btn.onclick = () => void loadProjectTree(targetDir);
-      nodes.push(sep, btn);
-    }
-  }
-  wrap.replaceChildren(...nodes);
+function renderTreeBreadcrumb(relDir) {
+  return projectFileBrowser.renderTreeBreadcrumb(relDir);
 }
 
 function resolveMarkdownFileLink(rawHref, startAttr = null, endAttr = null) {
-  let href = String(rawHref || '').trim();
-  let startLine = startAttr ? Number(startAttr) : null;
-  let endLine = endAttr ? Number(endAttr) : null;
-
-  const hashIdx = href.indexOf('#');
-  if (hashIdx >= 0) {
-    const hash = href.slice(hashIdx + 1);
-    href = href.slice(0, hashIdx);
-    const m = hash.match(/^L(\d+)(?:-L?(\d+))?$/i);
-    if (m && !Number.isInteger(startLine)) {
-      startLine = Number(m[1]);
-      endLine = Number(m[2] || m[1]);
-    }
-  }
-
-  let fsPath = href;
-  if (fsPath.startsWith('file://')) {
-    fsPath = fsPath.slice('file://'.length);
-    try { fsPath = decodeURIComponent(fsPath); } catch {}
-    fsPath = fsPath.replace(/^\/([A-Za-z]:\/)/, '$1');
-  } else {
-    try { fsPath = decodeURIComponent(fsPath); } catch {}
-  }
-
-  const isDirHint = fsPath.endsWith('/');
-  let relPath = fsPath.replace(/\\/g, '/').replace(/^\.\//, '');
-  const rootNorm = String(projectInfo?.rootPath || '').replace(/\\/g, '/').replace(/\/+$/, '');
-  if (rootNorm) {
-    if (relPath === rootNorm || relPath === `${rootNorm}/`) {
-      relPath = '';
-    } else if (relPath.startsWith(`${rootNorm}/`)) {
-      relPath = relPath.slice(rootNorm.length + 1);
-    }
-  }
-  if (!isDirHint) {
-    relPath = relPath.replace(/\/+$/, '');
-  }
-  return {
-    relPath,
-    isDirHint,
-    startLine: Number.isInteger(startLine) && startLine > 0 ? startLine : null,
-    endLine: Number.isInteger(endLine) && endLine > 0 ? endLine : null,
-  };
+  return projectFileBrowser.resolveMarkdownFileLink(rawHref, startAttr, endAttr);
 }
 
-async function openProjectFile(relPath, { startLine = null, endLine = null } = {}) {
-  try {
-    const res = await window.desktop.projectReadFile(relPath);
-    const lineTag = Number.isInteger(startLine)
-      ? `#L${startLine}${Number.isInteger(endLine) && endLine !== startLine ? `-L${endLine}` : ''}`
-      : '';
-    el('file-viewer-path').textContent = `${res.path || relPath}${lineTag}`;
-    const bodyEl = el('file-viewer-body');
-    if (res.binary) {
-      lastViewedFileContent = '';
-      bodyEl.textContent = `二进制文件（${res.sizeBytes} 字节），暂不支持文本预览。`;
-    } else {
-      lastViewedFileContent = res.content || '';
-      const displayText = lastViewedFileContent + (res.truncated ? '\n\n…（文件超过 200 KB，已截断显示）' : '');
-      if (typeof window.renderHighlightedCodeLinesInto === 'function') {
-        const firstHl = window.renderHighlightedCodeLinesInto(bodyEl, displayText, res.path || relPath, { startLine, endLine });
-        el('file-viewer-box').classList.remove('hidden');
-        if (firstHl) {
-          requestAnimationFrame(() => firstHl.scrollIntoView({ block: 'center', behavior: 'smooth' }));
-        }
-        return;
-      }
-      bodyEl.textContent = displayText;
-    }
-    el('file-viewer-box').classList.remove('hidden');
-  } catch (err) {
-    const msg = String(err?.message || '未知错误');
-    if (msg.includes('NOT_A_FILE')) {
-      el('file-viewer-box').classList.add('hidden');
-      await loadProjectTree(String(relPath || '').replace(/\/+$/, ''));
-      return;
-    }
-    el('file-viewer-path').textContent = relPath;
-    lastViewedFileContent = '';
-    el('file-viewer-body').textContent = `读取失败：${msg}`;
-    el('file-viewer-box').classList.remove('hidden');
-  }
+function openProjectFile(relPath, opts) {
+  return projectFileBrowser.openProjectFile(relPath, opts);
 }
 
-async function openMarkdownFilePreview({ href, startLine = null, endLine = null }) {
-  const target = resolveMarkdownFileLink(href, startLine, endLine);
-  showInspector(true);
-  switchInspectorTab('files');
-  const cleanRel = String(target.relPath || '').replace(/\/+$/, '');
-  if (target.isDirHint || !cleanRel) {
-    el('file-viewer-box')?.classList.add('hidden');
-    await loadProjectTree(cleanRel);
-    return;
-  }
-  const slashIdx = cleanRel.lastIndexOf('/');
-  const parentDir = slashIdx > 0 && !cleanRel.startsWith('/') ? cleanRel.slice(0, slashIdx) : '';
-  if (parentDir && parentDir !== currentTreeDir) {
-    void loadProjectTree(parentDir);
-  }
-  await openProjectFile(cleanRel, { startLine: target.startLine, endLine: target.endLine });
+function openMarkdownFilePreview(opts) {
+  return projectFileBrowser.openMarkdownFilePreview(opts);
 }
 
-async function loadProjectTree(relDir = '') {
-  currentTreeDir = relDir;
-  renderTreeBreadcrumb(relDir);
-  const listEl = el('file-tree-list');
-  if (!listEl) return;
-  try {
-    const data = await window.desktop.projectTree(relDir);
-    const items = [];
-    if (relDir) {
-      const parentDir = relDir.split('/').slice(0, -1).join('/');
-      const upBtn = document.createElement('button');
-      upBtn.type = 'button';
-      upBtn.className = 'file-change-row';
-      const icon = document.createElement('span');
-      icon.className = 'file-kind-icon';
-      icon.textContent = '↩';
-      const name = document.createElement('span');
-      name.className = 'file-name';
-      name.textContent = '..（返回上级）';
-      upBtn.append(icon, name);
-      upBtn.onclick = () => void loadProjectTree(parentDir);
-      items.push(upBtn);
-    }
-    for (const entry of data.entries || []) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'file-change-row';
-      const icon = document.createElement('span');
-      icon.className = 'file-kind-icon';
-      icon.textContent = entry.kind === 'dir' ? '▸' : '·';
-      const name = document.createElement('span');
-      name.className = 'file-name';
-      name.textContent = entry.kind === 'dir' ? `${entry.name}/` : entry.name;
-      btn.append(icon, name);
-      btn.onclick = () => {
-        if (entry.kind === 'dir') void loadProjectTree(entry.path);
-        else void openProjectFile(entry.path);
-      };
-      items.push(btn);
-    }
-    if (!items.length) {
-      const empty = document.createElement('div');
-      empty.className = 'diff-empty';
-      empty.textContent = '空目录';
-      listEl.replaceChildren(empty);
-    } else {
-      listEl.replaceChildren(...items);
-    }
-  } catch {
-    const errEl = document.createElement('div');
-    errEl.className = 'diff-empty';
-    errEl.textContent = '读取工作空间目录失败';
-    listEl.replaceChildren(errEl);
-  }
+function loadProjectTree(relDir = projectFileBrowser.getCurrentTreeDir()) {
+  return projectFileBrowser.loadProjectTree(relDir);
 }
-
-el('refresh-tree').onclick = () => void loadProjectTree(currentTreeDir);
-el('file-viewer-copy').onclick = () => copyToClipboard(lastViewedFileContent, el('file-viewer-copy'));
-el('file-viewer-close').onclick = () => {
-  lastViewedFileContent = '';
-  el('file-viewer-box').classList.add('hidden');
-};
-
-document.addEventListener('click', e => {
-  const fileBtn = e.target?.closest?.('.md-file-link');
-  if (fileBtn) {
-    e.preventDefault();
-    const href = fileBtn.dataset.fileHref || '';
-    const startLine = fileBtn.dataset.fileStartLine ? Number(fileBtn.dataset.fileStartLine) : null;
-    const endLine = fileBtn.dataset.fileEndLine ? Number(fileBtn.dataset.fileEndLine) : null;
-    if (href) void openMarkdownFilePreview({ href, startLine, endLine });
-    return;
-  }
-  const extBtn = e.target?.closest?.('.md-ext-link');
-  if (extBtn) {
-    e.preventDefault();
-    const href = extBtn.dataset.extHref || '';
-    if (href && navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(href).then(() => {
-        showSaveStatus(`已复制链接：${href.slice(0, 48)}`, { duration: 1800 });
-      }).catch(() => {});
-    }
-  }
-});
 
 function renderRecentProjects() {
   const wrap = el('recent-projects');
@@ -1807,105 +1607,6 @@ function renderRecentProjects() {
     };
     return btn;
   }));
-}
-
-async function openFileDiff(filePath, rowEl) {
-  selectedDiffPath = filePath;
-  for (const r of el('changed-files-list').children) r.classList.remove('selected');
-  if (rowEl) rowEl.classList.add('selected');
-  try {
-    const res = await window.desktop.projectFileDiff(filePath);
-    renderUnifiedDiff(res.path || filePath, res.diff);
-  } catch {
-    renderUnifiedDiff(filePath, '读取差异失败');
-  }
-}
-
-async function refreshProjectChanges() {
-  try {
-    const data = await window.desktop.projectChanges();
-    el('diff-branch').textContent = data.isGit ? `⎇ ${data.branch}` : '非 Git 目录';
-    const count = data.files?.length || 0;
-    el('changed-file-count').textContent = `${count} 个文件`;
-
-    const badge = el('topbar-diff-count');
-    badge.textContent = String(count);
-    badge.classList.toggle('hidden', count === 0);
-
-    const statsWrap = el('diff-stats');
-    statsWrap.replaceChildren();
-    if (data.totalAdditions > 0 || data.totalDeletions > 0) {
-      const addSpan = document.createElement('span');
-      addSpan.className = 'stat-add';
-      addSpan.textContent = `+${data.totalAdditions}`;
-      const delSpan = document.createElement('span');
-      delSpan.className = 'stat-del';
-      delSpan.textContent = `-${data.totalDeletions}`;
-      statsWrap.append(addSpan, delSpan);
-    }
-
-    const listEl = el('changed-files-list');
-    if (!data.isGit) {
-      const msg = document.createElement('div');
-      msg.className = 'diff-empty';
-      msg.textContent = '当前目录不是 Git 仓库，切换至 Git 项目即可实时查看文件变更与 Diff。';
-      listEl.replaceChildren(msg);
-      return;
-    }
-    if (!count) {
-      const msg = document.createElement('div');
-      msg.className = 'diff-empty';
-      msg.textContent = '当前工作区干净，暂无文件变更。';
-      listEl.replaceChildren(msg);
-      return;
-    }
-
-    listEl.replaceChildren(...data.files.map(file => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'file-change-row' + (file.path === selectedDiffPath ? ' selected' : '');
-
-      const st = document.createElement('span');
-      st.className = `file-status ${file.status}`;
-      st.textContent = file.status;
-
-      const parts = file.path.split('/');
-      const name = parts.pop();
-      const dir = parts.join('/');
-
-      const pWrap = document.createElement('span');
-      pWrap.className = 'file-path-wrap';
-      const nEl = document.createElement('span');
-      nEl.className = 'file-name';
-      nEl.textContent = name;
-      pWrap.append(nEl);
-      if (dir) {
-        const dEl = document.createElement('span');
-        dEl.className = 'file-dir';
-        dEl.textContent = dir;
-        pWrap.append(dEl);
-      }
-
-      const fStat = document.createElement('span');
-      fStat.className = 'file-stat';
-      if (file.additions > 0) {
-        const a = document.createElement('span');
-        a.className = 'stat-add';
-        a.textContent = `+${file.additions}`;
-        fStat.append(a);
-      }
-      if (file.deletions > 0) {
-        const d = document.createElement('span');
-        d.className = 'stat-del';
-        d.textContent = `-${file.deletions}`;
-        fStat.append(d);
-      }
-
-      btn.append(st, pWrap, fStat);
-      btn.onclick = () => void openFileDiff(file.path, btn);
-      return btn;
-    }));
-  } catch {}
 }
 
 async function refreshSkills() {
@@ -2023,6 +1724,159 @@ async function resolveDraftByConversationId(conversationId) {
   return targetDraft;
 }
 
+async function navigateToConversation(conversationId) {
+  if (!conversationId) return false;
+  const targetDraft = await resolveDraftByConversationId(conversationId);
+  if (!targetDraft) return false;
+  pendingApprovalFocus = null;
+  pendingDeliveryFocus = null;
+  switchView('workspace');
+  await openDraft(targetDraft);
+  return true;
+}
+
+async function navigateToTask({ conversationId, runId = null, taskId } = {}) {
+  if (!conversationId || !taskId) return false;
+  const targetDraft = await resolveDraftByConversationId(conversationId);
+  if (!targetDraft) return false;
+  pendingApprovalFocus = null;
+  pendingDeliveryFocus = null;
+  switchView('workspace');
+  const currentDisplayedRunId = active === targetDraft.id ? getDisplayedRunId(targetDraft) : null;
+  const needsRunSwitch = Boolean(runId && runId !== currentDisplayedRunId);
+  if (active === targetDraft.id && !needsRunSwitch) {
+    selectAgentTask(taskId, true, true);
+  } else {
+    await openDraft(targetDraft, {
+      targetRunId: runId || null,
+      targetTaskId: taskId,
+      expandExecPanel: true,
+    });
+  }
+  return true;
+}
+
+async function navigateToApproval({ conversationId, runId = null, taskId = null, approvalId = null } = {}) {
+  if (!conversationId) return false;
+  const targetDraft = await resolveDraftByConversationId(conversationId);
+  if (!targetDraft) return false;
+  pendingDeliveryFocus = null;
+  pendingApprovalFocus = { conversationId, runId: runId || null, taskId, approvalId };
+  switchView('workspace');
+  const currentDisplayedRunId = active === targetDraft.id ? getDisplayedRunId(targetDraft) : null;
+  const needsRunSwitch = Boolean(runId && runId !== currentDisplayedRunId);
+  if (active === targetDraft.id && !needsRunSwitch) {
+    displayPlan(targetDraft, { skipAnimation: true });
+    flushPendingApprovalFocus();
+    await refreshActiveRun();
+  } else {
+    await openDraft(targetDraft, {
+      targetRunId: runId || null,
+      targetTaskId: taskId || null,
+    });
+  }
+  return true;
+}
+
+async function navigateToDelivery({ conversationId, runId = null, deliveryId = null, evidenceTab = null, openHandoff = false, targetRoundNo = null } = {}) {
+  if (!conversationId) return false;
+  const targetDraft = await resolveDraftByConversationId(conversationId);
+  if (!targetDraft) return false;
+  pendingApprovalFocus = null;
+  pendingDeliveryFocus = { conversationId, runId: runId || null, deliveryId, evidenceTab, openHandoff: Boolean(openHandoff), targetRoundNo: targetRoundNo || null };
+  if (deliveryId && evidenceTab) {
+    deliveryEvidenceTabById.set(deliveryId, evidenceTab);
+  }
+  lastDeliveryPanelSig = '';
+  switchView('workspace');
+  const currentDisplayedRunId = active === targetDraft.id ? getDisplayedRunId(targetDraft) : null;
+  const needsRunSwitch = Boolean(runId && runId !== currentDisplayedRunId);
+  if (active === targetDraft.id && !needsRunSwitch) {
+    displayPlan(targetDraft, { skipAnimation: true });
+    flushPendingDeliveryFocus();
+    await refreshActiveRun();
+  } else {
+    await openDraft(targetDraft, {
+      targetRunId: runId || null,
+    });
+  }
+  return true;
+}
+
+async function createDelegatedTask({ goal, teamIds = null, mentions = [], projectRoot = null, autopilotMode = undefined } = {}) {
+  const trimmed = String(goal || '').trim();
+  if (!trimmed) throw new Error('请输入任务目标');
+  const availableIds = team().map(a => a.id);
+  const effectiveTeamIds = Array.isArray(teamIds) && teamIds.length
+    ? teamIds.filter(id => availableIds.includes(id))
+    : availableIds;
+  if (!effectiveTeamIds.length) {
+    throw new Error('没有可用的本地执行 Agent，请先在设置中启用至少一个 Agent');
+  }
+  await ensureComposerModelPersisted();
+  const targetRoot = projectRoot || projectInfo?.rootPath || null;
+  const draft = {
+    id: crypto.randomUUID(),
+    body: trimmed,
+    mentions: Array.isArray(mentions) ? mentions : [],
+    messages: [],
+    projectRoot: targetRoot,
+    ...(typeof autopilotMode === 'boolean' ? { autopilotMode } : {}),
+    created: new Date().toISOString(),
+    orderTs: Date.now(),
+    isReplying: true,
+  };
+  drafts.unshift(draft);
+  hydratedConversations.add(draft.id);
+  persistDrafts();
+  replyingConversations.add(draft.id);
+  replyingStartedAt.set(draft.id, Date.now());
+  scheduleSidebarRender();
+  scheduleTaskBoardSidebarBadgeSync();
+  try {
+    const res = await window.desktop.allocate(
+      trimmed,
+      effectiveTeamIds,
+      crypto.randomUUID(),
+      draft.id,
+      Array.isArray(mentions) ? mentions : [],
+      'auto',
+      { ...(typeof autopilotMode === 'boolean' ? { autopilotMode } : {}) },
+    );
+    if (res?.mode === 'direct') {
+      draft.messages = res.messages || draft.messages || [];
+      seedKnownMessageKeys(draft);
+    } else {
+      const plan = Array.isArray(res) ? res : (res?.tasks || []);
+      draft.plan = plan;
+      draft.runId = res?.runId || plan[0]?.runId || null;
+      if (Array.isArray(res?.messages)) {
+        draft.messages = res.messages;
+        seedKnownMessageKeys(draft);
+      }
+    }
+    persistDrafts();
+    scheduleSidebarRender();
+    scheduleTaskBoardSidebarBadgeSync();
+    return {
+      ok: true,
+      conversationId: draft.id,
+      runId: draft.runId || null,
+      mode: res?.mode || 'orchestrate',
+    };
+  } catch (err) {
+    draft.error = cleanIpcError(err);
+    persistDrafts();
+    throw err;
+  } finally {
+    replyingConversations.delete(draft.id);
+    replyingStartedAt.delete(draft.id);
+    draft.isReplying = false;
+    scheduleSidebarRender();
+    scheduleTaskBoardSidebarBadgeSync();
+  }
+}
+
 function createPluginViewHostApi(viewDef, viewRecord) {
   const caps = new Set(viewDef.capabilities || []);
   const requireCap = (cap, msg) => {
@@ -2118,79 +1972,13 @@ function createPluginViewHostApi(viewDef, viewRecord) {
       const next = await updateAppSettings({ autopilotMode: Boolean(enabled) });
       return { autopilotMode: Boolean(next?.autopilotMode) };
     },
-    createDelegatedTask: async ({ goal, teamIds = null, mentions = [], projectRoot = null, autopilotMode = undefined } = {}) => {
+    createDelegatedTask: opts => {
       requireCap('tasks:control');
-      const trimmed = String(goal || '').trim();
-      if (!trimmed) throw new Error('请输入任务目标');
-      const availableIds = team().map(a => a.id);
-      const effectiveTeamIds = Array.isArray(teamIds) && teamIds.length
-        ? teamIds.filter(id => availableIds.includes(id))
-        : availableIds;
-      if (!effectiveTeamIds.length) {
-        throw new Error('没有可用的本地执行 Agent，请先在设置中启用至少一个 Agent');
-      }
-      await ensureComposerModelPersisted();
-      const targetRoot = projectRoot || projectInfo?.rootPath || null;
-      const draft = {
-        id: crypto.randomUUID(),
-        body: trimmed,
-        mentions: Array.isArray(mentions) ? mentions : [],
-        messages: [],
-        projectRoot: targetRoot,
-        ...(typeof autopilotMode === 'boolean' ? { autopilotMode } : {}),
-        created: new Date().toISOString(),
-        orderTs: Date.now(),
-        isReplying: true,
-      };
-      drafts.unshift(draft);
-      hydratedConversations.add(draft.id);
-      persistDrafts();
-      replyingConversations.add(draft.id);
-      replyingStartedAt.set(draft.id, Date.now());
-      scheduleSidebarRender();
-      scheduleTaskBoardSidebarBadgeSync();
-      try {
-        const res = await window.desktop.allocate(
-          trimmed,
-          effectiveTeamIds,
-          crypto.randomUUID(),
-          draft.id,
-          Array.isArray(mentions) ? mentions : [],
-          'auto',
-          { ...(typeof autopilotMode === 'boolean' ? { autopilotMode } : {}) },
-        );
-        if (res?.mode === 'direct') {
-          draft.messages = res.messages || draft.messages || [];
-          seedKnownMessageKeys(draft);
-        } else {
-          const plan = Array.isArray(res) ? res : (res?.tasks || []);
-          draft.plan = plan;
-          draft.runId = res?.runId || plan[0]?.runId || null;
-          if (Array.isArray(res?.messages)) {
-            draft.messages = res.messages;
-            seedKnownMessageKeys(draft);
-          }
-        }
-        persistDrafts();
-        scheduleSidebarRender();
-        scheduleTaskBoardSidebarBadgeSync();
-        return {
-          ok: true,
-          conversationId: draft.id,
-          runId: draft.runId || null,
-          mode: res?.mode || 'orchestrate',
-        };
-      } catch (err) {
-        draft.error = cleanIpcError(err);
-        persistDrafts();
-        throw err;
-      } finally {
-        replyingConversations.delete(draft.id);
-        replyingStartedAt.delete(draft.id);
-        draft.isReplying = false;
-        scheduleSidebarRender();
-        scheduleTaskBoardSidebarBadgeSync();
-      }
+      return createDelegatedTask(opts);
+    },
+    openTemplatesModal: opts => {
+      requireCap('tasks:control');
+      taskTemplatesModal?.open(opts || {});
     },
     resolveApproval: async ({ approvalId, decision, actionDigest } = {}) => {
       requireCap('approvals:resolve');
@@ -2224,81 +2012,10 @@ function createPluginViewHostApi(viewDef, viewRecord) {
       requireCap('workflows:control');
       return window.desktop.stopWorkflow(workId, reason);
     },
-    navigateToConversation: async conversationId => {
-      if (!conversationId) return false;
-      const targetDraft = await resolveDraftByConversationId(conversationId);
-      if (!targetDraft) return false;
-      pendingApprovalFocus = null;
-      pendingDeliveryFocus = null;
-      switchView('workspace');
-      await openDraft(targetDraft);
-      return true;
-    },
-    navigateToTask: async ({ conversationId, runId = null, taskId } = {}) => {
-      if (!conversationId || !taskId) return false;
-      const targetDraft = await resolveDraftByConversationId(conversationId);
-      if (!targetDraft) return false;
-      pendingApprovalFocus = null;
-      pendingDeliveryFocus = null;
-      switchView('workspace');
-      const currentDisplayedRunId = active === targetDraft.id ? getDisplayedRunId(targetDraft) : null;
-      const needsRunSwitch = Boolean(runId && runId !== currentDisplayedRunId);
-      if (active === targetDraft.id && !needsRunSwitch) {
-        selectAgentTask(taskId, true, true);
-      } else {
-        await openDraft(targetDraft, {
-          targetRunId: runId || null,
-          targetTaskId: taskId,
-          expandExecPanel: true,
-        });
-      }
-      return true;
-    },
-    navigateToApproval: async ({ conversationId, runId = null, taskId = null, approvalId = null } = {}) => {
-      if (!conversationId) return false;
-      const targetDraft = await resolveDraftByConversationId(conversationId);
-      if (!targetDraft) return false;
-      pendingDeliveryFocus = null;
-      pendingApprovalFocus = { conversationId, runId: runId || null, taskId, approvalId };
-      switchView('workspace');
-      const currentDisplayedRunId = active === targetDraft.id ? getDisplayedRunId(targetDraft) : null;
-      const needsRunSwitch = Boolean(runId && runId !== currentDisplayedRunId);
-      if (active === targetDraft.id && !needsRunSwitch) {
-        displayPlan(targetDraft, { skipAnimation: true });
-        flushPendingApprovalFocus();
-        await refreshActiveRun();
-      } else {
-        await openDraft(targetDraft, {
-          targetRunId: runId || null,
-          targetTaskId: taskId || null,
-        });
-      }
-      return true;
-    },
-    navigateToDelivery: async ({ conversationId, runId = null, deliveryId = null, evidenceTab = null, openHandoff = false, targetRoundNo = null } = {}) => {
-      if (!conversationId) return false;
-      const targetDraft = await resolveDraftByConversationId(conversationId);
-      if (!targetDraft) return false;
-      pendingApprovalFocus = null;
-      pendingDeliveryFocus = { conversationId, runId: runId || null, deliveryId, evidenceTab, openHandoff: Boolean(openHandoff), targetRoundNo: targetRoundNo || null };
-      if (deliveryId && evidenceTab) {
-        deliveryEvidenceTabById.set(deliveryId, evidenceTab);
-      }
-      lastDeliveryPanelSig = '';
-      switchView('workspace');
-      const currentDisplayedRunId = active === targetDraft.id ? getDisplayedRunId(targetDraft) : null;
-      const needsRunSwitch = Boolean(runId && runId !== currentDisplayedRunId);
-      if (active === targetDraft.id && !needsRunSwitch) {
-        displayPlan(targetDraft, { skipAnimation: true });
-        flushPendingDeliveryFocus();
-        await refreshActiveRun();
-      } else {
-        await openDraft(targetDraft, {
-          targetRunId: runId || null,
-        });
-      }
-      return true;
-    },
+    navigateToConversation: conversationId => navigateToConversation(conversationId),
+    navigateToTask: opts => navigateToTask(opts),
+    navigateToApproval: opts => navigateToApproval(opts),
+    navigateToDelivery: opts => navigateToDelivery(opts),
     backToWorkspace: () => {
       switchView('workspace');
     },
@@ -2681,10 +2398,9 @@ async function refreshProject() {
 
 async function applyProjectSwitchResult(info, { bindToCurrentDraft = true, openNewChat = false } = {}) {
   renderProjectInfo(info);
-  selectedDiffPath = null;
-  currentTreeDir = '';
-  el('diff-viewer-box').classList.add('hidden');
-  el('file-viewer-box').classList.add('hidden');
+  gitWorkbench.clearSelection();
+  gitWorkbench.closeBranchPopover();
+  projectFileBrowser.clearFileViewer();
   if (bindToCurrentDraft && !openNewChat) {
     const cur = currentDraft();
     if (cur && info?.rootPath) {
@@ -3155,116 +2871,49 @@ window.desktop.onWorkspaceChanged(() => {
   void refreshProject();
 });
 
-// ===== Team & Capability Matrix =====
+// ===== Team & Capability Matrix + Roles View =====
+const rolesPanel = window.createRolesPanel({
+  el,
+  desktop: window.desktop,
+  getAgents: () => agents,
+  setAgents: val => { agents = val; },
+  getRoles: () => roles,
+  setRoles: val => { roles = val; },
+  getExcluded: () => excluded,
+  setExcluded: val => { excluded = val; },
+  getTeam: () => team(),
+  getReplyingCount: () => replyingConversations.size,
+  getCurrentView: () => currentView,
+  getInstalledSkills: () => installedSkills || [],
+  scan: () => scan(),
+  displayDrafts: () => displayDrafts(),
+  renderSettingsAgents: () => renderSettingsAgents(),
+  populateAgentModelSelectElement: (...args) => populateAgentModelSelectElement(...args),
+  createTomSelectForModel: (...args) => createTomSelectForModel(...args),
+  openConfirmActionDialog: (...args) => openConfirmActionDialog(...args),
+  setConfirmDialogBusy: (...args) => setConfirmDialogBusy(...args),
+  closeConfirmDialog: (...args) => closeConfirmDialog(...args),
+  cleanIpcError: (...args) => cleanIpcError(...args),
+});
+
 function displayTeam() {
-  if (!agents.length) {
-    const empty = document.createElement('div');
-    empty.className = 'muted';
-    empty.style.fontSize = '12px';
-    empty.textContent = '尚未添加 ACP Agent（请在 ⚙ 设置 → Agent 手动添加）';
-    el('agents').replaceChildren(empty);
-    return;
-  }
-  el('agents').replaceChildren(...agents.map(agent => {
-    const row = document.createElement('div');
-    row.className = 'member ' + agent.id;
-
-    const badge = document.createElement('span');
-    badge.className = 'badge';
-    badge.textContent = { codex: '›_', antigravity: '✦', claude: '✳', opencode: '[]' }[agent.driverId || agent.id] || '●';
-
-    const label = document.createElement('label');
-    label.textContent = agent.name;
-    const sub = document.createElement('small');
-    sub.textContent = agent.canExecute
-      ? 'ACP · 可参与编排执行'
-      : agent.nativeAcp
-      ? 'ACP · 仅连接测试'
-      : agent.binary
-      ? '已安装 · 缺少 ACP 适配器'
-      : '未检测到本机 CLI';
-    label.append(sub);
-
-    const checkbox = document.createElement('input');
-    checkbox.type = 'checkbox';
-    checkbox.id = 'allow-' + agent.id;
-    label.htmlFor = checkbox.id;
-    checkbox.checked = team().some(a => a.id === agent.id);
-    checkbox.disabled = !agent.canExecute || replyingConversations.size > 0;
-    checkbox.onchange = () => {
-      excluded = excluded.filter(id => id !== agent.id);
-      if (!checkbox.checked) excluded.push(agent.id);
-      localStorage.setItem('super-agent.excluded', JSON.stringify(excluded));
-      displayTeam();
-      displayDrafts();
-    };
-
-    row.append(badge, label, checkbox);
-
-    if (agent.nativeAcp) {
-      const test = document.createElement('button');
-      test.className = 'test';
-      test.textContent = '测试 ACP 连接';
-      test.onclick = async () => {
-        test.disabled = true;
-        el('connection').textContent = `正在测试 ${agent.name} ACP 握手…`;
-        try {
-          const res = await window.desktop.probe(agent.id);
-          const ver = typeof res === 'object' ? res.protocolVersion : res;
-          el('connection').textContent = `${agent.name} · ACP v${ver} 握手成功`;
-          await scan();
-        } catch {
-          el('connection').textContent = `${agent.name} 连接失败，请检查官方 CLI 及认证状态。`;
-        } finally {
-          test.disabled = false;
-        }
-      };
-      row.append(test);
-    }
-    return row;
-  }));
-
-  const count = team().length;
-  el('status').textContent = `${count} 位手下已启用`;
-  el('composer-team-label').textContent = `${count} 位手下`;
-  renderTeamMatrix();
-  if (currentView === 'settings') renderSettingsAgents();
+  return rolesPanel.displayTeam();
 }
 
 function renderTeamMatrix() {
-  const container = el('team-matrix');
-  if (!container) return;
-  container.replaceChildren(...agents.map(agent => {
-    const card = document.createElement('div');
-    card.className = 'matrix-card';
+  return rolesPanel.renderTeamMatrix();
+}
 
-    const top = document.createElement('div');
-    top.className = 'matrix-top';
-    const info = document.createElement('div');
-    const title = document.createElement('strong');
-    title.textContent = `${agent.name} (${agent.vendor})`;
-    const pathLine = document.createElement('div');
-    pathLine.className = 'muted';
-    pathLine.textContent = agent.binary ? `CLI: ${agent.binary}` : '未在本机 PATH 中检测到 CLI';
-    info.append(title, pathLine);
+function renderRolesView() {
+  return rolesPanel.renderRolesView();
+}
 
-    const pill = document.createElement('span');
-    pill.className = 'pill ' + (agent.canExecute ? 'success' : agent.nativeAcp ? 'info' : '');
-    pill.textContent = agent.canExecute ? 'ACP 可执行' : agent.nativeAcp ? 'ACP 仅握手' : '已禁用';
-    top.append(info, pill);
+function showRolesStatus(text, opts) {
+  return rolesPanel.showRolesStatus(text, opts);
+}
 
-    const capsRow = document.createElement('div');
-    capsRow.className = 'caps-row';
-    for (const [key, supported] of Object.entries(agent.capabilities || {})) {
-      const c = document.createElement('span');
-      c.className = 'pill ' + (supported ? 'info' : '');
-      c.textContent = `${key}: ${supported ? '支持' : '不支持'}`;
-      capsRow.append(c);
-    }
-
-    card.append(top, capsRow);
-    return card;
-  }));
+function destroyRolePickers(pickers) {
+  return rolesPanel.destroyRolePickers(pickers);
 }
 
 async function scan() {
@@ -3295,660 +2944,6 @@ async function scan() {
 }
 el('scan').onclick = scan;
 el('rescan-team').onclick = scan;
-
-// ===== Roles View =====
-// Fallback mirrors runtime/roles.mjs ROLE_CAPABILITIES; replaced by `roles:meta` when available.
-let roleCapabilities = [
-  { id: 'plan', label: '规划设计' },
-  { id: 'implement', label: '编码实现' },
-  { id: 'review', label: '审查验收' },
-  { id: 'test', label: '测试验证' },
-];
-let roleCapabilitiesLoaded = false;
-// Unsaved "新建职位" form values; kept outside the DOM so rescans don't wipe user input.
-let roleDraft = null;
-// Unsaved edits of existing roles (roleId -> edited values), same reason as roleDraft.
-const roleEdits = new Map();
-// Tom Select instances created inside role cards; destroyed before every re-render.
-const rolePickers = new Set();
-
-function destroyRolePickers(pickers = rolePickers) {
-  for (const picker of [...pickers]) {
-    try { picker.destroy(); } catch {}
-    pickers.delete(picker);
-    rolePickers.delete(picker);
-  }
-}
-
-function emptyRoleConfig() {
-  return { capabilities: [], model: null, agentConfig: {}, skills: [] };
-}
-
-function cloneRoleForEdit(role) {
-  const config = role.config || {};
-  return {
-    ...role,
-    config: {
-      ...emptyRoleConfig(),
-      capabilities: [...(config.capabilities || [])],
-      model: config.model || null,
-      agentConfig: { ...(config.agentConfig || {}) },
-      skills: [...(config.skills || [])],
-    },
-  };
-}
-
-async function ensureRoleCapabilities() {
-  if (roleCapabilitiesLoaded || typeof window.desktop.getRoleMeta !== 'function') return;
-  try {
-    const meta = await window.desktop.getRoleMeta();
-    if (Array.isArray(meta?.capabilities) && meta.capabilities.length) roleCapabilities = meta.capabilities;
-    roleCapabilitiesLoaded = true;
-  } catch {}
-}
-
-function openNewRoleDraft() {
-  const defaultAgent = agents.find(a => a.canExecute) || agents[0];
-  roleDraft = {
-    id: '',
-    name: '',
-    description: '',
-    profileId: defaultAgent?.id || '',
-    mode: 'read-only',
-    instructions: '',
-    config: emptyRoleConfig(),
-  };
-  renderRolesView();
-  const firstInput = el('roles-grid')?.querySelector('.role-card.is-new input');
-  firstInput?.focus();
-}
-el('roles-new').onclick = () => {
-  if (!roleDraft) openNewRoleDraft();
-};
-
-let rolesStatusTimer = null;
-function showRolesStatus(text, { error = false, persist = false } = {}) {
-  const node = el('roles-status');
-  if (!node) return;
-  clearTimeout(rolesStatusTimer);
-  node.textContent = text || '';
-  node.classList.toggle('is-error', error);
-  node.classList.toggle('hidden', !text);
-  if (text && !persist && !error) {
-    rolesStatusTimer = setTimeout(() => node.classList.add('hidden'), 4000);
-  }
-}
-
-el('roles-export').onclick = async () => {
-  const btn = el('roles-export');
-  btn.disabled = true;
-  try {
-    const res = await window.desktop.exportRoles(null);
-    if (!res?.canceled) showRolesStatus(`✓ 已导出 ${res.count} 个职位到 ${res.filePath}`);
-  } catch (err) {
-    showRolesStatus(cleanIpcError(err, '导出失败'), { error: true });
-  } finally {
-    btn.disabled = false;
-  }
-};
-
-el('roles-import').onclick = async () => {
-  const btn = el('roles-import');
-  btn.disabled = true;
-  showRolesStatus('');
-  let preview;
-  try {
-    preview = await window.desktop.pickRoleImport();
-  } catch (err) {
-    showRolesStatus(cleanIpcError(err, '导入失败'), { error: true });
-    return;
-  } finally {
-    btn.disabled = false;
-  }
-  if (!preview || preview.canceled) return;
-  const listNames = names => names.map(n => `@${n}`).join('、');
-  const importCount = preview.created.length + preview.revived.length;
-  const canOverwrite = preview.replaceable.length > 0;
-  if (!importCount && !canOverwrite) {
-    const reason = preview.overwriteError ? `；无法覆盖：${preview.overwriteError}` : '';
-    showRolesStatus(`「${preview.fileName}」中的 ${preview.total} 个职位均已存在，未导入任何内容${reason}`, { error: true });
-    return;
-  }
-  const missingAgents = preview.unknownAgents.filter(u => !u.existing);
-  const missingIfOverwrite = preview.unknownAgents.filter(u => u.existing);
-  const describe = overwrite => {
-    const n = importCount + (overwrite ? preview.replaceable.length : 0);
-    return `将从「${preview.fileName}」导入 ${n} 个职位（共 ${preview.total} 个）。`;
-  };
-  openConfirmActionDialog({
-    title: '导入职位模板',
-    desc: describe(false),
-    warningLines: [
-      preview.created.length ? `新建：${listNames(preview.created)}` : '',
-      preview.revived.length ? `恢复已删除的职位：${listNames(preview.revived)}` : '',
-      preview.skipped.length
-        ? (canOverwrite
-          ? `同 ID 已存在：${listNames(preview.skipped)}（默认保留本地版本，可勾选下方选项用模板覆盖）`
-          : `同 ID 已存在，保留本地版本：${listNames(preview.skipped)}${preview.overwriteError ? `（无法覆盖：${preview.overwriteError}）` : ''}`)
-        : '',
-      missingAgents.length
-        ? `未检测到绑定的 Agent：${missingAgents.map(u => `@${u.name}（${u.profileId}）`).join('、')}，导入后请重新绑定`
-        : '',
-      canOverwrite && missingIfOverwrite.length
-        ? `覆盖后以下职位绑定的 Agent 未检测到：${missingIfOverwrite.map(u => `@${u.name}（${u.profileId}）`).join('、')}`
-        : '',
-    ],
-    option: canOverwrite
-      ? {
-          label: `用模板覆盖同 ID 的 ${preview.replaceable.length} 个本地职位（模板中提供的字段会替换本地值）`,
-          checked: !importCount,
-          onChange: checked => {
-            const descEl = el('confirm-dialog-desc');
-            if (descEl) descEl.textContent = describe(checked);
-            const confirmBtn = el('confirm-dialog-confirm');
-            if (confirmBtn) confirmBtn.disabled = !checked && !importCount;
-          },
-        }
-      : null,
-    confirmLabel: '导入',
-    busyLabel: '正在导入…',
-    tone: 'primary',
-    returnFocusEl: btn,
-    onConfirm: async ({ optionChecked } = {}) => {
-      setConfirmDialogBusy(true, '正在导入…');
-      try {
-        const res = await window.desktop.applyRoleImport(preview.token, { overwrite: optionChecked === true });
-        roles = res.roles;
-        // Overwritten roles must not keep stale unsaved edits from the old version.
-        for (const id of res.replacedIds || []) roleEdits.delete(id);
-        closeConfirmDialog({ restoreFocus: true });
-        renderRolesView();
-        const parts = [];
-        if (res.created) parts.push(`新建 ${res.created} 个`);
-        if (res.revived) parts.push(`恢复 ${res.revived} 个`);
-        if (res.replaced) parts.push(`覆盖 ${res.replaced} 个`);
-        if (res.skipped) parts.push(`跳过 ${res.skipped} 个`);
-        showRolesStatus(`✓ 导入完成：${parts.join('，') || '无变更'}`);
-      } catch (err) {
-        closeConfirmDialog({ restoreFocus: true });
-        showRolesStatus(cleanIpcError(err, '导入失败'), { error: true });
-      }
-    },
-  });
-};
-
-/**
- * "个性化执行" section of a role card: model override, ACP config overrides and role Skills.
- * Returns the element plus the Tom Select instances it created (so they can be destroyed).
- */
-function buildRoleExecSection(values) {
-  const pickers = new Set();
-  const track = picker => {
-    if (!picker) return;
-    pickers.add(picker);
-    rolePickers.add(picker);
-  };
-  const agent = agents.find(a => a.id === values.profileId) || null;
-
-  const section = document.createElement('fieldset');
-  section.className = 'role-exec';
-  const legend = document.createElement('legend');
-  legend.textContent = '个性化执行';
-  const hint = document.createElement('p');
-  hint.className = 'role-exec-hint';
-  hint.textContent = '仅对该职位的新任务生效，留空则跟随 Agent 默认；已创建的任务沿用创建时的配置。';
-  section.append(legend, hint);
-
-  // Model override (Tom Select: searchable + custom model ids).
-  const modelSel = document.createElement('select');
-  modelSel.className = 'role-model-select';
-  populateAgentModelSelectElement(modelSel, agent, values.config.model || '', { emptyLabel: '跟随 Agent 默认' });
-  const modelWrap = document.createElement('div');
-  modelWrap.className = 'role-picker-wrap';
-  modelWrap.append(modelSel);
-  const modelLabel = document.createElement('label');
-  modelLabel.append('模型', modelWrap);
-  section.append(modelLabel);
-  const modelPicker = createTomSelectForModel(modelSel, val => {
-    values.config.model = val || null;
-  }, { placeholder: '跟随 Agent 默认 / 搜索或输入模型 ID…' });
-  if (modelPicker) {
-    modelPicker.setValue(values.config.model || '', true);
-    track(modelPicker);
-  } else {
-    modelSel.onchange = () => { values.config.model = modelSel.value || null; };
-  }
-
-  // ACP session config overrides (e.g. reasoning effort), only those the Agent advertises.
-  const configOptions = (Array.isArray(agent?.configOptions) ? agent.configOptions : [])
-    .filter(cfg => cfg?.id && Array.isArray(cfg.options) && cfg.options.length)
-    .slice(0, 6);
-  if (configOptions.length) {
-    const grid = document.createElement('div');
-    grid.className = 'role-exec-grid';
-    for (const cfg of configOptions) {
-      const sel = document.createElement('select');
-      const inherited = agent.selectedConfig?.[cfg.id] || cfg.currentValue || '';
-      const inheritOpt = document.createElement('option');
-      inheritOpt.value = '';
-      inheritOpt.textContent = inherited ? `跟随 Agent 默认（${inherited}）` : '跟随 Agent 默认';
-      sel.append(inheritOpt);
-      const current = values.config.agentConfig?.[cfg.id] || '';
-      let hasCurrent = !current;
-      for (const optDef of cfg.options) {
-        const opt = document.createElement('option');
-        opt.value = String(optDef.value ?? '');
-        opt.textContent = optDef.name || String(optDef.value ?? '');
-        if (opt.value === current) hasCurrent = true;
-        sel.append(opt);
-      }
-      if (!hasCurrent) {
-        const stale = document.createElement('option');
-        stale.value = current;
-        stale.textContent = `${current}（Agent 未提供）`;
-        sel.append(stale);
-      }
-      sel.value = current;
-      sel.onchange = () => {
-        const next = { ...(values.config.agentConfig || {}) };
-        if (sel.value) next[cfg.id] = sel.value;
-        else delete next[cfg.id];
-        values.config.agentConfig = next;
-      };
-      const label = document.createElement('label');
-      label.title = cfg.description || cfg.name || cfg.id;
-      label.append(cfg.name || cfg.id, sel);
-      grid.append(label);
-    }
-    section.append(grid);
-  }
-
-  // Role Skills (multi-select). Unknown ids (skill removed / other project) stay visible.
-  const skillSel = document.createElement('select');
-  skillSel.multiple = true;
-  skillSel.className = 'role-skills-select';
-  const selectedSkills = new Set(values.config.skills || []);
-  const known = new Set();
-  for (const sk of installedSkills || []) {
-    if (!sk?.id || known.has(sk.id)) continue;
-    known.add(sk.id);
-    const opt = document.createElement('option');
-    opt.value = sk.id;
-    opt.textContent = sk.name && sk.name !== sk.id ? `${sk.name} (${sk.id})` : sk.id;
-    opt.selected = selectedSkills.has(sk.id);
-    skillSel.append(opt);
-  }
-  for (const id of selectedSkills) {
-    if (known.has(id)) continue;
-    const opt = document.createElement('option');
-    opt.value = id;
-    opt.textContent = `${id}（当前项目未找到）`;
-    opt.selected = true;
-    skillSel.append(opt);
-  }
-  const skillWrap = document.createElement('div');
-  skillWrap.className = 'role-picker-wrap';
-  skillWrap.append(skillSel);
-  const skillLabel = document.createElement('label');
-  skillLabel.append('职位 Skills（自动注入该职位的每个任务，最多 12 个）', skillWrap);
-  section.append(skillLabel);
-  const readSkills = raw => (Array.isArray(raw) ? raw : String(raw || '').split(',')).map(s => s.trim()).filter(Boolean);
-  if (typeof window.TomSelect === 'function') {
-    const skillPicker = new window.TomSelect(skillSel, {
-      plugins: ['remove_button'],
-      dropdownParent: 'body',
-      maxItems: 12,
-      maxOptions: null,
-      create: false,
-      hideSelected: true,
-      searchField: ['text', 'value'],
-      placeholder: known.size ? '搜索并添加 Skill…' : '未发现本地 Skill（.agents/skills 等）',
-      render: {
-        option: data => {
-          const div = document.createElement('div');
-          div.className = 'duo-ts-option';
-          div.textContent = data.text || data.value || '';
-          return div;
-        },
-        item: data => {
-          const div = document.createElement('div');
-          div.className = 'role-skill-item';
-          div.textContent = data.text || data.value || '';
-          return div;
-        },
-        no_results: () => {
-          const div = document.createElement('div');
-          div.className = 'no-results';
-          div.textContent = '没有匹配的 Skill';
-          return div;
-        },
-      },
-      onChange: raw => { values.config.skills = readSkills(raw); },
-    });
-    // Keep the saved order (Tom Select would otherwise follow <option> order).
-    skillPicker.setValue([...(values.config.skills || [])], true);
-    track(skillPicker);
-  } else {
-    skillSel.onchange = () => {
-      values.config.skills = [...skillSel.selectedOptions].map(o => o.value);
-    };
-  }
-
-  return { el: section, pickers };
-}
-
-function buildRoleCard(role, { isNew = false } = {}) {
-  // Edits write into roleDraft / roleEdits so re-renders (e.g. agent rescans) keep them.
-  const values = isNew ? role : (roleEdits.get(role.id) || cloneRoleForEdit(role));
-  const hadUnsavedEdits = !isNew && roleEdits.has(role.id);
-
-  const card = document.createElement('form');
-  card.className = isNew ? 'role-card is-new' : 'role-card';
-  card.dataset.roleId = role.id || '';
-  if (!isNew) {
-    const markDirty = () => {
-      roleEdits.set(role.id, values);
-      card.classList.add('is-dirty');
-    };
-    card.addEventListener('input', markDirty);
-    card.addEventListener('change', markDirty);
-    if (hadUnsavedEdits) card.classList.add('is-dirty');
-  }
-
-  const head = document.createElement('div');
-  head.className = 'role-card-head';
-  const h = document.createElement('strong');
-  h.textContent = isNew ? '新建职位' : `@${role.name}`;
-  const tags = document.createElement('div');
-  tags.className = 'role-card-tags';
-  if (!isNew) {
-    if (role.builtin) {
-      const builtinTag = document.createElement('span');
-      builtinTag.className = 'role-tag';
-      builtinTag.textContent = '内置';
-      tags.append(builtinTag);
-    }
-    const idTag = document.createElement('span');
-    idTag.className = 'mono-tag';
-    idTag.textContent = role.id;
-    tags.append(idTag);
-  }
-  head.append(h, tags);
-
-  const fields = [];
-
-  const nameInput = document.createElement('input');
-  nameInput.value = values.name || '';
-  nameInput.required = true;
-  nameInput.maxLength = 64;
-  nameInput.pattern = '[^\\s@]+';
-  nameInput.title = '职位名称不能包含空格或 @';
-  nameInput.placeholder = '例如：测试工程师';
-  nameInput.oninput = () => { values.name = nameInput.value; };
-  const nameLabel = document.createElement('label');
-  nameLabel.append('职位名称（用于 @ 指派，不含空格）', nameInput);
-
-  if (isNew) {
-    const idInput = document.createElement('input');
-    idInput.value = values.id || '';
-    idInput.required = true;
-    idInput.maxLength = 40;
-    idInput.pattern = '[a-z][a-z0-9_\\-]{0,39}';
-    idInput.placeholder = '例如：qa';
-    idInput.className = 'mono-input';
-    idInput.oninput = () => { values.id = idInput.value.trim(); };
-    const idLabel = document.createElement('label');
-    idLabel.append('职位 ID（创建后不可修改）', idInput);
-    const row = document.createElement('div');
-    row.className = 'role-card-row';
-    row.append(nameLabel, idLabel);
-    fields.push(row);
-  } else {
-    fields.push(nameLabel);
-  }
-
-  const descInput = document.createElement('textarea');
-  descInput.rows = 2;
-  descInput.maxLength = 400;
-  descInput.value = values.description || '';
-  descInput.placeholder = '职责说明，主控会据此决定把任务派给谁';
-  descInput.oninput = () => { values.description = descInput.value; };
-  const descLabel = document.createElement('label');
-  descLabel.append('职责描述', descInput);
-  fields.push(descLabel);
-
-  const profileSelect = document.createElement('select');
-  const knownAgent = agents.some(a => a.id === values.profileId);
-  if (values.profileId && !knownAgent) {
-    const opt = document.createElement('option');
-    opt.value = values.profileId;
-    opt.textContent = `${values.profileId}（未检测到）`;
-    opt.selected = true;
-    profileSelect.append(opt);
-  }
-  for (const a of agents) {
-    const opt = document.createElement('option');
-    opt.value = a.id;
-    opt.textContent = `${a.name}${a.canExecute ? '' : '（不可用）'}`;
-    opt.selected = a.id === values.profileId;
-    profileSelect.append(opt);
-  }
-  const profileLabel = document.createElement('label');
-  profileLabel.append('绑定执行 Agent', profileSelect);
-
-  const modeSelect = document.createElement('select');
-  for (const [val, text] of [['read-only', '只读模式（read-only）'], ['workspace-write', '隔离 Worktree 写模式（workspace-write）']]) {
-    const opt = document.createElement('option');
-    opt.value = val;
-    opt.textContent = text;
-    opt.selected = val === values.mode;
-    modeSelect.append(opt);
-  }
-  modeSelect.onchange = () => { values.mode = modeSelect.value; };
-  const modeLabel = document.createElement('label');
-  modeLabel.append('默认工作模式', modeSelect);
-  fields.push(profileLabel, modeLabel);
-
-  // Model / ACP options depend on the bound Agent, so the section is rebuilt when it changes.
-  let execSection = buildRoleExecSection(values);
-  fields.push(execSection.el);
-  profileSelect.onchange = () => {
-    values.profileId = profileSelect.value;
-    // Model ids and config options are Agent-specific; drop overrides made for the old Agent.
-    values.config.model = null;
-    values.config.agentConfig = {};
-    destroyRolePickers(execSection.pickers);
-    const next = buildRoleExecSection(values);
-    execSection.el.replaceWith(next.el);
-    execSection = next;
-  };
-
-  const capsField = document.createElement('fieldset');
-  capsField.className = 'role-caps';
-  const capsLegend = document.createElement('legend');
-  capsLegend.textContent = '职位能力（用于自动选择审查 / 返工职位）';
-  const capsList = document.createElement('div');
-  capsList.className = 'role-caps-list';
-  for (const cap of roleCapabilities) {
-    const chip = document.createElement('label');
-    chip.className = 'role-cap-chip';
-    const box = document.createElement('input');
-    box.type = 'checkbox';
-    box.value = cap.id;
-    box.checked = values.config.capabilities.includes(cap.id);
-    box.onchange = () => {
-      const set = new Set(values.config.capabilities);
-      if (box.checked) set.add(cap.id);
-      else set.delete(cap.id);
-      values.config.capabilities = roleCapabilities.map(c => c.id).filter(id => set.has(id));
-    };
-    const text = document.createElement('span');
-    text.textContent = cap.label;
-    chip.append(box, text);
-    capsList.append(chip);
-  }
-  capsField.append(capsLegend, capsList);
-  fields.push(capsField);
-
-  const instrInput = document.createElement('textarea');
-  instrInput.rows = 3;
-  instrInput.maxLength = 4000;
-  instrInput.value = values.instructions || '';
-  instrInput.placeholder = '执行该职位任务时注入给 Agent 的固定指令';
-  instrInput.oninput = () => { values.instructions = instrInput.value; };
-  const instrLabel = document.createElement('label');
-  instrLabel.append('职位指令', instrInput);
-  fields.push(instrLabel);
-
-  const status = document.createElement('span');
-  status.className = 'muted role-card-status';
-  const setStatus = (text, { error = false, transient = false } = {}) => {
-    status.textContent = text;
-    status.classList.toggle('is-error', error);
-    if (transient) setTimeout(() => { if (status.textContent === text) status.textContent = ''; }, 1500);
-  };
-
-  const actions = document.createElement('div');
-  actions.className = 'btn-row';
-  const saveBtn = document.createElement('button');
-  saveBtn.type = 'submit';
-  saveBtn.className = isNew ? 'btn-primary small' : 'btn-secondary small';
-  saveBtn.textContent = isNew ? '创建职位' : '保存职位绑定';
-
-  if (isNew) {
-    const cancelBtn = document.createElement('button');
-    cancelBtn.type = 'button';
-    cancelBtn.className = 'btn-secondary small';
-    cancelBtn.textContent = '取消';
-    cancelBtn.onclick = () => {
-      roleDraft = null;
-      renderRolesView();
-    };
-    actions.append(cancelBtn);
-  } else {
-    if (role.builtin) {
-      const resetBtn = document.createElement('button');
-      resetBtn.type = 'button';
-      resetBtn.className = 'btn-secondary small';
-      resetBtn.textContent = '恢复默认';
-      resetBtn.title = '恢复内置的名称、描述、指令、模式与能力（保留绑定的 Agent）';
-      resetBtn.onclick = async () => {
-        resetBtn.disabled = true;
-        try {
-          roles = await window.desktop.resetRole(role.id);
-          roleEdits.delete(role.id);
-          renderRolesView();
-        } catch (err) {
-          setStatus(cleanIpcError(err, '恢复失败'), { error: true });
-          resetBtn.disabled = false;
-        }
-      };
-      actions.append(resetBtn);
-    }
-    const deleteBtn = document.createElement('button');
-    deleteBtn.type = 'button';
-    deleteBtn.className = 'btn-danger-ghost small';
-    deleteBtn.textContent = '删除';
-    deleteBtn.onclick = () => {
-      openConfirmActionDialog({
-        title: '确认删除职位',
-        desc: `确定要删除职位「@${role.name}」吗？`,
-        warningLines: [
-          '删除后无法再通过 @ 指派该职位，主控也不会再向它派发任务。',
-          '历史任务的执行者与职位名称保持不变。',
-          role.builtin ? '内置职位可通过重新创建同 ID 职位恢复。' : '',
-        ],
-        confirmLabel: '删除职位',
-        busyLabel: '正在删除…',
-        returnFocusEl: deleteBtn,
-        onConfirm: async () => {
-          setConfirmDialogBusy(true, '正在删除…');
-          try {
-            roles = await window.desktop.deleteRole(role.id);
-            roleEdits.delete(role.id);
-            closeConfirmDialog({ restoreFocus: false });
-            renderRolesView();
-          } catch (err) {
-            closeConfirmDialog({ restoreFocus: true });
-            setStatus(cleanIpcError(err, '删除失败'), { error: true });
-          }
-        },
-      });
-    };
-    actions.append(deleteBtn);
-  }
-  actions.append(saveBtn);
-
-  const foot = document.createElement('div');
-  foot.className = 'role-card-foot';
-  foot.append(status, actions);
-
-  card.onsubmit = async e => {
-    e.preventDefault();
-    saveBtn.disabled = true;
-    const payload = {
-      id: isNew ? String(values.id || '').trim() : role.id,
-      name: String(values.name || '').trim(),
-      description: String(values.description || '').trim(),
-      profileId: values.profileId,
-      mode: values.mode,
-      instructions: String(values.instructions || '').trim(),
-      config: {
-        capabilities: [...values.config.capabilities],
-        model: values.config.model || null,
-        agentConfig: { ...(values.config.agentConfig || {}) },
-        skills: [...(values.config.skills || [])],
-      },
-    };
-    try {
-      if (isNew) {
-        roles = await window.desktop.createRole(payload);
-        roleDraft = null;
-      } else {
-        roles = await window.desktop.saveRole(payload);
-        roleEdits.delete(role.id);
-      }
-      renderRolesView();
-      if (!isNew) {
-        const refreshed = el('roles-grid')?.querySelector(`.role-card[data-role-id="${CSS.escape(role.id)}"] .role-card-status`);
-        if (refreshed) {
-          refreshed.textContent = '已保存';
-          setTimeout(() => { if (refreshed.textContent === '已保存') refreshed.textContent = ''; }, 1500);
-        }
-      }
-    } catch (err) {
-      setStatus(cleanIpcError(err, isNew ? '创建失败' : '保存失败'), { error: true });
-    } finally {
-      saveBtn.disabled = false;
-    }
-  };
-
-  card.append(head, ...fields, foot);
-  return card;
-}
-
-function renderRolesView() {
-  const grid = el('roles-grid');
-  if (!grid) return;
-  if (!roleCapabilitiesLoaded) {
-    void ensureRoleCapabilities().then(() => { if (roleCapabilitiesLoaded) renderRolesView(); });
-  }
-  const newBtn = el('roles-new');
-  if (newBtn) newBtn.disabled = Boolean(roleDraft);
-  destroyRolePickers();
-  for (const id of [...roleEdits.keys()]) {
-    if (!roles.some(r => r.id === id)) roleEdits.delete(id);
-  }
-  const cards = roles.map(role => buildRoleCard(role));
-  if (roleDraft) cards.unshift(buildRoleCard(roleDraft, { isNew: true }));
-  if (!cards.length) {
-    const empty = document.createElement('p');
-    empty.className = 'muted roles-empty';
-    empty.textContent = '暂无职位，点击右上角「新建职位」添加。';
-    cards.push(empty);
-  }
-  grid.replaceChildren(...cards);
-}
 
 // ===== @Mention Autocomplete, Fuse.js File Search & Attachments =====
 let mentionQuery = null;
@@ -14608,1782 +13603,252 @@ function syncComposerModelPicker() {
 initComposerModelPicker();
 
 // ===== Model Display & Codex Desktop Settings Panel =====
-function displaySettings(settings, opts = {}) {
-  lastModelSettings = settings;
-  const provider = settings.provider || 'openai';
-  const hint = PROVIDER_HINTS[provider] || PROVIDER_HINTS.openai;
-  const isAcp = provider === 'acp';
-  const isReady = Boolean(settings.model) && (settings.hasKey || (provider === 'openai-compatible' && settings.isLoopback));
-
-  // Composer bottom pill dot + Right panel summary
-  const dot = (el('composer-model-pill') || el('composer-source-pill'))?.querySelector('.pill-dot');
-  if (dot) dot.classList.toggle('ready', isReady);
-  if (isAcp) {
-    const acpName = settings.acpAgent?.name || settings.model || '未选择';
-    const acpModelLabel = settings.acpAgent?.model ? ` · ${settings.acpAgent.model}` : '';
-    el('ins-model-summary').textContent =
-      `驱动方式: 本地 ACP Agent（免 API Key）\n主 Agent: ${acpName}${acpModelLabel}\n状态: ${settings.hasKey ? '✓ 已就绪（复用本机 CLI 登录态）' : '未检测到可执行 ACP CLI'}`;
-  } else {
-    el('ins-model-summary').textContent =
-      `提供方: ${hint.label}\n模型: ${settings.model || '未配置'}\n密钥: ${settings.hasKey ? '已安全配置' : (provider === 'openai-compatible' && settings.isLoopback ? '本机环回免 Key' : '未配置')}`;
-  }
-
-  const statusText = isAcp
-    ? (settings.hasKey
-        ? `✓ 已启用本地 ACP：${settings.acpAgent?.name || settings.model}${settings.acpAgent?.model ? ` · ${settings.acpAgent.model}` : ''}（免 API Key）`
-        : '请选择一个本机已安装且可执行的 ACP Agent 及模型')
-    : settings.hasKey
-    ? `✓ ${hint.label} API Key 已安全配置`
-    : provider === 'openai-compatible' && settings.isLoopback
-    ? '✓ 本机环回端点可免 Key 使用（如需鉴权可录入 API Key）'
-    : `等待配置 ${hint.label} API Key（点击「录入 API Key」）`;
-
-  syncSettingsModelForm(settings, statusText);
-  if (!opts.skipCatalogRefresh) {
-    void refreshComposerModels();
-  }
-}
-
-function switchSettingsSection(section) {
-  for (const b of document.querySelectorAll('.settings-nav-item')) {
-    const isCurrent = b.dataset.section === section;
-    b.classList.toggle('active', isCurrent);
-    b.setAttribute('aria-selected', String(isCurrent));
-  }
-  let targetSec = null;
-  for (const id of ['general', 'models', 'orchestration', 'workspace', 'security', 'agents', 'plugins']) {
-    const node = el('set-sec-' + id);
-    cancelFadeAnimation(node);
-    const show = id === section;
-    node.classList.toggle('hidden', !show);
-    if (show) targetSec = node;
-  }
-  if (targetSec) runSubtleFadeIn(targetSec, 100);
-  if (section === 'models') void loadProviderModels();
-  if (section === 'agents') {
-    void refreshAgyCliStatus();
-    renderSettingsAgents();
-  }
-  if (section === 'plugins') {
-    renderSettingsPlugins();
-    void refreshPlugins();
-  }
-  if (section === 'security') {
-    void loadRuntimeMeta();
-    void loadComplianceStatus();
-    void loadDiagnosticLogs();
-  }
-}
-
-for (const b of document.querySelectorAll('.settings-nav-item')) {
-  b.onclick = () => switchSettingsSection(b.dataset.section);
-}
-
-let toastTimer = null;
-function showSettingsToast(text = '✓ 已保存') {
-  el('settings-toast').textContent = text;
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el('settings-toast').textContent = ''; }, 1800);
-}
-
-function renderInspectorPolicySummary() {
-  const kv = el('ins-policy-kv');
-  if (!kv) return;
-  const rows = [
-    ['并发上限', `${appSettings.maxConcurrency} 个活动子任务`],
-    ['最大委派深度', `${appSettings.maxDelegationDepth} 层`],
-    ['自动重试 / 修复', `最多 ${appSettings.maxRetriesPerTask} 次 / ${appSettings.maxRepairRounds} 轮`],
-    ['默认执行模式', appSettings.defaultTaskMode === 'workspace-write' ? '隔离 Worktree' : '只读'],
-    ['Git 自动推送', '禁止（需人工合并审批）'],
-    ['ACP 合规保护', `单账号并发 ${appSettings.acpMaxConcurrencyPerAgent ?? 1} · ≤${appSettings.acpMaxRequestsPerHour ?? 30}次/时 · 熔断 ${appSettings.acpCooldownOnRateLimitMin ?? 15}m`],
-  ];
-  kv.replaceChildren();
-  for (const [k, v] of rows) {
-    const div = document.createElement('div');
-    const dt = document.createElement('dt');
-    dt.textContent = k;
-    const dd = document.createElement('dd');
-    dd.textContent = v;
-    div.append(dt, dd);
-    kv.append(div);
-  }
-}
-
-function renderSettingsPanel() {
-  for (const btn of el('seg-theme').querySelectorAll('button')) {
-    btn.classList.toggle('active', btn.dataset.val === appSettings.theme);
-  }
-  for (const btn of el('seg-density').querySelectorAll('button')) {
-    btn.classList.toggle('active', btn.dataset.val === appSettings.density);
-  }
-  el('set-auto-expand').checked = Boolean(appSettings.autoExpandOutput);
-  el('set-confirm-quit').checked = Boolean(appSettings.confirmOnQuit);
-
-  el('set-plan-timeout').value = String(appSettings.planningTimeoutSec);
-  el('set-max-concurrency').value = String(appSettings.maxConcurrency);
-  el('set-max-depth').value = String(appSettings.maxDelegationDepth);
-  el('set-max-retries').value = String(appSettings.maxRetriesPerTask);
-  el('set-max-repairs').value = String(appSettings.maxRepairRounds);
-  el('set-max-tasks').value = String(appSettings.maxTasksPerRun);
-  el('set-task-timeout').value = String(appSettings.taskTimeoutSec);
-  el('set-auto-dispatch').checked = Boolean(appSettings.autoDispatchReady);
-
-  el('set-default-mode').value = appSettings.defaultTaskMode;
-  if (el('set-default-runtime-mode')) {
-    el('set-default-runtime-mode').value = normalizeRuntimeModeValue(appSettings.defaultRuntimeMode);
-  }
-  if (el('set-default-interaction-mode')) {
-    el('set-default-interaction-mode').value = normalizeInteractionModeValue(appSettings.defaultInteractionMode);
-  }
-  if (el('set-autopilot-mode')) {
-    el('set-autopilot-mode').checked = Boolean(appSettings.autopilotMode);
-  }
-  if (el('set-auto-accept-delivery')) {
-    el('set-auto-accept-delivery').checked = Boolean(appSettings.autoAcceptDelivery);
-  }
-  syncComposerModeControls();
-  el('set-wt-mode').value = appSettings.worktreeRootMode;
-  el('set-wt-dir-desc').textContent = appSettings.worktreeRootMode === 'custom' && appSettings.customWorktreeDir
-    ? `自定义目录：${appSettings.customWorktreeDir}`
-    : '当前使用系统临时目录（tmpdir/super-agent-worktrees）';
-  el('set-protect-dirty').checked = Boolean(appSettings.protectDirtyWorktree);
-  el('set-require-merge-approval').checked = Boolean(appSettings.requireMergeApproval);
-  el('set-preserve-failed').checked = Boolean(appSettings.preserveFailedWorktree);
-
-  el('set-approval-ttl').value = String(appSettings.approvalTtlMin);
-  el('set-cancel-grace').value = String(appSettings.cancelGraceSec);
-  if (el('set-acp-max-concurrency')) el('set-acp-max-concurrency').value = String(appSettings.acpMaxConcurrencyPerAgent ?? 1);
-  if (el('set-acp-min-interval')) el('set-acp-min-interval').value = String(appSettings.acpMinIntervalSec ?? 3);
-  if (el('set-acp-max-rph')) el('set-acp-max-rph').value = String(appSettings.acpMaxRequestsPerHour ?? 30);
-  if (el('set-acp-cooldown-min')) el('set-acp-cooldown-min').value = String(appSettings.acpCooldownOnRateLimitMin ?? 15);
-  renderInspectorPolicySummary();
-  renderRecentProjects();
-  renderDuoSettingsSection();
-}
-
-function ensureDuoSettingsModelPickers() {
-  if (!setDuoLeadModelPicker && el('set-duo-lead-model')) {
-    setDuoLeadModelPicker = createTomSelectForModel(el('set-duo-lead-model'), val => {
-      void updateAppSettings({ duoDefaultLeadModel: val });
-    });
-  }
-  if (!setDuoBuilderModelPicker && el('set-duo-builder-model')) {
-    setDuoBuilderModelPicker = createTomSelectForModel(el('set-duo-builder-model'), val => {
-      void updateAppSettings({ duoDefaultBuilderModel: val });
-    });
-  }
-  if (!setDuoNewLeadModelPicker && el('set-duo-new-lead-model')) {
-    setDuoNewLeadModelPicker = createTomSelectForModel(el('set-duo-new-lead-model'), () => {}, {
-      placeholder: '主导者模型（可选）',
-    });
-  }
-  if (!setDuoNewBuilderModelPicker && el('set-duo-new-builder-model')) {
-    setDuoNewBuilderModelPicker = createTomSelectForModel(el('set-duo-new-builder-model'), () => {}, {
-      placeholder: '施工方模型（可选）',
-    });
-  }
-}
-
-function renderDuoSettingsSection() {
-  populateDuoSelectElement(el('set-duo-lead'), appSettings.duoDefaultLeadAgentId || '', {
-    includeEmptyOption: true,
-    availableOnly: false,
-  });
-  populateDuoSelectElement(el('set-duo-builder'), appSettings.duoDefaultBuilderAgentId || '', {
-    includeEmptyOption: true,
-    availableOnly: false,
-  });
-  const prevNewLead = el('set-duo-new-lead')?.value || '';
-  const prevNewBuilder = el('set-duo-new-builder')?.value || '';
-  populateDuoSelectElement(el('set-duo-new-lead'), prevNewLead, {
-    includeEmptyOption: true,
-    availableOnly: true,
-  });
-  populateDuoSelectElement(el('set-duo-new-builder'), prevNewBuilder, {
-    includeEmptyOption: true,
-    availableOnly: true,
-  });
-  ensureDuoSettingsModelPickers();
-
-  const defaultLeadProfile = agents.find(a => a.id === (appSettings.duoDefaultLeadAgentId || '')) || null;
-  const defaultBuilderProfile = agents.find(a => a.id === (appSettings.duoDefaultBuilderAgentId || '')) || null;
-  syncModelTomSelect(setDuoLeadModelPicker, el('set-duo-lead-model'), defaultLeadProfile, appSettings.duoDefaultLeadModel || '');
-  syncModelTomSelect(setDuoBuilderModelPicker, el('set-duo-builder-model'), defaultBuilderProfile, appSettings.duoDefaultBuilderModel || '');
-
-  const newLeadProfile = agents.find(a => a.id === (el('set-duo-new-lead')?.value || '')) || null;
-  const newBuilderProfile = agents.find(a => a.id === (el('set-duo-new-builder')?.value || '')) || null;
-  syncModelTomSelect(setDuoNewLeadModelPicker, el('set-duo-new-lead-model'), newLeadProfile, el('set-duo-new-lead-model')?.value || '');
-  syncModelTomSelect(setDuoNewBuilderModelPicker, el('set-duo-new-builder-model'), newBuilderProfile, el('set-duo-new-builder-model')?.value || '');
-
-  if (el('set-duo-max-rounds')) {
-    el('set-duo-max-rounds').value = String(appSettings.duoDefaultMaxRounds || 4);
-  }
-
-  const listEl = el('set-duo-presets-list');
-  if (!listEl) return;
-  const presets = getAllDuoPresets();
-  if (!presets.length) {
-    const empty = document.createElement('div');
-    empty.className = 'muted';
-    empty.textContent = '暂无预设';
-    listEl.replaceChildren(empty);
-    return;
-  }
-
-  listEl.replaceChildren(...presets.map(preset => {
-    const row = document.createElement('div');
-    row.className = 'set-duo-preset-item';
-    const info = document.createElement('div');
-    info.className = 'set-duo-preset-info';
-    const title = document.createElement('strong');
-    title.textContent = preset.name + (preset.builtin ? '（内置）' : '');
-    const leadLabel = agents.find(a => a.id === preset.leadAgentId)?.name || preset.leadAgentId;
-    const builderLabel = agents.find(a => a.id === preset.builderAgentId)?.name || preset.builderAgentId;
-    const leadModelNote = preset.leadModel ? ` (${preset.leadModel})` : '';
-    const builderModelNote = preset.builderModel ? ` (${preset.builderModel})` : '';
-    const sub = document.createElement('span');
-    sub.textContent = `主导者：${leadLabel}${leadModelNote} · 施工方：${builderLabel}${builderModelNote} · 最多 ${preset.maxRounds || 4} 轮`;
-    info.append(title, sub);
-    row.append(info);
-
-    const acts = document.createElement('div');
-    acts.className = 'set-duo-preset-actions';
-    const applyBtn = document.createElement('button');
-    applyBtn.type = 'button';
-    applyBtn.className = 'btn-secondary small';
-    applyBtn.textContent = '设为当前';
-    applyBtn.onclick = () => {
-      duoConfig = {
-        leadAgentId: preset.leadAgentId,
-        builderAgentId: preset.builderAgentId,
-        leadModel: preset.leadModel || '',
-        builderModel: preset.builderModel || '',
-        maxRounds: preset.maxRounds || 4,
-        acceptanceCriteria: preset.acceptanceCriteria || '',
-        presetId: preset.id,
-      };
-      saveDuoConfigLocal();
-      executionMode = 'duo';
-      localStorage.setItem('super-agent.executionMode', 'duo');
-      renderExecutionModePill();
-      showSettingsToast(`已应用预设「${preset.name}」`);
-    };
-    acts.append(applyBtn);
-
-    if (!preset.builtin) {
-      const editBtn = document.createElement('button');
-      editBtn.type = 'button';
-      editBtn.className = 'btn-secondary small';
-      editBtn.textContent = '编辑';
-      editBtn.onclick = () => {
-        if (el('set-duo-new-name')) el('set-duo-new-name').value = preset.name;
-        if (el('set-duo-new-lead')) el('set-duo-new-lead').value = preset.leadAgentId;
-        if (el('set-duo-new-builder')) el('set-duo-new-builder').value = preset.builderAgentId;
-        ensureDuoSettingsModelPickers();
-        const lProfile = agents.find(a => a.id === preset.leadAgentId) || null;
-        const bProfile = agents.find(a => a.id === preset.builderAgentId) || null;
-        syncModelTomSelect(setDuoNewLeadModelPicker, el('set-duo-new-lead-model'), lProfile, preset.leadModel || '');
-        syncModelTomSelect(setDuoNewBuilderModelPicker, el('set-duo-new-builder-model'), bProfile, preset.builderModel || '');
-        if (el('set-duo-new-rounds')) el('set-duo-new-rounds').value = String(preset.maxRounds || 4);
-        const addBtn = el('set-duo-add-preset-btn');
-        if (addBtn) {
-          addBtn.dataset.editingPresetId = preset.id;
-          addBtn.textContent = '保存修改';
-        }
-      };
-
-      const delBtn = document.createElement('button');
-      delBtn.type = 'button';
-      delBtn.className = 'btn-danger-ghost small';
-      delBtn.textContent = '删除';
-      delBtn.onclick = async () => {
-        const nextPresets = (appSettings.duoPresets || []).filter(p => p.id !== preset.id);
-        await updateAppSettings({ duoPresets: nextPresets });
-        await refreshDuoPresets();
-      };
-      acts.append(editBtn, delBtn);
-    }
-
-    row.append(acts);
-    return row;
-  }));
-}
-
-async function updateAppSettings(patch) {
-  try {
-    appSettings = await window.desktop.saveSettings(patch);
-    applyAppearance(appSettings);
-    renderSettingsPanel();
-    displayDrafts();
-    notifyPluginViewSubscribers({ type: 'host.context_changed', context: getCurrentPluginHostContext() });
-    showSettingsToast('✓ 已保存');
-    return appSettings;
-  } catch {
-    showSettingsToast('保存失败');
-    return appSettings;
-  }
-}
-
-for (const btn of el('seg-theme').querySelectorAll('button')) {
-  btn.onclick = () => void updateAppSettings({ theme: btn.dataset.val });
-}
-for (const btn of el('seg-density').querySelectorAll('button')) {
-  btn.onclick = () => void updateAppSettings({ density: btn.dataset.val });
-}
-el('set-auto-expand').onchange = e => void updateAppSettings({ autoExpandOutput: e.target.checked });
-el('set-confirm-quit').onchange = e => void updateAppSettings({ confirmOnQuit: e.target.checked });
-el('set-plan-timeout').onchange = e => void updateAppSettings({ planningTimeoutSec: Number(e.target.value) });
-el('set-max-concurrency').onchange = e => void updateAppSettings({ maxConcurrency: Number(e.target.value) });
-el('set-max-depth').onchange = e => void updateAppSettings({ maxDelegationDepth: Number(e.target.value) });
-el('set-max-retries').onchange = e => void updateAppSettings({ maxRetriesPerTask: Number(e.target.value) });
-el('set-max-repairs').onchange = e => void updateAppSettings({ maxRepairRounds: Number(e.target.value) });
-el('set-max-tasks').onchange = e => void updateAppSettings({ maxTasksPerRun: Number(e.target.value) });
-el('set-task-timeout').onchange = e => void updateAppSettings({ taskTimeoutSec: Number(e.target.value) });
-el('set-auto-dispatch').onchange = e => void updateAppSettings({ autoDispatchReady: e.target.checked });
-el('set-duo-lead')?.addEventListener('change', e => void updateAppSettings({ duoDefaultLeadAgentId: e.target.value, duoDefaultLeadModel: '' }));
-el('set-duo-builder')?.addEventListener('change', e => void updateAppSettings({ duoDefaultBuilderAgentId: e.target.value, duoDefaultBuilderModel: '' }));
-el('set-duo-new-lead')?.addEventListener('change', e => {
-  ensureDuoSettingsModelPickers();
-  const profile = agents.find(a => a.id === e.target.value) || null;
-  syncModelTomSelect(setDuoNewLeadModelPicker, el('set-duo-new-lead-model'), profile, '');
+const settingsPanel = window.createSettingsPanel({
+  el,
+  desktop: window.desktop,
+  PROVIDER_HINTS,
+  getAppSettings: () => appSettings,
+  setAppSettings: val => { appSettings = val; },
+  getLastModelSettings: () => lastModelSettings,
+  setLastModelSettings: val => { lastModelSettings = val; },
+  getAgents: () => agents,
+  getInstalledPlugins: () => installedPlugins,
+  getPendingPluginToggleKeys: () => pendingPluginToggleKeys,
+  applyPluginSnapshot: (...args) => applyPluginSnapshot(...args),
+  refreshPlugins: (...args) => refreshPlugins(...args),
+  applyAppearance: (...args) => applyAppearance(...args),
+  cancelFadeAnimation,
+  runSubtleFadeIn,
+  renderRecentProjects: () => renderRecentProjects(),
+  normalizeRuntimeModeValue,
+  normalizeInteractionModeValue,
+  syncComposerModeControls: () => syncComposerModeControls(),
+  createTomSelectForModel: (...args) => createTomSelectForModel(...args),
+  populateAgentModelSelectElement: (...args) => populateAgentModelSelectElement(...args),
+  syncModelTomSelect: (...args) => syncModelTomSelect(...args),
+  populateDuoSelectElement: (...args) => populateDuoSelectElement(...args),
+  getAllDuoPresets: () => getAllDuoPresets(),
+  setDuoConfig: val => { duoConfig = val; },
+  saveDuoConfigLocal: () => saveDuoConfigLocal(),
+  setExecutionMode: val => { executionMode = val; },
+  renderExecutionModePill: () => renderExecutionModePill(),
+  refreshDuoPresets: () => refreshDuoPresets(),
+  refreshComposerModels: () => refreshComposerModels(),
+  displayDrafts: (...args) => displayDrafts(...args),
+  notifyPluginViewSubscribers: (...args) => notifyPluginViewSubscribers(...args),
+  getCurrentPluginHostContext: () => getCurrentPluginHostContext(),
+  cleanIpcError: (...args) => cleanIpcError(...args),
+  switchView: (...args) => switchView(...args),
+  scan: () => scan(),
+  agentAuthFlows,
+  agentAuthDraftCodes,
+  getAgyCliInstallState: () => agyCliInstallState,
+  setAgyCliInstallState: val => { agyCliInstallState = val; },
+  getAgyCliAvailability: () => agyCliAvailability,
+  setAgyCliAvailability: val => { agyCliAvailability = val; },
 });
-el('set-duo-new-builder')?.addEventListener('change', e => {
-  ensureDuoSettingsModelPickers();
-  const profile = agents.find(a => a.id === e.target.value) || null;
-  syncModelTomSelect(setDuoNewBuilderModelPicker, el('set-duo-new-builder-model'), profile, '');
+
+function displaySettings(settings, opts) { return settingsPanel.displaySettings(settings, opts); }
+function switchSettingsSection(section) { return settingsPanel.switchSettingsSection(section); }
+function showSettingsToast(text) { return settingsPanel.showSettingsToast(text); }
+function renderInspectorPolicySummary() { return settingsPanel.renderInspectorPolicySummary(); }
+function renderSettingsPanel() { return settingsPanel.renderSettingsPanel(); }
+function renderDuoSettingsSection() { return settingsPanel.renderDuoSettingsSection(); }
+function updateAppSettings(patch) { return settingsPanel.updateAppSettings(patch); }
+function loadRuntimeMeta() { return settingsPanel.loadRuntimeMeta(); }
+function loadComplianceStatus() { return settingsPanel.loadComplianceStatus(); }
+function loadDiagnosticLogs() { return settingsPanel.loadDiagnosticLogs(); }
+function renderAgyCliBanner() { return settingsPanel.renderAgyCliBanner(); }
+function refreshAgyCliStatus() { return settingsPanel.refreshAgyCliStatus(); }
+function renderSettingsAgents() { return settingsPanel.renderSettingsAgents(); }
+function renderSettingsPlugins() { return settingsPanel.renderSettingsPlugins(); }
+
+// ===== Task Templates & Batch Delegation Modal (Stage 4) =====
+const taskTemplatesModal = window.createTaskTemplatesModal({
+  el,
+  desktop: window.desktop,
+  getRoles: () => roles || [],
+  getAutopilotDefault: () => Boolean(getEffectiveAutopilotMode?.(currentDraft()) ?? appSettings?.autopilotMode),
+  onFillComposer: ({ goal, autopilotMode }) => {
+    switchView('workspace');
+    if (typeof autopilotMode === 'boolean' && typeof setActiveConversationModes === 'function') {
+      void setActiveConversationModes({ autopilotMode });
+    }
+    const ta = el('draft');
+    if (ta) {
+      ta.value = goal || '';
+      ta.dispatchEvent(new Event('input'));
+      ta.focus();
+    }
+  },
+  onCreateDelegatedTask: opts => createDelegatedTask(opts),
+  onOpenTaskBoard: () => {
+    const tbView = (enabledPluginViews || []).find(v => v.pluginId === 'task-board');
+    if (tbView) switchView(`plugin:${tbView.key}`);
+  },
 });
-el('set-duo-max-rounds')?.addEventListener('change', e => void updateAppSettings({ duoDefaultMaxRounds: Number(e.target.value) }));
-el('set-duo-add-preset-btn')?.addEventListener('click', async () => {
-  const addBtn = el('set-duo-add-preset-btn');
-  const editingId = addBtn?.dataset.editingPresetId || '';
-  const name = String(el('set-duo-new-name')?.value || '').trim();
-  const leadAgentId = String(el('set-duo-new-lead')?.value || '').trim();
-  const builderAgentId = String(el('set-duo-new-builder')?.value || '').trim();
-  const leadModel = String(el('set-duo-new-lead-model')?.value || '').trim();
-  const builderModel = String(el('set-duo-new-builder-model')?.value || '').trim();
-  const maxRounds = Math.min(12, Math.max(1, Number(el('set-duo-new-rounds')?.value || 4) || 4));
-  if (!name || !leadAgentId || !builderAgentId) {
-    showSettingsToast('请填写预设名称并选择主导者与施工方');
-    return;
-  }
-  const existing = Array.isArray(appSettings.duoPresets) ? appSettings.duoPresets : [];
-  let nextPresets;
-  if (editingId) {
-    nextPresets = existing.map(p => (p.id === editingId ? { ...p, name, leadAgentId, builderAgentId, leadModel, builderModel, maxRounds } : p));
-    delete addBtn.dataset.editingPresetId;
-    addBtn.textContent = '新增预设';
-  } else {
-    nextPresets = [...existing, { id: `preset-${crypto.randomUUID().slice(0, 8)}`, name, leadAgentId, builderAgentId, leadModel, builderModel, maxRounds, acceptanceCriteria: '' }];
-  }
-  if (el('set-duo-new-name')) el('set-duo-new-name').value = '';
-  syncModelTomSelect(setDuoNewLeadModelPicker, el('set-duo-new-lead-model'), agents.find(a => a.id === leadAgentId) || null, '');
-  syncModelTomSelect(setDuoNewBuilderModelPicker, el('set-duo-new-builder-model'), agents.find(a => a.id === builderAgentId) || null, '');
-  await updateAppSettings({ duoPresets: nextPresets });
-  await refreshDuoPresets();
+el('composer-templates-btn')?.addEventListener('click', () => {
+  taskTemplatesModal.open({ tab: 'templates' });
 });
-el('set-default-mode').onchange = e => void updateAppSettings({ defaultTaskMode: e.target.value });
-if (el('set-default-runtime-mode')) {
-  el('set-default-runtime-mode').onchange = e => void updateAppSettings({ defaultRuntimeMode: e.target.value });
-}
-if (el('set-default-interaction-mode')) {
-  el('set-default-interaction-mode').onchange = e => void updateAppSettings({ defaultInteractionMode: e.target.value });
-}
-if (el('set-autopilot-mode')) {
-  el('set-autopilot-mode').onchange = e => void updateAppSettings({ autopilotMode: e.target.checked });
-}
-if (el('set-auto-accept-delivery')) {
-  el('set-auto-accept-delivery').onchange = e => void updateAppSettings({ autoAcceptDelivery: e.target.checked });
-}
-el('set-wt-mode').onchange = e => void updateAppSettings({ worktreeRootMode: e.target.value });
-el('set-pick-wt').onclick = async () => {
-  try {
-    appSettings = await window.desktop.pickWorktreeDir();
-    renderSettingsPanel();
-    showSettingsToast('✓ 目录已更新');
-  } catch {}
-};
-el('set-protect-dirty').onchange = e => void updateAppSettings({ protectDirtyWorktree: e.target.checked });
-el('set-require-merge-approval').onchange = e => void updateAppSettings({ requireMergeApproval: e.target.checked });
-el('set-preserve-failed').onchange = e => void updateAppSettings({ preserveFailedWorktree: e.target.checked });
-el('set-approval-ttl').onchange = e => void updateAppSettings({ approvalTtlMin: Number(e.target.value) });
-el('set-cancel-grace').onchange = e => void updateAppSettings({ cancelGraceSec: Number(e.target.value) });
-if (el('set-acp-max-concurrency')) {
-  el('set-acp-max-concurrency').onchange = e => void updateAppSettings({ acpMaxConcurrencyPerAgent: Number(e.target.value) });
-}
-if (el('set-acp-min-interval')) {
-  el('set-acp-min-interval').onchange = e => void updateAppSettings({ acpMinIntervalSec: Number(e.target.value) });
-}
-if (el('set-acp-max-rph')) {
-  el('set-acp-max-rph').onchange = e => void updateAppSettings({ acpMaxRequestsPerHour: Number(e.target.value) });
-}
-if (el('set-acp-cooldown-min')) {
-  el('set-acp-cooldown-min').onchange = e => void updateAppSettings({ acpCooldownOnRateLimitMin: Number(e.target.value) });
-}
 
-el('settings-reset').onclick = async () => {
-  try {
-    appSettings = await window.desktop.resetSettings();
-    applyAppearance(appSettings);
-    renderSettingsPanel();
-    displayDrafts();
-    showSettingsToast('✓ 已恢复默认');
-  } catch {}
-};
-
-// Settings → Models & Provider Cards
-function syncSettingsModelFields(provider, preserveValues = true) {
-  const hint = PROVIDER_HINTS[provider] || PROVIDER_HINTS.openai;
-  const isAcp = Boolean(hint.isAcp);
-  el('sm-model').placeholder = hint.modelPlaceholder;
-  el('sm-base-url').placeholder = hint.urlPlaceholder;
-  el('sm-base-url').required = hint.requireUrl;
-  el('sm-url-row').classList.toggle('hidden', !hint.showUrl);
-  el('sm-api-row').classList.toggle('hidden', !hint.showApiMode);
-  if (el('sm-model-id-row')) el('sm-model-id-row').classList.toggle('hidden', isAcp);
-  el('sm-enter-key').classList.toggle('hidden', isAcp);
-  el('sm-clear-key').classList.toggle('hidden', isAcp);
-  if (el('sm-models-label')) {
-    el('sm-models-label').textContent = isAcp ? '选择主 ACP Agent（免 API Key）' : '可用模型列表';
-  }
-  el('sm-test').textContent = isAcp ? '测试 ACP 握手' : '测试连接';
-  if (!preserveValues) {
-    el('sm-api-mode').value = hint.defaultApiMode;
-    if (!hint.showUrl) el('sm-base-url').value = '';
-  }
-}
-
-let modelFetchSeq = 0;
-async function loadProviderModels({ autoSelect = true, refresh = false } = {}) {
-  const seq = ++modelFetchSeq;
-  const provider = el('sm-provider').value;
-  const hint = PROVIDER_HINTS[provider] || PROVIDER_HINTS.openai;
-  const baseUrl = hint.showUrl ? el('sm-base-url').value.trim() : '';
-  const select = el('sm-model-select');
-  const hintEl = el('sm-models-hint');
-
-  el('sm-refresh-models').disabled = true;
-  hintEl.textContent = provider === 'acp'
-    ? '正在通过 ACP 协议探测本机可执行 Agent 及可用模型列表…'
-    : `正在从 ${hint.label} 自动获取可用模型列表…`;
-
-  try {
-    const res = await window.desktop.listModels({ provider, baseUrl, refresh });
-    if (seq !== modelFetchSeq) return;
-
-    if (!res.ok) {
-      select.replaceChildren();
-      const opt = document.createElement('option');
-      opt.value = '';
-      opt.textContent = res.error === 'SUPERVISOR_KEY_REQUIRED'
-        ? '录入 API Key 后自动拉取模型列表'
-        : '未能自动拉取列表（可手动填写模型 ID）';
-      select.append(opt);
-      hintEl.textContent = res.error === 'SUPERVISOR_KEY_REQUIRED'
-        ? `请先点击「录入 API Key」保存 ${hint.label} 密钥，保存后将自动读取模型列表。`
-        : `拉取失败（${res.status ? `HTTP ${res.status} · ` : ''}${res.error || '请检查地址或密钥'}），仍可手动填写模型 ID。`;
-      return;
-    }
-
-    const models = res.models || [];
-    const currentModel = el('sm-model').value.trim();
-    select.replaceChildren();
-    if (!models.length) {
-      const opt = document.createElement('option');
-      opt.value = '';
-      opt.textContent = '服务端返回空列表，请手动填写模型 ID';
-      select.append(opt);
-      hintEl.textContent = '接口已连通，但未返回模型条目，请手动输入模型 ID。';
-      return;
-    }
-
-    const placeholderOpt = document.createElement('option');
-    placeholderOpt.value = '';
-    placeholderOpt.textContent = provider === 'acp'
-      ? `请选择本地 ACP Agent（共 ${models.filter(m => m.canExecute).length} 个可执行）`
-      : `请选择模型（共 ${models.length} 个）`;
-    select.append(placeholderOpt);
-
-    for (const m of models) {
-      const opt = document.createElement('option');
-      opt.value = m.id;
-      opt.textContent = m.label || m.id;
-      if (provider === 'acp' && m.canExecute === false) opt.disabled = true;
-      if (m.id === currentModel) opt.selected = true;
-      select.append(opt);
-    }
-
-    if (currentModel && models.some(m => m.id === currentModel)) {
-      select.value = currentModel;
-    } else if (autoSelect && !currentModel && models.length > 0) {
-      const preferred = provider === 'acp'
-        ? models.find(m => m.canExecute)
-        : (models.find(m => m.id === 'deepseek-chat') || models[0]);
-      if (preferred) {
-        select.value = preferred.id;
-        el('sm-model').value = preferred.id;
-        void saveFromSettingsModels(false);
-      }
-    }
-
-    hintEl.textContent = provider === 'acp'
-      ? `✓ 检测到 ${models.filter(m => m.canExecute).length} 个可执行本地 ACP Agent，选中后无需 API Key 即可直接驱动 Orca。`
-      : `✓ 已自动读取 ${models.length} 个可用模型，下拉选中即可切换并保存。`;
-  } catch {
-    if (seq !== modelFetchSeq) return;
-    hintEl.textContent = '拉取模型列表失败，可重试或手动填写模型 ID。';
-  } finally {
-    if (seq === modelFetchSeq) el('sm-refresh-models').disabled = false;
-  }
-}
-
-el('sm-refresh-models').onclick = () => void loadProviderModels({ autoSelect: true, refresh: true });
-el('sm-base-url').onchange = () => {
-  if (el('sm-base-url').value.trim()) void loadProviderModels({ autoSelect: false });
-};
-el('sm-model-select').onchange = () => {
-  const chosen = el('sm-model-select').value;
-  if (!chosen) return;
-  el('sm-model').value = chosen;
-  void saveFromSettingsModels(false);
-};
-
-function syncSettingsModelForm(settings, statusText) {
-  const provider = settings.provider || 'openai';
-  const hint = PROVIDER_HINTS[provider] || PROVIDER_HINTS.openai;
-  const statuses = settings.providerStatuses || {};
-
-  // Populate compact vendor dropdown grouped by ready vs add-other
-  const providerSelect = el('sm-provider');
-  const readyGroup = document.createElement('optgroup');
-  readyGroup.label = '已就绪';
-  const unconfiguredGroup = document.createElement('optgroup');
-  unconfiguredGroup.label = '配置其他厂商';
-
-  for (const [id, meta] of Object.entries(PROVIDER_HINTS)) {
-    const info = statuses[id] || { hasKey: false, source: 'none' };
-    const opt = document.createElement('option');
-    opt.value = id;
-    const isReadyProvider = info.hasKey || id === provider;
-    const badge = info.source === 'acp'
-      ? `免 Key · ${info.availableCount || 0} 个可用`
-      : info.source === 'keychain'
-      ? '✓ Keychain 已存'
-      : info.source === 'env'
-      ? '✓ 环境变量'
-      : (id === 'acp' ? '未手动添加' : '未配置 Key');
-    opt.textContent = `${meta.label}（${badge}）`;
-    if (isReadyProvider) readyGroup.append(opt);
-    else unconfiguredGroup.append(opt);
-  }
-  const groupsToMount = [];
-  if (readyGroup.children.length) groupsToMount.push(readyGroup);
-  if (unconfiguredGroup.children.length) groupsToMount.push(unconfiguredGroup);
-  providerSelect.replaceChildren(...groupsToMount);
-
-  providerSelect.value = provider;
-  el('sm-model').value = settings.model || '';
-  el('sm-base-url').value = settings.baseUrl || '';
-  el('sm-api-mode').value = settings.apiMode || hint.defaultApiMode;
-  syncSettingsModelFields(provider, true);
-  el('sm-status').textContent = statusText;
-  if (settings.model && [...el('sm-model-select').options].some(o => o.value === settings.model)) {
-    el('sm-model-select').value = settings.model;
-  }
-}
-
-el('sm-provider').onchange = () => {
-  const id = el('sm-provider').value;
-  el('sm-model').value = id === lastModelSettings?.provider ? (lastModelSettings?.model || '') : '';
-  syncSettingsModelFields(id, false);
-  void loadProviderModels({ autoSelect: true });
-};
-
-async function saveFromSettingsModels(replaceKey) {
-  if (!replaceKey && !el('settings-model-form').reportValidity()) return;
-  if (replaceKey && el('sm-base-url').required && !el('sm-base-url').reportValidity()) return;
-  el('sm-save').disabled = el('sm-enter-key').disabled = el('sm-test').disabled = true;
-  try {
-    const provider = el('sm-provider').value;
-    const hint = PROVIDER_HINTS[provider] || PROVIDER_HINTS.openai;
-    const saved = await window.desktop.saveModel({
-      provider,
-      model: el('sm-model').value.trim(),
-      baseUrl: hint.showUrl ? el('sm-base-url').value.trim() : '',
-      apiMode: hint.showApiMode ? el('sm-api-mode').value : hint.defaultApiMode,
-      replaceKey,
-    });
-    displaySettings(saved);
-    showSettingsToast(replaceKey ? '✓ 密钥已保存' : '✓ 模型已保存');
-    if (replaceKey) void loadProviderModels({ autoSelect: true });
-  } catch (error) {
-    const msg = String(error?.message || '');
-    el('sm-status').textContent = msg.includes('KEY_ENTRY_CANCELLED')
-      ? '已取消录入'
-      : msg.includes('INSECURE_BASE_URL')
-      ? 'Base URL 仅允许 https:// 或本机环回 http://127.0.0.1'
-      : msg.includes('INVALID_BASE_URL')
-      ? '请填写合法的 Base URL'
-      : '保存失败，请核对配置或系统钥匙串。';
-  } finally {
-    el('sm-save').disabled = el('sm-enter-key').disabled = el('sm-test').disabled = false;
-  }
-}
-
-el('settings-model-form').onsubmit = e => { e.preventDefault(); void saveFromSettingsModels(false); };
-el('sm-enter-key').onclick = () => void saveFromSettingsModels(true);
-el('sm-clear-key').onclick = async () => {
-  try {
-    const saved = await window.desktop.clearModelKey(el('sm-provider').value);
-    displaySettings(saved);
-    showSettingsToast('✓ 密钥已清除');
-  } catch {
-    el('sm-status').textContent = '清除失败';
-  }
-};
-el('sm-test').onclick = async () => {
-  el('sm-test').disabled = true;
-  el('sm-status').textContent = '正在测试模型端点连通性…';
-  try {
-    if (el('settings-model-form').reportValidity()) {
-      await saveFromSettingsModels(false);
-    }
-    const res = await window.desktop.testModel();
-    el('sm-status').textContent = res.ok
-      ? (res.protocolVersion
-          ? `✓ ACP v${res.protocolVersion} 握手成功（${res.agentInfo?.name || el('sm-model').value} · ${res.latencyMs}ms）`
-          : `✓ 连接成功（HTTP ${res.status} · ${res.latencyMs}ms）`)
-      : `× 连接失败（${res.status ? `HTTP ${res.status} · ` : ''}${res.error || '请检查模型与密钥'}）`;
-  } catch (err) {
-    el('sm-status').textContent = `× 无法测试：${String(err?.message || '').replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '')}`;
-  } finally {
-    el('sm-test').disabled = false;
-  }
-};
-
-async function loadRuntimeMeta() {
-  const wrap = el('settings-runtime-meta');
-  if (!wrap) return;
-  try {
-    const meta = await window.desktop.runtimeMeta();
-    const pairs = [
-      ['Electron / Node', `Electron ${meta.electronVersion} · Node ${meta.nodeVersion}`],
-      ['运行平台', `${meta.platform} (${meta.arch})`],
-      ['进程隔离', `sandbox=${meta.sandbox} · contextIsolation=${meta.contextIsolation}`],
-      ['本地数据库', meta.sqlitePath],
+// ===== Global Command Palette & Cross-Conversation Search (Stage 3) =====
+const commandPalette = window.createCommandPalette({
+  el,
+  desktop: window.desktop,
+  getRecentProjects: () => (appSettings?.recentProjects || []).filter(Boolean),
+  getProjectRoot: () => projectInfo?.rootPath || null,
+  getCommands: () => {
+    const apOn = Boolean(getEffectiveAutopilotMode?.(currentDraft()) ?? appSettings?.autopilotMode);
+    const isDark = document.documentElement.dataset.theme === 'dark';
+    return [
+      {
+        id: 'cmd-new-chat',
+        title: '新建对话线程',
+        subtitle: '开启一个空白会话并重置上下文',
+        shortcut: '⌘N',
+        keywords: 'new thread chat xinjian duihua',
+        run: () => newDraft(),
+      },
+      {
+        id: 'cmd-task-board',
+        title: '打开任务看板',
+        subtitle: '全局实时追踪待办、执行中、待处理审批与交付',
+        keywords: 'task board kanban renwu',
+        run: () => {
+          const tbView = (enabledPluginViews || []).find(v => v.pluginId === 'task-board');
+          if (tbView) switchView(`plugin:${tbView.key}`);
+        },
+      },
+      {
+        id: 'cmd-canvas',
+        title: '打开会话分支画布（脑图）',
+        subtitle: '可视化查看会话分支演化与任意节点 fork 分支',
+        keywords: 'canvas mindmap tree branch huabu',
+        run: () => {
+          canvasFocusConvId = active;
+          switchView(currentView === 'canvas' ? 'workspace' : 'canvas');
+        },
+      },
+      {
+        id: 'cmd-templates',
+        title: '任务模板与批量派发',
+        subtitle: '套用参数化提示词模板或批量导入队列并发委派',
+        keywords: 'template batch queue moban piliang',
+        run: () => taskTemplatesModal.open({ tab: 'templates' }),
+      },
+      {
+        id: 'cmd-batch',
+        title: '批量派发多条任务',
+        subtitle: '直接打开批量派发队列，支持并发波次与无人值守',
+        keywords: 'batch queue delegation piliang',
+        run: () => taskTemplatesModal.open({ tab: 'batch' }),
+      },
+      {
+        id: 'cmd-autopilot',
+        title: '切换无人值守（免审批托管）',
+        subtitle: apOn ? '当前：已开启 · 点击关闭（硬红线仍需人工确认）' : '当前：未开启 · 点击开启自动放行与本地交付',
+        keywords: 'autopilot auto wurenzhishou',
+        run: () => el('composer-autopilot-btn')?.click(),
+      },
+      {
+        id: 'cmd-changes',
+        title: '打开文件变更与 Git 工作台',
+        subtitle: '查看工作区 Diff、切换分支、暂存、本地提交与显式推送',
+        shortcut: '⌘I',
+        keywords: 'git diff commit branch changes wenjian',
+        run: () => {
+          switchView('workspace');
+          showInspector(true);
+          switchInspectorTab('changes');
+          void refreshProjectChanges();
+        },
+      },
+      {
+        id: 'cmd-run-tests',
+        title: '运行当前项目测试',
+        subtitle: '在右侧检查器展示项目测试实时输出',
+        keywords: 'test runner ceshi',
+        run: () => void triggerWorkspaceTests(),
+      },
+      {
+        id: 'cmd-theme',
+        title: isDark ? '切换为浅色主题' : '切换为深色主题',
+        subtitle: `当前外观：${isDark ? '深色模式' : '浅色模式'}`,
+        keywords: 'theme light dark appearance zhuti',
+        run: () => el('theme-toggle')?.click(),
+      },
+      {
+        id: 'cmd-settings',
+        title: '打开应用设置',
+        subtitle: '桌面通知、Dock 角标、模型配置、安全策略与插件管理',
+        shortcut: '⌘,',
+        keywords: 'settings preferences shezhi tongzhi',
+        run: () => switchView(currentView === 'settings' ? 'workspace' : 'settings'),
+      },
     ];
-    wrap.replaceChildren(...pairs.map(([k, v]) => {
-      const dl = document.createElement('dl');
-      dl.className = 'meta-cell';
-      const dt = document.createElement('dt');
-      dt.textContent = k;
-      const dd = document.createElement('dd');
-      dd.textContent = v;
-      dl.append(dt, dd);
-      return dl;
-    }));
-  } catch {}
-}
-
-function renderComplianceStatus(snapshot) {
-  const wrap = el('acp-compliance-status');
-  if (!wrap) return;
-  const list = Array.isArray(snapshot?.agents) ? snapshot.agents : [];
-  if (!list.length) {
-    const empty = document.createElement('dl');
-    empty.className = 'meta-cell';
-    const dt = document.createElement('dt');
-    dt.textContent = 'ACP 合规监控';
-    const dd = document.createElement('dd');
-    dd.textContent = '尚无本轮 ACP 调用记录（所有入口均已受全球合规护栏保护）';
-    empty.append(dt, dd);
-    wrap.replaceChildren(empty);
-    return;
-  }
-  wrap.replaceChildren(...list.map(item => {
-    const dl = document.createElement('dl');
-    dl.className = 'meta-cell';
-    const dt = document.createElement('dt');
-    dt.textContent = item.agentId;
-    const dd = document.createElement('dd');
-    if (item.circuitOpen) {
-      const mins = Math.ceil((item.circuitRemainingSec || 0) / 60);
-      dd.textContent = `已熔断（剩 ${mins} 分钟 / ${item.circuitRemainingSec}s）：${item.circuitReason || '风控保护'}`;
-    } else {
-      dd.textContent = `活跃 ${item.active} · 近 1 小时 ${item.requestsLastHour}/${item.hourlyLimit} 次 · 正常`;
-    }
-    dl.append(dt, dd);
-    return dl;
-  }));
-}
-
-async function loadComplianceStatus() {
-  if (typeof window.desktop.getComplianceStatus !== 'function') return;
-  try {
-    const snapshot = await window.desktop.getComplianceStatus();
-    renderComplianceStatus(snapshot);
-  } catch {}
-}
-
-if (el('refresh-compliance')) {
-  el('refresh-compliance').onclick = () => void loadComplianceStatus();
-}
-if (el('reset-compliance-circuit')) {
-  el('reset-compliance-circuit').onclick = async () => {
-    if (typeof window.desktop.resetComplianceCircuit !== 'function') return;
-    try {
-      const snapshot = await window.desktop.resetComplianceCircuit(null);
-      renderComplianceStatus(snapshot);
-      showSettingsToast('✓ 已解除熔断状态');
-    } catch {
-      showSettingsToast('解除熔断失败');
-    }
-  };
-}
-
-async function loadDiagnosticLogs() {
-  const viewer = el('logs-viewer');
-  if (!viewer) return;
-  try {
-    const entries = await window.desktop.readLogs(80);
-    if (!entries?.length) {
-      viewer.textContent = '暂无运行日志记录。';
+  },
+  onExecuteAction: async item => {
+    if (!item || typeof item !== 'object') return;
+    if (item.kind === 'approval') {
+      await navigateToApproval(item);
       return;
     }
-    viewer.textContent = entries
-      .map(e => `[${(e.timestamp || '').slice(11, 19)}] [${String(e.level || 'info').toUpperCase()}] [${e.category || 'app'}] ${e.message || ''}${e.error ? ` (${e.error})` : ''}`)
-      .join('\n');
-    viewer.scrollTop = viewer.scrollHeight;
-  } catch {
-    viewer.textContent = '读取运行日志失败。';
-  }
-}
-el('refresh-logs').onclick = () => void loadDiagnosticLogs();
-
-const ACP_PRESETS = {
-  codex: { id: 'codex-custom', name: 'Codex ACP (Custom)', vendor: 'OpenAI', cmd: 'codex-acp', args: '', mode: 'read-only' },
-  claude: { id: 'claude-custom', name: 'Claude Code ACP', vendor: 'Anthropic', cmd: 'claude-code-acp', args: '', mode: 'read-only' },
-  antigravity: { id: 'antigravity-custom', name: 'Antigravity ACP', vendor: 'Google', cmd: 'agy', args: 'acp', mode: 'read-only' },
-  opencode: { id: 'opencode-custom', name: 'OpenCode ACP', vendor: 'OpenCode', cmd: 'opencode', args: 'acp', mode: 'read-only' },
-};
-const acpPresetSelect = el('acp-preset-select');
-if (acpPresetSelect) {
-  acpPresetSelect.onchange = () => {
-    const p = ACP_PRESETS[acpPresetSelect.value];
-    if (!p) return;
-    el('ca-id').value = p.id;
-    el('ca-name').value = p.name;
-    el('ca-vendor').value = p.vendor;
-    el('ca-cmd').value = p.cmd;
-    el('ca-args').value = p.args;
-    el('ca-mode').value = p.mode;
-    acpPresetSelect.value = '';
-  };
-}
-
-function syncBuiltInAcpSelect() {
-  const sel = el('builtin-acp-select');
-  if (!sel) return;
-  const countsByDriver = new Map();
-  for (const a of agents) {
-    const key = a.driverKind || a.id;
-    countsByDriver.set(key, (countsByDriver.get(key) || 0) + 1);
-  }
-  const baseMeta = {
-    antigravity: { driverKind: 'antigravity-acp', label: 'Antigravity (agy acp)' },
-    codex: { driverKind: 'codex-acp', label: 'Codex (codex-acp)' },
-    claude: { driverKind: 'claude-acp', label: 'Claude Code' },
-    opencode: { driverKind: 'opencode-acp', label: 'OpenCode' },
-  };
-  for (const opt of sel.options) {
-    if (!opt.value) continue;
-    const meta = baseMeta[opt.value] || { driverKind: opt.value, label: opt.value };
-    const count = countsByDriver.get(meta.driverKind) || 0;
-    opt.disabled = false;
-    opt.textContent = count > 0 ? `${meta.label} · 已添 ${count} 个` : meta.label;
-  }
-}
-
-const agentAuthFlows = new Map();
-const agentAuthDraftCodes = new Map();
-const cliCommandHintByAgent = new Map();
-let agyCliInstallState = null;
-let agyCliAvailability = null;
-
-async function refreshAgyCliStatus() {
-  if (typeof window.desktop.getProviderCliStatus !== 'function') return;
-  try {
-    agyCliAvailability = await window.desktop.getProviderCliStatus();
-    if (agyCliAvailability?.phase && agyCliAvailability.phase !== 'idle') {
-      agyCliInstallState = agyCliAvailability;
-    }
-  } catch {
-    agyCliAvailability = null;
-  }
-  renderAgyCliBanner();
-  renderSettingsAgents();
-}
-
-async function triggerInstallAgyCli() {
-  if (typeof window.desktop.installProviderCli !== 'function') return;
-  agyCliInstallState = {
-    phase: 'fetching_manifest',
-    percent: 0,
-    message: '正在启动 agy CLI 一键安装…',
-  };
-  renderAgyCliBanner();
-  renderSettingsAgents();
-  if (el('settings-agent-probe')) {
-    el('settings-agent-probe').textContent = '正在准备下载 Google 官方 agy CLI…';
-  }
-  try {
-    const res = await window.desktop.installProviderCli('antigravity');
-    agyCliInstallState = res;
-    if (res?.phase === 'installed') {
-      showSettingsToast(`✓ agy CLI v${res.installedVersion || ''} 安装完成`);
-      await refreshAgyCliStatus();
-      await scan();
-    } else if (res?.phase === 'failed') {
-      el('settings-agent-probe').textContent = res.message || '安装失败';
-    }
-  } catch (err) {
-    agyCliInstallState = {
-      phase: 'failed',
-      message: `安装失败：${err?.message || '未知错误'}`,
-      error: err?.message || '未知错误',
-    };
-    if (el('settings-agent-probe')) {
-      el('settings-agent-probe').textContent = agyCliInstallState.message;
-    }
-  } finally {
-    renderAgyCliBanner();
-    renderSettingsAgents();
-  }
-}
-
-function renderAgyCliBanner() {
-  const banner = el('agy-cli-banner');
-  if (!banner) return;
-  const st = agyCliInstallState;
-  const isRunning = st && ['fetching_manifest', 'downloading', 'verifying', 'extracting'].includes(st.phase);
-  const hasAgyBinary = Boolean(
-    agyCliAvailability?.systemBinary ||
-    agyCliAvailability?.managed?.binaryPath ||
-    agents.some(a => a.driverKind === 'antigravity-acp' && a.binary),
-  );
-  const missingCli = (agyCliAvailability && !hasAgyBinary) || agents.some(a => a.driverKind === 'antigravity-acp' && !a.binary);
-
-  if (!isRunning && !missingCli && st?.phase !== 'failed') {
-    banner.classList.add('hidden');
-    banner.replaceChildren();
-    return;
-  }
-
-  banner.classList.remove('hidden');
-  const top = document.createElement('div');
-  top.className = 'cli-install-banner-top';
-
-  const info = document.createElement('div');
-  const title = document.createElement('strong');
-  title.textContent = isRunning
-    ? '正在安装 Google Antigravity CLI (agy)'
-    : st?.phase === 'failed'
-      ? 'agy CLI 安装未完成'
-      : '本机尚未安装 agy CLI';
-  const desc = document.createElement('div');
-  desc.className = 'muted';
-  desc.style.marginTop = '3px';
-  desc.textContent = isRunning
-    ? (st.message || '正在下载并校验官方安装包…')
-    : st?.phase === 'failed'
-      ? (st.message || st.error || '下载或校验失败，请重试。')
-      : '使用 agy acp 需先安装 Google 官方 CLI；点击右侧即可直接下载、校验 SHA-512 并安装，无需手动操作终端。';
-  info.append(title, desc);
-
-  const actions = document.createElement('div');
-  actions.className = 'btn-row';
-  if (isRunning) {
-    const pill = document.createElement('span');
-    pill.className = 'pill info';
-    pill.textContent = typeof st.percent === 'number' && st.percent > 0 ? `${st.percent}%` : '安装中…';
-    actions.append(pill);
-    if (typeof window.desktop.cancelProviderCliInstall === 'function') {
-      const cancelBtn = document.createElement('button');
-      cancelBtn.type = 'button';
-      cancelBtn.className = 'btn-secondary small';
-      cancelBtn.textContent = '取消安装';
-      cancelBtn.onclick = async () => {
-        cancelBtn.disabled = true;
-        try { await window.desktop.cancelProviderCliInstall(); } catch {}
-      };
-      actions.append(cancelBtn);
-    }
-  } else if (typeof window.desktop.installProviderCli === 'function') {
-    const installBtn = document.createElement('button');
-    installBtn.type = 'button';
-    installBtn.className = 'btn-primary small';
-    installBtn.textContent = st?.phase === 'failed' ? '重试安装 agy CLI' : '一键安装 agy CLI';
-    installBtn.onclick = () => void triggerInstallAgyCli();
-    actions.append(installBtn);
-  }
-
-  top.append(info, actions);
-  const children = [top];
-
-  if (isRunning) {
-    const bar = document.createElement('div');
-    bar.className = 'cli-install-bar';
-    const fill = document.createElement('div');
-    fill.className = 'cli-install-progress';
-    fill.style.width = `${Math.max(4, Math.min(100, Number(st.percent) || 8))}%`;
-    bar.append(fill);
-    children.push(bar);
-  }
-
-  banner.replaceChildren(...children);
-}
-
-function buildAgentAuthPanel(agent, flow) {
-  const panel = document.createElement('div');
-  panel.className = 'agent-auth-panel' + (flow.phase === 'failed' ? ' is-error' : '');
-
-  const status = document.createElement('div');
-  status.className = 'agent-auth-status';
-  status.textContent = flow.phase === 'failed'
-    ? (flow.error || flow.message || '登录失败，请重试。')
-    : (flow.message || '正在处理 Google 授权…');
-  panel.append(status);
-
-  if (flow.phase === 'awaiting_code' && flow.authorizationUrl) {
-    const urlRow = document.createElement('div');
-    urlRow.className = 'agent-auth-url-row';
-
-    if (typeof window.desktop.openExternalAuthUrl === 'function') {
-      const openBtn = document.createElement('button');
-      openBtn.type = 'button';
-      openBtn.className = 'btn-secondary small';
-      openBtn.textContent = '打开 Google 登录页';
-      openBtn.onclick = async () => {
-        try {
-          await window.desktop.openExternalAuthUrl(flow.authorizationUrl);
-        } catch (err) {
-          el('settings-agent-probe').textContent = `无法打开登录链接：${err?.message || '未知错误'}`;
-        }
-      };
-      urlRow.append(openBtn);
-    }
-
-    const copyBtn = document.createElement('button');
-    copyBtn.type = 'button';
-    copyBtn.className = 'btn-secondary small';
-    copyBtn.textContent = '复制登录链接';
-    copyBtn.onclick = async () => {
-      try {
-        await navigator.clipboard.writeText(flow.authorizationUrl);
-        copyBtn.textContent = '✓ 已复制';
-        setTimeout(() => { copyBtn.textContent = '复制登录链接'; }, 1400);
-      } catch {}
-    };
-    urlRow.append(copyBtn);
-
-    const urlText = document.createElement('span');
-    urlText.className = 'agent-auth-url-text';
-    urlText.title = flow.authorizationUrl;
-    urlText.textContent = flow.authorizationUrl;
-    urlRow.append(urlText);
-    panel.append(urlRow);
-
-    const codeRow = document.createElement('div');
-    codeRow.className = 'agent-auth-code-row';
-
-    const input = document.createElement('input');
-    input.type = 'text';
-    input.className = 'setting-control agent-auth-code-input';
-    input.dataset.authCodeInstance = agent.id;
-    input.placeholder = '粘贴授权码或完整回调链接（https://antigravity.google/oauth-callback?...）';
-    input.value = agentAuthDraftCodes.get(agent.id) || '';
-    input.oninput = () => {
-      agentAuthDraftCodes.set(agent.id, input.value);
-    };
-
-    const submitBtn = document.createElement('button');
-    submitBtn.type = 'button';
-    submitBtn.className = 'btn-primary small';
-    submitBtn.textContent = '提交授权码';
-
-    const submitAction = async () => {
-      const code = input.value.trim();
-      if (!code) {
-        el('settings-agent-probe').textContent = '请先粘贴 Google 页面显示的授权码或完整回调链接。';
-        input.focus();
-        return;
-      }
-      submitBtn.disabled = true;
-      input.disabled = true;
-      try {
-        const nextFlow = await window.desktop.submitAgentLoginCode(agent.id, code);
-        agentAuthFlows.set(agent.id, nextFlow);
-        renderSettingsAgents();
-      } catch (err) {
-        submitBtn.disabled = false;
-        input.disabled = false;
-        el('settings-agent-probe').textContent = `提交失败：${err?.message || '未知错误'}`;
-      }
-    };
-
-    submitBtn.onclick = () => void submitAction();
-    input.onkeydown = e => {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        void submitAction();
-      }
-    };
-
-    const cancelBtn = document.createElement('button');
-    cancelBtn.type = 'button';
-    cancelBtn.className = 'btn-secondary small';
-    cancelBtn.textContent = '取消';
-    cancelBtn.onclick = async () => {
-      try { await window.desktop.cancelAgentLogin(agent.id); } catch {}
-      agentAuthFlows.delete(agent.id);
-      agentAuthDraftCodes.delete(agent.id);
-      renderSettingsAgents();
-    };
-
-    codeRow.append(input, submitBtn, cancelBtn);
-    panel.append(codeRow);
-  } else if (flow.phase === 'starting' || flow.phase === 'verifying') {
-    const row = document.createElement('div');
-    row.className = 'btn-row';
-    const cancelBtn = document.createElement('button');
-    cancelBtn.type = 'button';
-    cancelBtn.className = 'btn-secondary small';
-    cancelBtn.textContent = '取消登录';
-    cancelBtn.onclick = async () => {
-      try { await window.desktop.cancelAgentLogin(agent.id); } catch {}
-      agentAuthFlows.delete(agent.id);
-      agentAuthDraftCodes.delete(agent.id);
-      renderSettingsAgents();
-    };
-    row.append(cancelBtn);
-    panel.append(row);
-  } else if (flow.phase === 'failed') {
-    const row = document.createElement('div');
-    row.className = 'btn-row';
-    const retryBtn = document.createElement('button');
-    retryBtn.type = 'button';
-    retryBtn.className = 'btn-primary small';
-    retryBtn.textContent = '重新登录';
-    retryBtn.onclick = () => void beginInAppAgentLogin(agent);
-    const closeBtn = document.createElement('button');
-    closeBtn.type = 'button';
-    closeBtn.className = 'btn-secondary small';
-    closeBtn.textContent = '关闭';
-    closeBtn.onclick = () => {
-      agentAuthFlows.delete(agent.id);
-      agentAuthDraftCodes.delete(agent.id);
-      renderSettingsAgents();
-    };
-    row.append(retryBtn, closeBtn);
-    panel.append(row);
-  }
-
-  return panel;
-}
-
-async function beginInAppAgentLogin(agent) {
-  if (typeof window.desktop.startAgentLogin !== 'function') return;
-  agentAuthDraftCodes.delete(agent.id);
-  agentAuthFlows.set(agent.id, {
-    instanceId: agent.id,
-    name: agent.name,
-    phase: 'starting',
-    authorizationUrl: null,
-    message: '正在启动 Google 登录流程并获取授权链接…',
-    error: null,
-  });
-  renderSettingsAgents();
-  try {
-    const flow = await window.desktop.startAgentLogin(agent.id);
-    if (flow) agentAuthFlows.set(agent.id, flow);
-    renderSettingsAgents();
-  } catch (err) {
-    agentAuthFlows.set(agent.id, {
-      instanceId: agent.id,
-      name: agent.name,
-      phase: 'failed',
-      message: err?.message || '启动登录失败',
-      error: err?.message || '启动登录失败',
-    });
-    renderSettingsAgents();
-  }
-}
-
-function renderSettingsAgents() {
-  syncBuiltInAcpSelect();
-  renderAgyCliBanner();
-  while (settingsAgentModelPickers.length) {
-    const picker = settingsAgentModelPickers.pop();
-    try { picker?.destroy?.(); } catch {}
-  }
-  const list = el('settings-agents-list');
-  if (!list) return;
-
-  const focusedEl = document.activeElement;
-  const focusedAuthId = focusedEl?.dataset?.authCodeInstance || null;
-  const focusedSelStart = focusedAuthId ? focusedEl.selectionStart : null;
-  const focusedSelEnd = focusedAuthId ? focusedEl.selectionEnd : null;
-
-  if (!agents.length) {
-    const emptyCard = document.createElement('div');
-    emptyCard.className = 'matrix-card';
-    const title = document.createElement('strong');
-    title.textContent = '尚未添加任何 ACP Agent';
-    const desc = document.createElement('div');
-    desc.className = 'muted';
-    desc.style.marginTop = '4px';
-    desc.textContent = '默认不自动启用或探测本地 ACP。请在上方选择驱动模板（如 Antigravity）并可多次添加多个独立登录实例，或点击「＋ 自定义命令」注册。';
-    emptyCard.append(title, desc);
-    list.replaceChildren(emptyCard);
-    return;
-  }
-  list.replaceChildren(...agents.map(agent => {
-    const card = document.createElement('div');
-    card.className = 'matrix-card';
-    const top = document.createElement('div');
-    top.className = 'matrix-top';
-    const info = document.createElement('div');
-    const strong = document.createElement('strong');
-    strong.textContent = `${agent.name} (${agent.vendor})`;
-    const driverBadge = document.createElement('span');
-    driverBadge.className = 'mono-tag';
-    driverBadge.style.marginLeft = '6px';
-    driverBadge.textContent = agent.driverKind || 'acp';
-    const idBadge = document.createElement('span');
-    idBadge.className = 'mono-tag';
-    idBadge.style.marginLeft = '4px';
-    idBadge.textContent = agent.id;
-    const headRow = document.createElement('div');
-    headRow.append(strong, driverBadge, idBadge);
-
-    const sub = document.createElement('div');
-    sub.className = 'muted';
-    const cmdInfo = agent.binary
-      ? `${agent.binary}${agent.binarySource === 'managed' && agent.managedVersion ? ` (托管 v${agent.managedVersion})` : ''}${agent.args?.length ? ' ' + agent.args.join(' ') : ''}`
-      : (agent.isCustom ? `命令不可执行：${agent.command}` : '未安装 CLI');
-    const profileNote = agent.profileIsolation === 'isolated' && agent.profileDir
-      ? ` · 独立目录 (${agent.profileDir})`
-      : ' · 默认目录';
-    const accountNote = agent.authStatus === 'signed_in' && agent.accountLabel
-      ? ` · 账号：${agent.accountLabel}`
-      : '';
-    const probeNote = agent.protocolVersion
-      ? ` · 已握手 ACP v${agent.protocolVersion}${agent.agentInfo?.name ? ` (${agent.agentInfo.name})` : ''}`
-      : '';
-    sub.textContent = cmdInfo + profileNote + accountNote + probeNote;
-    info.append(headRow, sub);
-
-    const right = document.createElement('div');
-    right.className = 'btn-row';
-    const isIsolated = agent.profileIsolation === 'isolated';
-    const needsAuthFirst = isIsolated && agent.authStatus !== 'signed_in';
-
-    if (!agent.binary && agent.driverKind === 'antigravity-acp' && typeof window.desktop.installProviderCli === 'function') {
-      const installRunning = agyCliInstallState && ['fetching_manifest', 'downloading', 'verifying', 'extracting'].includes(agyCliInstallState.phase);
-      const installBtn = document.createElement('button');
-      installBtn.type = 'button';
-      installBtn.className = 'btn-primary small';
-      installBtn.disabled = Boolean(installRunning);
-      installBtn.textContent = installRunning ? '正在安装 agy CLI…' : '一键安装 agy CLI';
-      installBtn.onclick = () => void triggerInstallAgyCli();
-      right.append(installBtn);
-    }
-
-    if (agent.nativeAcp && agent.binary && !needsAuthFirst) {
-      const toggleLabel = document.createElement('label');
-      toggleLabel.className = 'switch';
-      toggleLabel.title = agent.canExecute ? '点击禁用此 Agent 参与编排' : '点击启用此 Agent 参与编排';
-      const toggleInput = document.createElement('input');
-      toggleInput.type = 'checkbox';
-      toggleInput.checked = Boolean(agent.canExecute);
-      toggleInput.onchange = async () => {
-        toggleInput.disabled = true;
-        try {
-          await window.desktop.setProviderEnabled(agent.id, toggleInput.checked);
-          showSettingsToast(toggleInput.checked ? `✓ 已启用 ${agent.name}` : `已停用 ${agent.name}`);
-          await scan();
-        } catch (err) {
-          toggleInput.checked = !toggleInput.checked;
-          el('settings-agent-probe').textContent = `切换失败：${err?.message || '未知错误'}`;
-        } finally {
-          toggleInput.disabled = false;
-        }
-      };
-      const slider = document.createElement('span');
-      toggleLabel.append(toggleInput, slider);
-      right.append(toggleLabel);
-    }
-
-    if (agent.supportsLogin && agent.binary) {
-      const activeFlow = agentAuthFlows.get(agent.id);
-      const inFlight = activeFlow && ['starting', 'awaiting_code', 'verifying'].includes(activeFlow.phase);
-      if (agent.authStatus !== 'signed_in') {
-        const loginBtn = document.createElement('button');
-        loginBtn.type = 'button';
-        loginBtn.className = 'btn-primary small';
-        loginBtn.disabled = Boolean(inFlight);
-        loginBtn.textContent = inFlight ? '登录中…' : '登录账号';
-        loginBtn.onclick = async () => {
-          if (agent.loginMode === 'in_app_oauth') {
-            await beginInAppAgentLogin(agent);
-            return;
-          }
-          loginBtn.disabled = true;
-          try {
-            const res = await window.desktop.loginAgent(agent.id);
-            cliCommandHintByAgent.set(agent.id, res?.displayCommand || '');
-            renderSettingsAgents();
-          } catch (err) {
-            el('settings-agent-probe').textContent = `获取登录命令失败：${err?.message || '未知错误'}`;
-          } finally {
-            loginBtn.disabled = false;
-          }
-        };
-        right.append(loginBtn);
-      }
-    }
-
-    if (agent.nativeAcp && agent.binary && !needsAuthFirst) {
-      const probeBtn = document.createElement('button');
-      probeBtn.type = 'button';
-      probeBtn.className = 'btn-secondary small';
-      probeBtn.textContent = '测试 ACP 握手';
-      probeBtn.onclick = async () => {
-        probeBtn.disabled = true;
-        el('settings-agent-probe').textContent = `正在测试 ${agent.name} ACP 握手并协商能力…`;
-        try {
-          const res = await window.desktop.probe(agent.id);
-          const ver = typeof res === 'object' ? res.protocolVersion : res;
-          const infoLabel = res?.agentInfo?.name ? ` (${res.agentInfo.name} ${res.agentInfo.version || ''})` : '';
-          el('settings-agent-probe').textContent = `✓ ${agent.name} · ACP v${ver}${infoLabel} 握手成功，能力矩阵已更新`;
-          await scan();
-        } catch {
-          el('settings-agent-probe').textContent = `× ${agent.name} 握手失败，请检查 CLI 命令及官方认证。`;
-        } finally {
-          probeBtn.disabled = false;
-        }
-      };
-      right.append(probeBtn);
-    }
-
-    if (isIsolated && agent.authStatus === 'signed_in' && typeof window.desktop.logoutAgent === 'function') {
-      const logoutBtn = document.createElement('button');
-      logoutBtn.type = 'button';
-      logoutBtn.className = 'btn-secondary small';
-      logoutBtn.textContent = '退出登录';
-      logoutBtn.title = '仅清除当前独立实例的登录凭据，不影响其他账号';
-      logoutBtn.onclick = async () => {
-        logoutBtn.disabled = true;
-        try {
-          await window.desktop.logoutAgent(agent.id);
-          agentAuthFlows.delete(agent.id);
-          agentAuthDraftCodes.delete(agent.id);
-          el('settings-agent-probe').textContent = `✓ 已退出 ${agent.name} 的独立账号登录，其他实例不受影响`;
-          showSettingsToast(`✓ 已退出 ${agent.name}`);
-          await scan();
-        } catch (err) {
-          el('settings-agent-probe').textContent = `退出登录失败：${err?.message || '未知错误'}`;
-        } finally {
-          logoutBtn.disabled = false;
-        }
-      };
-      right.append(logoutBtn);
-    }
-    {
-      const delBtn = document.createElement('button');
-      delBtn.type = 'button';
-      delBtn.className = 'btn-danger-ghost small';
-      delBtn.textContent = '移除';
-      delBtn.onclick = async () => {
-        delBtn.disabled = true;
-        try {
-          await window.desktop.deleteCustomAgent(agent.id);
-          agentAuthFlows.delete(agent.id);
-          agentAuthDraftCodes.delete(agent.id);
-          cliCommandHintByAgent.delete(agent.id);
-          showSettingsToast(`✓ 已移除 ${agent.name}`);
-          await scan();
-        } catch {
-          el('settings-agent-probe').textContent = '移除失败';
-        }
-      };
-      right.append(delBtn);
-    }
-
-    if (!agent.binary) {
-      const cliPill = document.createElement('span');
-      cliPill.className = 'pill warn';
-      cliPill.textContent = '未安装 CLI';
-      right.append(cliPill);
-    } else if (isIsolated) {
-      const authPill = document.createElement('span');
-      const signedIn = agent.authStatus === 'signed_in';
-      authPill.className = 'pill ' + (signedIn ? 'success' : '');
-      authPill.textContent = signedIn
-        ? (agent.accountLabel ? `✓ 已登录 · ${agent.accountLabel}` : '✓ 已登录')
-        : '未登录';
-      right.append(authPill);
-    }
-
-    if (agent.binary && !needsAuthFirst) {
-      const pill = document.createElement('span');
-      pill.className = 'pill ' + (agent.canExecute ? 'success' : agent.nativeAcp ? 'info' : '');
-      pill.textContent = agent.canExecute ? '可执行' : agent.nativeAcp ? '仅握手' : '未启用';
-      right.append(pill);
-    }
-    top.append(info, right);
-
-    const capsRow = document.createElement('div');
-    capsRow.className = 'caps-row';
-    for (const [k, v] of Object.entries(agent.capabilities || {})) {
-      if (!v) continue;
-      const chip = document.createElement('span');
-      chip.className = 'pill info';
-      chip.textContent = k;
-      capsRow.append(chip);
-    }
-
-    card.append(top);
-    if (agent.canExecute) {
-      const modelRow = document.createElement('div');
-      modelRow.className = 'agent-model-row';
-      const modelLabel = document.createElement('span');
-      modelLabel.className = 'agent-model-label';
-      modelLabel.textContent = '默认模型';
-      const modelWrap = document.createElement('div');
-      modelWrap.className = 'agent-model-select-wrap';
-      const modelSel = document.createElement('select');
-      modelSel.className = 'setting-control agent-model-select';
-      modelSel.setAttribute('aria-label', `${agent.name} 默认模型`);
-      const currentSelected = agent.selectedModel || agent.defaultModel || '';
-      populateAgentModelSelectElement(modelSel, agent, currentSelected, { emptyLabel: '跟随 CLI 默认' });
-      modelWrap.append(modelSel);
-      modelRow.append(modelLabel, modelWrap);
-
-      if (agent.nativeAcp && agent.binary && !needsAuthFirst) {
-        const refreshModelsBtn = document.createElement('button');
-        refreshModelsBtn.type = 'button';
-        refreshModelsBtn.className = 'btn-secondary small';
-        refreshModelsBtn.textContent = '刷新模型';
-        refreshModelsBtn.onclick = async () => {
-          refreshModelsBtn.disabled = true;
-          el('settings-agent-probe').textContent = `正在探测 ${agent.name} 可用模型列表…`;
-          try {
-            await window.desktop.probe(agent.id);
-            await scan();
-            el('settings-agent-probe').textContent = `✓ 已刷新 ${agent.name} 可用模型列表`;
-          } catch {
-            el('settings-agent-probe').textContent = `刷新 ${agent.name} 模型失败，请检查 CLI 及认证`;
-          } finally {
-            refreshModelsBtn.disabled = false;
-          }
-        };
-        modelRow.append(refreshModelsBtn);
-      }
-      if (!Array.isArray(agent.availableModels) || agent.availableModels.length === 0) {
-        const hint = document.createElement('span');
-        hint.className = 'agent-model-hint';
-        hint.textContent = '可手填模型 ID 后回车，或先点击“刷新模型”';
-        modelRow.append(hint);
-      }
-
-      card.append(modelRow);
-
-      const picker = createTomSelectForModel(modelSel, async val => {
-        try {
-          await window.desktop.setProviderModel(agent.id, val);
-          showSettingsToast(val ? `✓ ${agent.name} 模型已设为 ${val}` : `✓ ${agent.name} 已恢复 CLI 默认模型`);
-          await scan();
-        } catch {
-          el('settings-agent-probe').textContent = `切换 ${agent.name} 模型失败`;
-        }
-      }, { placeholder: '跟随 CLI 默认 / 搜索或输入模型 ID…' });
-      if (picker) {
-        picker.setValue(currentSelected || '', true);
-        settingsAgentModelPickers.push(picker);
-      } else {
-        modelSel.onchange = async () => {
-          modelSel.disabled = true;
-          try {
-            await window.desktop.setProviderModel(agent.id, modelSel.value);
-            showSettingsToast(modelSel.value ? `✓ ${agent.name} 模型已设为 ${modelSel.value}` : `✓ ${agent.name} 已恢复 CLI 默认模型`);
-            await scan();
-          } catch {
-            el('settings-agent-probe').textContent = `切换 ${agent.name} 模型失败`;
-          } finally {
-            modelSel.disabled = false;
-          }
-        };
-      }
-    }
-    const activeFlow = agentAuthFlows.get(agent.id);
-    if (activeFlow && activeFlow.phase !== 'succeeded' && activeFlow.phase !== 'cancelled') {
-      card.append(buildAgentAuthPanel(agent, activeFlow));
-    }
-    const cliCmd = cliCommandHintByAgent.get(agent.id);
-    if (cliCmd && agent.authStatus !== 'signed_in') {
-      const hintBox = document.createElement('div');
-      hintBox.className = 'agent-auth-panel';
-      const hintText = document.createElement('div');
-      hintText.className = 'agent-auth-status';
-      hintText.textContent = `请在外部终端或环境中运行以下命令完成 ${agent.name} 登录（完成后点击刷新状态）：`;
-      const cmdRow = document.createElement('div');
-      cmdRow.className = 'agent-auth-url-row';
-      const codeEl = document.createElement('code');
-      codeEl.className = 'agent-auth-url-text';
-      codeEl.textContent = cliCmd;
-      const copyCmdBtn = document.createElement('button');
-      copyCmdBtn.type = 'button';
-      copyCmdBtn.className = 'btn-secondary small';
-      copyCmdBtn.textContent = '复制命令';
-      copyCmdBtn.onclick = async () => {
-        try {
-          await navigator.clipboard.writeText(cliCmd);
-          copyCmdBtn.textContent = '✓ 已复制';
-        } catch {}
-      };
-      const doneBtn = document.createElement('button');
-      doneBtn.type = 'button';
-      doneBtn.className = 'btn-primary small';
-      doneBtn.textContent = '刷新登录状态';
-      doneBtn.onclick = async () => {
-        await scan();
-      };
-      cmdRow.append(codeEl, copyCmdBtn, doneBtn);
-      hintBox.append(hintText, cmdRow);
-      card.append(hintBox);
-    }
-    if (capsRow.childNodes.length) card.append(capsRow);
-    return card;
-  }));
-
-  if (focusedAuthId) {
-    const nextInput = list.querySelector(`input[data-auth-code-instance="${focusedAuthId}"]`);
-    if (nextInput) {
-      nextInput.focus();
-      if (typeof focusedSelStart === 'number' && typeof focusedSelEnd === 'number') {
-        try { nextInput.setSelectionRange(focusedSelStart, focusedSelEnd); } catch {}
-      }
-    }
-  }
-}
-
-if (el('btn-add-builtin-acp')) {
-  el('btn-add-builtin-acp').onclick = async () => {
-    const sel = el('builtin-acp-select');
-    const nameInput = el('builtin-acp-name');
-    const isoSel = el('builtin-acp-isolation');
-    const driverId = sel?.value;
-    if (!driverId) {
-      el('settings-agent-probe').textContent = '请先从下拉框选择一个 ACP 驱动模板。';
+    if (item.kind === 'delivery') {
+      await navigateToDelivery(item);
       return;
     }
-    const name = nameInput?.value?.trim() || '';
-    const profileIsolation = isoSel?.value === 'default' ? 'default' : 'isolated';
-    el('btn-add-builtin-acp').disabled = true;
-    el('settings-agent-probe').textContent = `正在添加 ${name || driverId}…`;
-    try {
-      const added = typeof window.desktop.addDriverAgent === 'function'
-        ? await window.desktop.addDriverAgent({ driverId, name, profileIsolation })
-        : await window.desktop.addBuiltInAgent(driverId);
-      if (nameInput) nameInput.value = '';
-      if (!added?.binary) {
-        el('settings-agent-probe').textContent = added?.driverKind === 'antigravity-acp'
-          ? `已添加 ${added.name}，尚未安装 agy CLI，可直接点击「一键安装 agy CLI」。`
-          : `⚠ 已添加 ${added?.name || driverId}，但未检测到本机 CLI`;
-      } else if (added?.profileIsolation === 'isolated' && added?.authStatus === 'signed_out') {
-        el('settings-agent-probe').textContent = `✓ 已添加 ${added.name}（默认未登录），请点击卡片中的「登录账号」在页面内完成登录。`;
-      } else {
-        el('settings-agent-probe').textContent = `✓ 已添加 ${added.name} (${added.id})（可执行）`;
+    if (item.kind === 'task' && item.conversationId && item.taskId) {
+      await navigateToTask(item);
+      return;
+    }
+    if (item.kind === 'artifact') {
+      if (item.conversationId && item.taskId) {
+        await navigateToTask(item);
+      } else if (item.conversationId) {
+        await navigateToConversation(item.conversationId);
       }
-      showSettingsToast(`✓ 已添加 ${added?.name || driverId}`);
-      await scan();
-    } catch (err) {
-      el('settings-agent-probe').textContent = `添加失败：${err?.message || '未知错误'}`;
-    } finally {
-      el('btn-add-builtin-acp').disabled = false;
+      return;
     }
-  };
-}
-
-el('set-toggle-custom-acp').onclick = () => {
-  el('custom-acp-box').classList.toggle('hidden');
-  el('ca-status').textContent = '';
-};
-el('ca-cancel').onclick = () => el('custom-acp-box').classList.add('hidden');
-el('custom-acp-form').onsubmit = async e => {
-  e.preventDefault();
-  el('ca-save').disabled = true;
-  el('ca-status').textContent = '正在校验并注册…';
-  try {
-    const rawArgs = el('ca-args').value.trim();
-    const args = rawArgs ? rawArgs.split(/\s+/).filter(Boolean) : [];
-    const saved = await window.desktop.saveCustomAgent({
-      id: el('ca-id').value.trim(),
-      name: el('ca-name').value.trim(),
-      vendor: el('ca-vendor').value.trim() || 'Custom',
-      command: el('ca-cmd').value.trim(),
-      args,
-      defaultMode: el('ca-mode').value,
-      enabled: true,
-    });
-    el('ca-status').textContent = saved.canExecute
-      ? `✓ 已注册 ${saved.name}，已加入执行团队`
-      : `⚠ 已保存配置，但未在 PATH 中找到可执行命令：${saved.command}`;
-    el('custom-acp-form').reset();
-    el('ca-vendor').value = 'Custom';
-    showSettingsToast('✓ 已注册 ACP Agent');
-    await scan();
-  } catch (err) {
-    el('ca-status').textContent = `注册失败：${String(err?.message || '').replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '')}`;
-  } finally {
-    el('ca-save').disabled = false;
-  }
-};
-
-el('set-rescan-agents').onclick = scan;
-el('set-goto-roles').onclick = () => switchView('roles');
-
-const PLUGIN_KIND_LABELS = {
-  code: '代码插件',
-  'skill-pack': 'SKILL.md 插件包',
-  view: '工作区视图插件',
-  hybrid: '混合插件',
-};
-
-const PLUGIN_STATUS_META = {
-  enabled: { label: '已启用', cls: 'pill success' },
-  disabled: { label: '已禁用', cls: 'pill' },
-  ready: { label: '已禁用', cls: 'pill' },
-  incompatible: { label: '版本不兼容', cls: 'pill danger' },
-  duplicate: { label: '重复 ID', cls: 'pill danger' },
-  invalid: { label: '配置无效', cls: 'pill danger' },
-};
-
-function renderSettingsPlugins() {
-  const list = el('settings-plugins-list');
-  const summary = el('settings-plugins-summary');
-  if (!list) return;
-
-  const total = installedPlugins.length;
-  const enabledCount = installedPlugins.filter(p => p.enabled).length;
-  const errorCount = installedPlugins.filter(p => !p.compatible || Boolean(p.lastError)).length;
-  if (summary) {
-    summary.textContent = total
-      ? `共发现 ${total} 个插件 · ${enabledCount} 个已启用${errorCount ? ` · ${errorCount} 项需关注` : ''}`
-      : '未发现本地插件';
-  }
-
-  if (!total) {
-    const empty = document.createElement('div');
-    empty.className = 'matrix-card muted';
-    empty.textContent = '当前工作区与用户目录未发现插件。可在工作区 `.super-agent/plugins/` 或 `plugins/` 目录放置含 `plugin.json` 或 `SKILL.md` 的文件夹。';
-    list.replaceChildren(empty);
-    return;
-  }
-
-  list.replaceChildren(...installedPlugins.map(plugin => {
-    const card = document.createElement('div');
-    card.className = `matrix-card plugin-card${plugin.lastError ? ' has-error' : ''}`;
-    card.dataset.pluginId = plugin.id;
-    card.dataset.pluginStatus = plugin.status;
-    card.dataset.pluginSourcePath = plugin.normalizedSourcePath || plugin.sourcePath || '';
-    card.dataset.pluginEnabled = String(Boolean(plugin.enabled));
-    const isPending = pendingPluginToggleKeys.has(plugin.key);
-    card.dataset.pluginPending = String(isPending);
-
-    const top = document.createElement('div');
-    top.className = 'matrix-top';
-
-    const info = document.createElement('div');
-    const titleRow = document.createElement('div');
-    titleRow.className = 'plugin-title-row';
-
-    const nameEl = document.createElement('strong');
-    nameEl.textContent = plugin.name || plugin.id;
-
-    const verEl = document.createElement('span');
-    verEl.className = 'mono-tag';
-    verEl.textContent = `v${plugin.version || '0.0.0'}`;
-
-    const idEl = document.createElement('span');
-    idEl.className = 'mono-tag';
-    idEl.textContent = plugin.id;
-
-    const kindEl = document.createElement('span');
-    kindEl.className = 'pill info';
-    kindEl.textContent = PLUGIN_KIND_LABELS[plugin.kind] || plugin.kind;
-
-    titleRow.append(nameEl, verEl, idEl, kindEl);
-    info.append(titleRow);
-
-    const right = document.createElement('div');
-    right.className = 'btn-row';
-    right.style.alignItems = 'center';
-
-    const toggleLabel = document.createElement('label');
-    toggleLabel.className = 'switch';
-    toggleLabel.title = !plugin.compatible
-      ? (plugin.lastError || '插件不兼容或重复，无法启用')
-      : (plugin.enabled ? '点击禁用此插件' : '点击启用此插件');
-
-    const toggleInput = document.createElement('input');
-    toggleInput.type = 'checkbox';
-    toggleInput.checked = Boolean(plugin.enabled);
-    toggleInput.disabled = !plugin.compatible || isPending;
-    toggleInput.setAttribute('aria-label', `${plugin.enabled ? '禁用' : '启用'}插件 ${plugin.name || plugin.id}`);
-    toggleInput.onchange = async () => {
-      pendingPluginToggleKeys.add(plugin.key);
-      card.dataset.pluginPending = 'true';
-      toggleInput.disabled = true;
-      const statusNote = el('settings-plugin-status');
-      if (statusNote) statusNote.textContent = '';
-      try {
-        const res = await window.desktop.setPluginEnabled(plugin.id, toggleInput.checked, plugin.sourcePath);
-        pendingPluginToggleKeys.delete(plugin.key);
-        applyPluginSnapshot(res);
-        showSettingsToast(toggleInput.checked ? `✓ 已启用「${plugin.name}」` : `已禁用「${plugin.name}」`);
-      } catch (err) {
-        pendingPluginToggleKeys.delete(plugin.key);
-        card.dataset.pluginPending = 'false';
-        toggleInput.checked = !toggleInput.checked;
-        if (statusNote) {
-          statusNote.textContent = `切换插件失败：${cleanIpcError(err, '未知错误')}`;
-        }
-      } finally {
-        pendingPluginToggleKeys.delete(plugin.key);
-        if (card.isConnected) card.dataset.pluginPending = 'false';
-        toggleInput.disabled = !plugin.compatible;
-      }
-    };
-    const slider = document.createElement('span');
-    toggleLabel.append(toggleInput, slider);
-
-    const statusMeta = PLUGIN_STATUS_META[plugin.status] || (plugin.enabled ? PLUGIN_STATUS_META.enabled : PLUGIN_STATUS_META.disabled);
-    const pill = document.createElement('span');
-    pill.className = statusMeta.cls;
-    pill.textContent = statusMeta.label;
-
-    right.append(toggleLabel, pill);
-    top.append(info, right);
-    card.append(top);
-
-    if (plugin.description) {
-      const desc = document.createElement('p');
-      desc.className = 'plugin-desc';
-      desc.textContent = plugin.description;
-      card.append(desc);
+    if ((item.kind === 'conversation' || item.kind === 'message') && item.conversationId) {
+      await navigateToConversation(item.conversationId);
+      return;
     }
-
-    const metaRows = document.createElement('div');
-    metaRows.className = 'plugin-meta-rows';
-
-    const srcLine = document.createElement('div');
-    srcLine.className = 'plugin-meta-line';
-    const srcLabel = document.createElement('span');
-    srcLabel.className = 'plugin-meta-label';
-    srcLabel.textContent = '来源路径';
-    const srcVal = document.createElement('span');
-    srcVal.className = 'plugin-path';
-    srcVal.textContent = `${plugin.sourcePath} (${plugin.source === 'project' ? '项目' : plugin.source === 'user' ? '用户目录' : '内置示例'})`;
-    srcLine.append(srcLabel, srcVal);
-    metaRows.append(srcLine);
-
-    const capLine = document.createElement('div');
-    capLine.className = 'plugin-meta-line';
-    const capLabel = document.createElement('span');
-    capLabel.className = 'plugin-meta-label';
-    capLabel.textContent = '申请的能力';
-    const capList = document.createElement('div');
-    capList.className = 'plugin-cap-list';
-    const labels = plugin.capabilityLabels?.length ? plugin.capabilityLabels : (plugin.capabilities || []);
-    if (labels.length === 0) {
-      const noneCap = document.createElement('span');
-      noneCap.className = 'muted';
-      noneCap.textContent = '无额外权限';
-      capList.append(noneCap);
-    } else {
-      for (const lbl of labels) {
-        const chip = document.createElement('span');
-        chip.className = 'plugin-cap-chip';
-        chip.textContent = lbl;
-        capList.append(chip);
-      }
+    if (item.kind === 'file' && item.filePath) {
+      switchView('workspace');
+      showInspector(true);
+      switchInspectorTab('files');
+      await openProjectFile(item.filePath);
+      return;
     }
-    capLine.append(capLabel, capList);
-    metaRows.append(capLine);
-
-    const entries = [];
-    for (const cmd of plugin.commands || []) {
-      const pts = [];
-      if (cmd.entryPoints?.includes('slash')) pts.push(`/${cmd.slash}`);
-      if (cmd.entryPoints?.includes('thread_menu')) pts.push(`会话 ⋯ 菜单「${cmd.title}」`);
-      entries.push(pts.join(' · '));
+    if (item.kind === 'project' && item.projectRoot) {
+      const info = await window.desktop.selectRecentProject(item.projectRoot, {
+        bindConversation: true,
+        conversationId: currentDraft()?.id || null,
+      });
+      await applyProjectSwitchResult(info, { bindToCurrentDraft: true });
     }
-    for (const sk of plugin.skills || []) {
-      entries.push(`/${sk.id}（Skill 指令）`);
-    }
-    for (const v of plugin.workspaceViews || []) {
-      entries.push(`左侧工作区入口「${v.title}」`);
-    }
-    if (entries.length > 0) {
-      const entryLine = document.createElement('div');
-      entryLine.className = 'plugin-meta-line';
-      const entryLabel = document.createElement('span');
-      entryLabel.className = 'plugin-meta-label';
-      entryLabel.textContent = '提供入口';
-      const entryList = document.createElement('div');
-      entryList.className = 'plugin-entry-list';
-      for (const eText of entries) {
-        const chip = document.createElement('span');
-        chip.className = 'mono-tag';
-        chip.textContent = eText;
-        entryList.append(chip);
-      }
-      entryLine.append(entryLabel, entryList);
-      metaRows.append(entryLine);
-    }
-
-    card.append(metaRows);
-
-    if (plugin.lastError) {
-      const errBox = document.createElement('div');
-      errBox.className = 'plugin-error-box';
-      errBox.textContent = `最近错误：${plugin.lastError}`;
-      card.append(errBox);
-    }
-
-    return card;
-  }));
-}
-
-el('set-rescan-plugins')?.addEventListener('click', async () => {
-  const statusNote = el('settings-plugin-status');
-  if (statusNote) statusNote.textContent = '正在扫描本地插件目录…';
-  await refreshPlugins({ rescan: true });
-  renderSettingsPlugins();
-  if (statusNote) {
-    statusNote.textContent = `✓ 已完成扫描，共 ${installedPlugins.length} 个插件`;
-  }
+  },
 });
 
 // ===== Native macOS Menu Bridge =====
 if (typeof window.desktop.onMenuCommand === 'function') {
   window.desktop.onMenuCommand(cmd => {
     if (cmd === 'open-settings') switchView(currentView === 'settings' ? 'workspace' : 'settings');
+    else if (cmd === 'open-command-palette') commandPalette.toggle();
     else if (cmd === 'new-thread') newDraft();
     else if (cmd === 'pick-project') void openProjectModal('local');
     else if (cmd === 'toggle-sidebar') showSidebar(document.body.classList.contains('sidebar-collapsed'));
     else if (cmd === 'toggle-inspector' && currentView !== 'settings') showInspector(el('inspector').hidden);
+  });
+}
+
+if (typeof window.desktop.onNotificationNavigate === 'function') {
+  window.desktop.onNotificationNavigate(target => {
+    if (!target || typeof target !== 'object') return;
+    if (target.kind === 'approval') void navigateToApproval(target);
+    else if (target.kind === 'delivery') void navigateToDelivery(target);
+    else if (target.kind === 'task') void navigateToTask(target);
+    else if (target.conversationId) void navigateToConversation(target.conversationId);
   });
 }
 

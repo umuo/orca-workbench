@@ -8,7 +8,19 @@ import { fileURLToPath } from 'node:url';
 
 import { TaskStore } from '../runtime/task-store.mjs';
 import { Orchestrator } from '../runtime/orchestrator.mjs';
-import { inspectRepository, integrateBranches, getWorkingTreeChanges, getWorkingTreeFileDiff } from '../runtime/workspace.mjs';
+import {
+  inspectRepository,
+  integrateBranches,
+  getWorkingTreeChanges,
+  getWorkingTreeFileDiff,
+  stageWorkingTreeFiles,
+  unstageWorkingTreeFiles,
+  discardWorkingTreeFile,
+  commitWorkingTree,
+  switchOrCreateGitBranch,
+  pushCurrentBranchExplicit,
+  buildFallbackCommitMessage,
+} from '../runtime/workspace.mjs';
 
 const fixturePath = fileURLToPath(new URL('./fixtures/acp-agent.mjs', import.meta.url));
 
@@ -195,5 +207,83 @@ test('Right-panel Git file changes and unified diff reader reports modified/untr
     );
   } finally {
     rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test('Git Delivery Workbench: stage, unstage, diff scopes, discard, commit, branch switch/create, and explicit push to bare remote', async () => {
+  const repoDir = initTempGitRepo();
+  const bareDir = mkdtempSync(path.join(tmpdir(), 'sa-git-bare-'));
+  try {
+    execFileSync('git', ['init', '--bare', bareDir], { stdio: 'pipe' });
+    execFileSync('git', ['remote', 'add', 'origin', bareDir], { cwd: repoDir, stdio: 'pipe' });
+    execFileSync('git', ['push', '-u', 'origin', 'main'], { cwd: repoDir, stdio: 'pipe' });
+
+    writeFileSync(path.join(repoDir, 'README.md'), '# Demo Project\nUnstaged edit\n', 'utf8');
+    writeFileSync(path.join(repoDir, 'temp-untracked.txt'), 'temp\n', 'utf8');
+
+    // Empty paths array should be a safe no-op
+    let changes = await stageWorkingTreeFiles(repoDir, { paths: [] });
+    assert.equal(changes.stagedCount, 0);
+    assert.equal(changes.unstagedCount, 2);
+
+    // Stage single file with { paths }
+    changes = await stageWorkingTreeFiles(repoDir, { paths: ['README.md'] });
+    assert.equal(changes.stagedCount, 1);
+    assert.equal(changes.unstagedCount, 1);
+    const readmeEntry = changes.files.find(f => f.path === 'README.md');
+    assert.equal(readmeEntry?.staged, true);
+
+    // Scope-specific diffs
+    const stagedDiff = await getWorkingTreeFileDiff(repoDir, 'README.md', { scope: 'staged' });
+    assert.ok(stagedDiff.diff.includes('+Unstaged edit'));
+    const unstagedDiff = await getWorkingTreeFileDiff(repoDir, 'README.md', { scope: 'unstaged' });
+    assert.equal(unstagedDiff.diff, '');
+
+    // Fallback commit msg respects onlyStaged
+    const onlyStagedMsg = await buildFallbackCommitMessage(repoDir, { onlyStaged: true });
+    assert.ok(onlyStagedMsg.includes('README.md'));
+    assert.equal(onlyStagedMsg.includes('temp-untracked.txt'), false);
+
+    // Unstage file
+    changes = await unstageWorkingTreeFiles(repoDir, { paths: ['README.md'] });
+    assert.equal(changes.stagedCount, 0);
+    assert.equal(changes.unstagedCount, 2);
+
+    // Discard tracked + untracked files and reject path escape
+    await assert.rejects(
+      () => discardWorkingTreeFile(repoDir, '../escape.txt'),
+      err => err.code === 'PATH_OUT_OF_BOUNDS',
+    );
+    await discardWorkingTreeFile(repoDir, 'temp-untracked.txt');
+    assert.equal(existsSync(path.join(repoDir, 'temp-untracked.txt')), false);
+    await discardWorkingTreeFile(repoDir, 'README.md');
+    assert.equal(readFileSync(path.join(repoDir, 'README.md'), 'utf8'), '# Demo Project\n');
+
+    // Commit with empty message rejected; commit with stageAllIfEmpty succeeds
+    writeFileSync(path.join(repoDir, 'shared.txt'), 'line 1\nline 2\n', 'utf8');
+    await assert.rejects(() => commitWorkingTree(repoDir, { message: '   ', stageAllIfEmpty: true }));
+    const committed = await commitWorkingTree(repoDir, { message: 'feat: update shared file', stageAllIfEmpty: true });
+    assert.equal(committed.ok, true);
+    assert.ok(committed.commitSha);
+    assert.equal(committed.changes.files.length, 0);
+    assert.equal(committed.changes.hasRemote, true);
+    assert.equal(committed.changes.ahead, 1);
+
+    // Create new branch and switch back to main
+    const created = await switchOrCreateGitBranch(repoDir, { branch: 'feat/test-branch', create: true });
+    assert.equal(created.branch, 'feat/test-branch');
+    const switchedBack = await switchOrCreateGitBranch(repoDir, { branch: 'main', create: false });
+    assert.equal(switchedBack.branch, 'main');
+    await assert.rejects(() => switchOrCreateGitBranch(repoDir, { branch: 'bad..branch', create: true }));
+
+    // Explicit push updates bare remote and resets ahead to 0
+    const pushed = await pushCurrentBranchExplicit(repoDir);
+    assert.equal(pushed.ok, true);
+    assert.equal(pushed.remote, 'origin');
+    assert.equal(pushed.branch, 'main');
+    assert.equal(pushed.changes.ahead, 0);
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(bareDir, { recursive: true, force: true });
   }
 });

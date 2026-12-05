@@ -76,6 +76,7 @@
     "@agentclientprotocol/sdk": "2.12.0",
     "@highlightjs/cdn-assets": "^11.12.0",
     "d3": "^7.9.2",
+    "diff2html": "^3.5.0",
     "fuse.js": "^7.1.0",
     "tom-select": "^2.7.0"
   },

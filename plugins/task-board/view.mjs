@@ -335,6 +335,13 @@ export async function mount(container, hostApi) {
   });
   btnAutopilot.setAttribute('aria-pressed', autopilotEnabled ? 'true' : 'false');
 
+  const btnTemplates = makeButton({
+    cls: 'tb-ghost-btn',
+    text: '模板 / 批量',
+    icon: 'list',
+    action: 'open-templates',
+    title: '打开可复用任务模板与批量派发队列',
+  });
   const btnNewTask = makeButton({
     cls: 'tb-primary-btn',
     text: '新建委派',
@@ -356,7 +363,7 @@ export async function mount(container, hostApi) {
     action: 'back',
   });
 
-  controls.append(scopeGroup, viewGroup, btnAutopilot, btnNewTask, btnRefresh, btnBack);
+  controls.append(scopeGroup, viewGroup, btnAutopilot, btnTemplates, btnNewTask, btnRefresh, btnBack);
   header.append(titleWrap, controls);
 
   // KPI + Filter Toolbar
@@ -2641,6 +2648,7 @@ export async function mount(container, hostApi) {
       btnAutopilot.disabled = false;
     }
   };
+  btnTemplates.onclick = () => hostApi.openTemplatesModal?.({ tab: 'batch' });
   btnNewTask.onclick = () => void openDelegationModal();
   emptyCtaCreate.onclick = () => void openDelegationModal();
   emptyCtaBack.onclick = () => hostApi.backToWorkspace?.();

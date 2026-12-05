@@ -594,7 +594,17 @@
     return firstHighlighted;
   }
 
+  function highlightLinesToNodes(lines, filePath) {
+    const arr = Array.isArray(lines) ? lines : [];
+    const joined = arr.join('\n');
+    const lang = inferLanguageFromPath(filePath);
+    const holder = document.createElement('code');
+    highlightCodeInto(holder, joined, lang, { plainOnly: joined.length > 80 * 1024 });
+    return splitHighlightedNodesByLine(holder.childNodes);
+  }
+
   root.renderSafeMarkdown = renderSafeMarkdown;
   root.renderSafeMarkdownInto = renderSafeMarkdownInto;
   root.renderHighlightedCodeLinesInto = renderHighlightedCodeLinesInto;
+  root.highlightLinesToNodes = highlightLinesToNodes;
 })(globalThis);

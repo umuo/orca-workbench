@@ -31,6 +31,9 @@ export const DEFAULT_APP_SETTINGS = Object.freeze({
   density: 'comfortable',       // 'comfortable' | 'compact'
   autoExpandOutput: true,
   confirmOnQuit: true,
+  desktopNotifications: true,
+  notifyOnlyWhenUnfocused: true,
+  dockBadgeEnabled: true,
 
   // Orchestration & Policy
   maxConcurrency: DEFAULT_POLICY.maxConcurrency,
@@ -175,6 +178,9 @@ export function sanitizeAppSettings(raw = {}, base = DEFAULT_APP_SETTINGS) {
     density: ['comfortable', 'compact'].includes(merged.density) ? merged.density : base.density,
     autoExpandOutput: Boolean(merged.autoExpandOutput),
     confirmOnQuit: Boolean(merged.confirmOnQuit),
+    desktopNotifications: merged.desktopNotifications !== undefined ? Boolean(merged.desktopNotifications) : base.desktopNotifications,
+    notifyOnlyWhenUnfocused: merged.notifyOnlyWhenUnfocused !== undefined ? Boolean(merged.notifyOnlyWhenUnfocused) : base.notifyOnlyWhenUnfocused,
+    dockBadgeEnabled: merged.dockBadgeEnabled !== undefined ? Boolean(merged.dockBadgeEnabled) : base.dockBadgeEnabled,
 
     maxConcurrency: clampInt(merged.maxConcurrency, 1, 6, base.maxConcurrency),
     maxDelegationDepth: clampInt(merged.maxDelegationDepth, 1, 2, base.maxDelegationDepth),
