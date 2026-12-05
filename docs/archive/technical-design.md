@@ -124,25 +124,9 @@ Fork 是优先验证路线，不是无条件决策：
 
 ## 4. 总体系统架构
 
-```mermaid
-flowchart TB
-    U[用户] --> UI[Desktop Renderer: React]
-    UI <-->|Typed IPC / Event Replay| M[Electron Main / Preload]
-    M <--> R[Local Agent Service]
-    R --> H[Mastra AgentController / Mastra Code]
-    H <-->|Custom Tools| O[Product Orchestration Layer]
-    O --> W[Mastra Workflow / Durable Execution]
-    O --> P[Policy & Context & Task Records]
-    W --> G[Agent Gateway: Mastra ACP]
-    G --> A[Claude Code]
-    G --> B[Codex]
-    G --> C[Other ACP Agents]
-    P --> DB[(Local DB)]
-    H --> DB
-    A --> E[Isolated Workspaces]
-    B --> E
-    C --> E
-```
+![早期设计中的组件与进程](../assets/diagrams/original-architecture.svg)
+
+[查看大图](../assets/diagrams/original-architecture.svg) · [Mermaid 源文件](../assets/diagrams/original-architecture.mmd)
 
 ### 4.1 进程与信任边界
 
@@ -264,31 +248,9 @@ MVP 目标为 Claude Code 与 Codex 两种；先验证每种 Agent 的创建会�
 
 ### 7.1 工作流程
 
-```mermaid
-flowchart TD
-    A[用户指令与 @Agent] --> B[主 Agent 解析目标]
-    B --> C{需要委派?}
-    C -->|否| D[主 Agent 直接执行]
-    C -->|是| E[生成结构化任务计划]
-    E --> F[校验依赖、权限、预算与工作空间]
-    F --> G[Planner 生成计划与接口契约]
-    G --> H{需要用户批准?}
-    H -->|是| I[等待审批]
-    H -->|否| J[派发执行任务]
-    I -->|批准| J
-    I -->|拒绝| X[停止或修改方案]
-    J --> K[前端 Agent]
-    J --> L[后端 Agent]
-    K --> M[集成候选结果]
-    L --> M
-    M --> N[独立审查与测试]
-    N --> O{通过?}
-    O -->|否且预算允许| P[创建修复任务]
-    P --> M
-    O -->|通过| Q[审批后合并与交付]
-    O -->|否且达到上限| X
-    D --> Q
-```
+![早期设计中的任务委派流程](../assets/diagrams/original-workflow.svg)
+
+[查看大图](../assets/diagrams/original-workflow.svg) · [Mermaid 源文件](../assets/diagrams/original-workflow.mmd)
 
 ### 7.2 编排工具（产品 API）
 
@@ -333,30 +295,9 @@ PoC 必须确认动态生成的任务图、运行时追加任务、等待外部 
 
 ### 8.1 状态机
 
-```mermaid
-stateDiagram-v2
-    [*] --> CREATED
-    CREATED --> BLOCKED
-    CREATED --> READY
-    BLOCKED --> READY
-    READY --> RUNNING
-    RUNNING --> WAITING_APPROVAL
-    WAITING_APPROVAL --> RUNNING
-    RUNNING --> WAITING_AGENT
-    WAITING_AGENT --> RUNNING
-    RUNNING --> SUCCEEDED
-    RUNNING --> FAILED
-    RUNNING --> INTERRUPTED
-    RUNNING --> CANCEL_REQUESTED
-    WAITING_AGENT --> CANCEL_REQUESTED
-    WAITING_APPROVAL --> CANCEL_REQUESTED
-    CANCEL_REQUESTED --> CANCELLED
-    CANCEL_REQUESTED --> INTERRUPTED
-    INTERRUPTED --> READY: reconcile / resume
-    FAILED --> READY: new attempt
-    READY --> CANCELLED
-    BLOCKED --> CANCELLED
-```
+![早期设计中的任务状态转换](../assets/diagrams/original-states.svg)
+
+[查看大图](../assets/diagrams/original-states.svg) · [Mermaid 源文件](../assets/diagrams/original-states.mmd)
 
 状态迁移必须由程序校验。上图仅展示主要转换；CREATED 及所有非终态均允许合法取消。取消请求不代表执行已停止；必须确认子进程退出或协议终态。验收状态独立为 `pending | passed | failed | skipped`，执行成功不等同于交付验收成功。
 

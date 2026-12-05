@@ -2,6 +2,16 @@
 
 一次桌面操作通常从 `ui/` 发起，经 `preload.cjs` 暴露的接口到达 Electron 主进程，再由主进程调用运行时并把结果或事件返回界面。
 
+## 桌面进程与运行时
+
+![界面经 preload 和 IPC 访问主进程；运行时协调本地 Agent、工作树与 SQLite](../assets/diagrams/architecture.svg)
+
+[查看大图](../assets/diagrams/architecture.svg) · [Mermaid 源文件](../assets/diagrams/architecture.mmd)
+
+图中展示本地 ACP 执行路径。任务和交付记录由 Orca 写入 SQLite；界面通过 preload 订阅运行事件。
+
+## 按功能定位代码
+
 | 要修改的功能 | 先看的位置 |
 | --- | --- |
 | 窗口、服务初始化、IPC 注册 | `desktop.mjs`、`preload.cjs`、`runtime/ipc/` |

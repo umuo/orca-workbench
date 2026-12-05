@@ -1,0 +1,17 @@
+flowchart TB
+    U[用户] --> UI[Desktop Renderer: React]
+    UI <-->|Typed IPC / Event Replay| M[Electron Main / Preload]
+    M <--> R[Local Agent Service]
+    R --> H[Mastra AgentController / Mastra Code]
+    H <-->|Custom Tools| O[Product Orchestration Layer]
+    O --> W[Mastra Workflow / Durable Execution]
+    O --> P[Policy & Context & Task Records]
+    W --> G[Agent Gateway: Mastra ACP]
+    G --> A[Claude Code]
+    G --> B[Codex]
+    G --> C[Other ACP Agents]
+    P --> DB[(Local DB)]
+    H --> DB
+    A --> E[Isolated Workspaces]
+    B --> E
+    C --> E

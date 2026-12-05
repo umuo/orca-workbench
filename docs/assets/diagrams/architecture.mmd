@@ -1,0 +1,11 @@
+flowchart TB
+    UI[桌面界面 · ui/] <-->|操作与事件| Bridge[preload.cjs · 白名单接口]
+    Bridge <-->|IPC| Main[Electron 主进程 · desktop.mjs]
+    Main --> Run[任务编排 · 队列与 Duo]
+    Main --> Tools[项目工具 · Git 与终端]
+    Run --> Events[任务与交付记录]
+    Events --> DB[(本地 SQLite)]
+    Run --> Driver[ACP 驱动]
+    Driver <--> Agent[本地 Agent 进程]
+    Agent --> Work[项目目录或隔离工作树]
+    Tools --> Work

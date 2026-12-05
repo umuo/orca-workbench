@@ -1,0 +1,11 @@
+flowchart TB
+    Lead[Lead 下达实现要求] --> Build[Builder 实现并提交候选改动]
+    Build --> Review[Lead 检查候选提交与证据]
+    Review -->|需要修改| Limit{还可继续返工？}
+    Limit -->|可以| Build
+    Limit -->|达到上限| Pause[暂停并保留交接记录]
+    Review -->|需要澄清| Ask[等待用户补充]
+    Review -->|通过| Gate{允许自动交付且条件满足？}
+    Gate -->|是| Done[完成本地交付]
+    Gate -->|否| Human[等待人工处理或确认]
+    Human -->|批准并完成| Done

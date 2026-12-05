@@ -1,0 +1,105 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 765.8917499999998 585.7" width="765.8917499999998" height="585.7" style="--bg:#fafcfb;--fg:#183c40;--line:#477575;--accent:#117572;--muted:#385656;--surface:#edf6f4;--border:#6f9693;background:var(--bg)">
+<style>
+
+  text { font-family: 'sans-serif', system-ui, sans-serif; }
+  svg {
+    /* Derived from --bg and --fg (overridable via --line, --accent, etc.) */
+    --_text:          var(--fg);
+    --_text-sec:      var(--muted, color-mix(in srgb, var(--fg) 60%, var(--bg)));
+    --_text-muted:    var(--muted, color-mix(in srgb, var(--fg) 40%, var(--bg)));
+    --_text-faint:    color-mix(in srgb, var(--fg) 25%, var(--bg));
+    --_line:          var(--line, color-mix(in srgb, var(--fg) 50%, var(--bg)));
+    --_arrow:         var(--accent, color-mix(in srgb, var(--fg) 85%, var(--bg)));
+    --_node-fill:     var(--surface, color-mix(in srgb, var(--fg) 3%, var(--bg)));
+    --_node-stroke:   var(--border, color-mix(in srgb, var(--fg) 20%, var(--bg)));
+    --_group-fill:    var(--bg);
+    --_group-hdr:     color-mix(in srgb, var(--fg) 5%, var(--bg));
+    --_inner-stroke:  color-mix(in srgb, var(--fg) 12%, var(--bg));
+    --_key-badge:     color-mix(in srgb, var(--fg) 10%, var(--bg));
+  }
+</style>
+<defs>
+  <marker id="arrowhead" markerWidth="8" markerHeight="5" refX="7" refY="2.5" orient="auto">
+    <polygon points="0 0, 8 2.5, 0 5" fill="var(--_arrow)" stroke="var(--_arrow)" stroke-width="0.75" stroke-linejoin="round" />
+  </marker>
+  <marker id="arrowhead-start" markerWidth="8" markerHeight="5" refX="1" refY="2.5" orient="auto-start-reverse">
+    <polygon points="8 0, 0 2.5, 8 5" fill="var(--_arrow)" stroke="var(--_arrow)" stroke-width="0.75" stroke-linejoin="round" />
+  </marker>
+</defs>
+<polyline class="edge" data-from="_start" data-to="CREATED" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="662.8234999999999,237.8 662.8234999999999,292.4000000000001" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="CREATED" data-to="BLOCKED" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="662.8234999999999,329.30000000000007 662.8234999999999,349.1500000000001 691.7947499999998,349.1500000000001 691.7947499999998,369.0000000000001" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="CREATED" data-to="READY" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="662.8234999999999,329.30000000000007 662.8234999999999,349.1500000000001 556.6237999999998,349.1500000000001 556.6237999999998,441.9000000000001" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="BLOCKED" data-to="READY" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="691.7947499999998,405.9000000000001 691.7947499999998,423.9000000000001 556.6237999999998,423.9000000000001 556.6237999999998,441.9000000000001" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="READY" data-to="RUNNING" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="527.8204666666666,441.9000000000001 527.8204666666666,429.9000000000001 22.039999999999964,429.9000000000001 22.039999999999964,82.9 273.6960166666666,82.9 273.6960166666666,58.900000000000006" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="RUNNING" data-to="WAITING_APPROVAL" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="313.0024166666666,58.900000000000006 313.0024166666666,94.9 119.59349999999993,94.9 119.59349999999993,130.9" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="WAITING_APPROVAL" data-to="RUNNING" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="148.4446666666666,130.9 148.4446666666666,118.9 131.00679999999994,118.9 131.00679999999994,106.9 293.3492166666666,106.9 293.3492166666666,58.900000000000006" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="RUNNING" data-to="WAITING_AGENT" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="313.0024166666666,58.900000000000006 313.0024166666666,94.9 307.36249999999995,94.9 307.36249999999995,130.9" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="WAITING_AGENT" data-to="RUNNING" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="331.76766666666657,130.9 331.76766666666657,118.9 318.7757999999999,118.9 318.7757999999999,118.9 313.0024166666666,118.9 313.0024166666666,58.900000000000006" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="RUNNING" data-to="SUCCEEDED" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="313.0024166666666,58.900000000000006 313.0024166666666,94.9 480.7214999999999,94.9 480.7214999999999,209.8" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="RUNNING" data-to="FAILED" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="313.0024166666666,58.900000000000006 313.0024166666666,94.9 551.7104999999999,94.9 551.7104999999999,292.4000000000001" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="RUNNING" data-to="INTERRUPTED" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="313.0024166666666,58.900000000000006 313.0024166666666,94.9 386.4268333333332,94.9 386.4268333333332,292.4000000000001" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="RUNNING" data-to="CANCEL_REQUESTED" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="313.0024166666666,58.900000000000006 313.0024166666666,94.9 307.3624999999999,94.9 307.3624999999999,209.8" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="WAITING_AGENT" data-to="CANCEL_REQUESTED" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="307.36249999999995,167.8 307.36249999999995,188.8 307.3624999999999,188.8 307.3624999999999,209.8" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="WAITING_APPROVAL" data-to="CANCEL_REQUESTED" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="119.59349999999993,167.8 119.59349999999993,188.8 307.3624999999999,188.8 307.3624999999999,209.8" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="CANCEL_REQUESTED" data-to="CANCELLED" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="307.3624999999999,246.70000000000002 307.3624999999999,269.55000000000007 556.6237999999998,269.55000000000007 556.6237999999998,526.8000000000001" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="CANCEL_REQUESTED" data-to="INTERRUPTED" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="307.3624999999999,246.70000000000002 307.3624999999999,269.55000000000007 386.4268333333332,269.55000000000007 386.4268333333332,292.4000000000001" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="INTERRUPTED" data-to="READY" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="reconcile / resume" points="386.4268333333332,329.30000000000007 386.4268333333332,417.9000000000001 542.2221333333332,417.9000000000001 542.2221333333332,441.9000000000001" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="FAILED" data-to="READY" data-style="solid" data-arrow-start="false" data-arrow-end="true" data-label="new attempt" points="551.7104999999999,329.30000000000007 551.7104999999999,429.9000000000001 556.6237999999998,429.9000000000001 556.6237999999998,441.9000000000001" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="READY" data-to="CANCELLED" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="556.6237999999998,478.80000000000007 556.6237999999998,526.8000000000001" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<polyline class="edge" data-from="BLOCKED" data-to="CANCELLED" data-style="solid" data-arrow-start="false" data-arrow-end="true" points="691.7947499999998,405.9000000000001 691.7947499999998,423.9000000000001 556.6237999999998,423.9000000000001 556.6237999999998,526.8000000000001" fill="none" stroke="var(--_line)" stroke-width="1" marker-end="url(#arrowhead)" />
+<g class="edge-label" data-from="INTERRUPTED" data-to="READY" data-label="reconcile / resume">
+  <rect x="333.9268333333332" y="380.6" width="104.96800000000002" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="386.41083333333324" y="395.75" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">reconcile / resume</text>
+</g>
+<g class="edge-label" data-from="FAILED" data-to="READY" data-label="new attempt">
+  <rect x="516.2104999999999" y="368.6" width="70.516" height="30.3" rx="2" ry="2" fill="var(--bg)" stroke="var(--_inner-stroke)" stroke-width="1" />
+  <text x="551.4685" y="383.75" text-anchor="middle" font-size="11" font-weight="400" fill="var(--_text-sec)" dy="3.8499999999999996">new attempt</text>
+</g>
+<g class="node" data-id="_start" data-label="" data-shape="state-start">
+  <circle cx="662.8234999999999" cy="223.8" r="12" fill="var(--_text)" stroke="none" />
+</g>
+<g class="node" data-id="CREATED" data-label="CREATED" data-shape="rounded">
+  <rect x="610.7264999999999" y="292.4000000000001" width="104.194" height="36.900000000000006" rx="6" ry="6" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="662.8234999999999" y="310.8500000000001" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">CREATED</text>
+</g>
+<g class="node" data-id="BLOCKED" data-label="BLOCKED" data-shape="rounded">
+  <rect x="639.6977499999998" y="369.0000000000001" width="104.194" height="36.900000000000006" rx="6" ry="6" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="691.7947499999998" y="387.4500000000001" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">BLOCKED</text>
+</g>
+<g class="node" data-id="READY" data-label="READY" data-shape="rounded">
+  <rect x="513.4187999999998" y="441.9000000000001" width="86.41" height="36.900000000000006" rx="6" ry="6" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="556.6237999999998" y="460.3500000000001" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">READY</text>
+</g>
+<g class="node" data-id="RUNNING" data-label="RUNNING" data-shape="rounded">
+  <rect x="263.8694166666666" y="22" width="98.266" height="36.900000000000006" rx="6" ry="6" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="313.0024166666666" y="40.45" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">RUNNING</text>
+</g>
+<g class="node" data-id="WAITING_APPROVAL" data-label="WAITING_APPROVAL" data-shape="rounded">
+  <rect x="33.039999999999964" y="130.9" width="173.10699999999994" height="36.900000000000006" rx="6" ry="6" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="119.59349999999993" y="149.35000000000002" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">WAITING_APPROVAL</text>
+</g>
+<g class="node" data-id="WAITING_AGENT" data-label="WAITING_AGENT" data-shape="rounded">
+  <rect x="234.14699999999993" y="130.9" width="146.43099999999998" height="36.900000000000006" rx="6" ry="6" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="307.36249999999995" y="149.35000000000002" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">WAITING_AGENT</text>
+</g>
+<g class="node" data-id="SUCCEEDED" data-label="SUCCEEDED" data-shape="rounded">
+  <rect x="419.7324999999999" y="209.8" width="121.97799999999998" height="36.900000000000006" rx="6" ry="6" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="480.7214999999999" y="228.25" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">SUCCEEDED</text>
+</g>
+<g class="node" data-id="FAILED" data-label="FAILED" data-shape="rounded">
+  <rect x="507.0234999999999" y="292.4000000000001" width="89.374" height="36.900000000000006" rx="6" ry="6" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="551.7104999999999" y="310.8500000000001" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">FAILED</text>
+</g>
+<g class="node" data-id="INTERRUPTED" data-label="INTERRUPTED" data-shape="rounded">
+  <rect x="319.50983333333323" y="292.4000000000001" width="133.834" height="36.900000000000006" rx="6" ry="6" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="386.4268333333332" y="310.8500000000001" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">INTERRUPTED</text>
+</g>
+<g class="node" data-id="CANCEL_REQUESTED" data-label="CANCEL_REQUESTED" data-shape="rounded">
+  <rect x="215.99249999999995" y="209.8" width="182.73999999999992" height="36.900000000000006" rx="6" ry="6" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="307.3624999999999" y="228.25" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">CANCEL_REQUESTED</text>
+</g>
+<g class="node" data-id="CANCELLED" data-label="CANCELLED" data-shape="rounded">
+  <rect x="495.6347999999998" y="526.8000000000001" width="121.97799999999998" height="36.900000000000006" rx="6" ry="6" fill="var(--_node-fill)" stroke="var(--_node-stroke)" stroke-width="0.75" />
+  <text x="556.6237999999998" y="545.2500000000001" text-anchor="middle" font-size="13" font-weight="500" fill="var(--_text)" dy="4.55">CANCELLED</text>
+</g>
+</svg>

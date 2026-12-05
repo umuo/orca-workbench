@@ -1,0 +1,9 @@
+flowchart TB
+    Busy[当前会话正在运行] -->|加入队列| Queue[保存为独立需求]
+    Queue -->|队列恢复且可执行| Next[按顺序启动后续任务]
+    Busy -->|显式引导| Target{执行目标仍匹配？}
+    Target -->|已变化| Keep[保留草稿并提示重新选择]
+    Target -->|匹配| Live{驱动支持即时投递？}
+    Live -->|支持| Send[向当前执行器发送]
+    Send --> Receipt[显示送达、拒收或结果未知]
+    Live -->|暂不支持| Later[绑定本轮任务并等待检查点]
