@@ -8,6 +8,7 @@ import { defaultProviderRegistry } from './providers/registry.mjs';
 import { applyAcpSessionConfig, applyAcpSessionMode } from './providers/acp-runtime.mjs';
 import { redactSecrets, redactText } from './policy.mjs';
 import { runWorkspaceTests } from './test-runner.mjs';
+import { summarizeRolesForAgent } from './roles.mjs';
 import { logger } from './logger.mjs';
 import { defaultAcpComplianceGuard, ACP_COMPLIANCE_SYSTEM_NOTICE } from './acp-compliance.mjs';
 import {
@@ -780,7 +781,7 @@ function formatTeamCatalog(team, roles) {
       name,
       vendor,
       capabilities,
-      roles: roles.filter(r => r.profileId === id).map(r => ({ id: r.id, name: r.name, mode: r.mode })),
+      roles: summarizeRolesForAgent(roles, id),
     })),
     null,
     2,

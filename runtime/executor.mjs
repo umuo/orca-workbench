@@ -8,6 +8,8 @@ import { redactText } from './policy.mjs';
 import { createTaskWorktree, commitAndCollectWorktreeDiff } from './workspace.mjs';
 import { resolveUnpackedPath } from './providers/drivers.mjs';
 import { logger } from './logger.mjs';
+import { applyRoleOverrides, loadRoleSkillInstructions } from './roles.mjs';
+import { loadSkillBody } from './skills.mjs';
 import { defaultAcpComplianceGuard, ACP_COMPLIANCE_SYSTEM_NOTICE } from './acp-compliance.mjs';
 import {
   DEFAULT_RUNTIME_MODE,
@@ -202,6 +204,30 @@ export async function dispatch(store, id, options = {}) {
   };
   const runRow = store.db.prepare('SELECT project_root, conversation FROM sa_runs WHERE id=?').get(task.runId);
   const projectRoot = options.projectRoot ?? runRow?.project_root ?? null;
+
+  // Role personalisation (P2): per-role model / ACP config overrides and role Skills, taken from the
+  // snapshot frozen at task creation so later role edits don't change already-planned work.
+  const { profile: launchProfile, applied: roleOverrides } = applyRoleOverrides(profile, task.roleSnapshot);
+  const roleSkills = await loadRoleSkillInstructions(
+    task.roleSnapshot,
+    typeof options.loadSkill === 'function'
+      ? skillId => options.loadSkill(skillId, projectRoot)
+      : skillId => loadSkillBody(skillId, projectRoot),
+    context.instructions,
+  );
+  if (roleSkills.instructions.length) {
+    context.instructions = [...(context.instructions || []), ...roleSkills.instructions];
+  }
+  if (roleOverrides || roleSkills.loaded.length || roleSkills.missing.length) {
+    logger.info('executor', 'Applied role personalisation', {
+      taskId: id,
+      roleId: task.roleSnapshot?.id,
+      model: roleOverrides?.model ?? null,
+      configKeys: Object.keys(roleOverrides?.agentConfig || {}),
+      skills: roleSkills.loaded,
+      missingSkills: roleSkills.missing,
+    });
+  }
   const convModes = runRow?.conversation
     ? store.getConversationModes(runRow.conversation)
     : { runtimeMode: null, interactionMode: null };
@@ -574,8 +600,8 @@ export async function dispatch(store, id, options = {}) {
         name: profile.name,
         command: profile.command,
         args: profile.args,
-        selectedModel: profile.selectedModel || null,
-        selectedConfig: profile.selectedConfig || {},
+        selectedModel: launchProfile.selectedModel || null,
+        selectedConfig: launchProfile.selectedConfig || {},
       },
       cwd,
       context,

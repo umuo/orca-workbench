@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
 import path from 'node:path';
-import { DEFAULT_ROLES } from './roles.mjs';
+import { DEFAULT_ROLES, ROLE_ID_PATTERN, buildRoleExport, buildRoleSnapshot, normalizeRoleConfig, parseRoleExport } from './roles.mjs';
 import { DEFAULT_POLICY, computeActionDigest, computeSha256, redactSecrets } from './policy.mjs';
 import { resolveApprovalEvidence, resolveDeliveryEvidence } from './approval-evidence.mjs';
 import {
@@ -396,6 +396,11 @@ export class TaskStore {
     this.#ensureColumn('sa_runs', 'delivery_round', 'INTEGER NOT NULL DEFAULT 1');
     this.#ensureColumn('sa_runs', 'workflow_mode', 'TEXT');
     this.#ensureColumn('sa_runs', 'updated', 'TEXT');
+    // Extensible roles: per-role config JSON, soft delete, built-in marker and display order.
+    this.#ensureColumn('sa_roles', 'config_json', "TEXT NOT NULL DEFAULT '{}'");
+    this.#ensureColumn('sa_roles', 'enabled', 'INTEGER NOT NULL DEFAULT 1');
+    this.#ensureColumn('sa_roles', 'builtin', 'INTEGER NOT NULL DEFAULT 0');
+    this.#ensureColumn('sa_roles', 'sort_order', 'INTEGER NOT NULL DEFAULT 0');
     this.#migrateDuplicateParentRunsAndCreateIndex();
 
     this.#ensureColumn('sa_tasks', 'acceptance_state', "TEXT NOT NULL DEFAULT 'pending'");
@@ -578,15 +583,26 @@ export class TaskStore {
     }
   }
 
+  /**
+   * Built-in roles are reconciled by id on every boot: missing ones are inserted (so roles added
+   * in later releases reach existing databases), existing rows keep user edits, and soft-deleted
+   * built-ins stay deleted. Legacy rows without config get the built-in capabilities.
+   */
   #seedDefaultRoles() {
-    const count = this.db.prepare('SELECT count(*) AS n FROM sa_roles').get().n;
-    if (count > 0) return;
-    const stmt = this.db.prepare(
-      'INSERT OR IGNORE INTO sa_roles(id,name,description,profile_id,instructions,mode) VALUES(?,?,?,?,?,?)'
-    );
-    for (const role of DEFAULT_ROLES) {
-      stmt.run(role.id, role.name, role.description, role.profileId, role.instructions, role.mode);
-    }
+    const insert = this.db.prepare(`
+      INSERT OR IGNORE INTO sa_roles(id,name,description,profile_id,instructions,mode,config_json,enabled,builtin,sort_order)
+      VALUES(?,?,?,?,?,?,?,1,1,?)
+    `);
+    const markBuiltin = this.db.prepare('UPDATE sa_roles SET builtin=1 WHERE id=? AND builtin=0');
+    const fillConfig = this.db.prepare("UPDATE sa_roles SET config_json=? WHERE id=? AND config_json='{}'");
+    this.transaction(() => {
+      DEFAULT_ROLES.forEach((role, index) => {
+        const configJson = JSON.stringify(normalizeRoleConfig(role.config));
+        insert.run(role.id, role.name, role.description, role.profileId, role.instructions, role.mode, configJson, index);
+        markBuiltin.run(role.id);
+        fillConfig.run(configJson, role.id);
+      });
+    });
   }
 
   #reconcileOnBoot() {
@@ -726,43 +742,208 @@ export class TaskStore {
     }
   }
 
-  listRoles() {
-    return this.db.prepare('SELECT id,name,description,profile_id,instructions,mode FROM sa_roles ORDER BY rowid').all().map(r => ({
+  #roleRowToObject(r) {
+    let config;
+    try {
+      config = normalizeRoleConfig(JSON.parse(r.config_json || '{}'));
+    } catch {
+      config = normalizeRoleConfig({});
+    }
+    return {
       id: r.id,
       name: r.name,
       description: r.description,
       profileId: r.profile_id,
       instructions: r.instructions,
       mode: r.mode,
-    }));
+      config,
+      builtin: r.builtin === 1,
+      enabled: r.enabled === 1,
+    };
   }
 
-  saveRole(role) {
-    if (!role || typeof role.id !== 'string' || !/^[a-z][a-z0-9_-]{0,39}$/.test(role.id)) {
-      throw new Error('INVALID_ROLE_ID');
+  /**
+   * Enabled roles in display order. Pass `{ includeDisabled: true }` to also return soft-deleted
+   * roles (needed to resolve historical tasks that still reference them).
+   */
+  listRoles({ includeDisabled = false } = {}) {
+    const where = includeDisabled ? '' : 'WHERE enabled=1';
+    return this.db
+      .prepare(`SELECT id,name,description,profile_id,instructions,mode,config_json,enabled,builtin FROM sa_roles ${where} ORDER BY sort_order, rowid`)
+      .all()
+      .map(r => this.#roleRowToObject(r));
+  }
+
+  getRole(id, { includeDisabled = false } = {}) {
+    const row = this.db
+      .prepare('SELECT id,name,description,profile_id,instructions,mode,config_json,enabled,builtin FROM sa_roles WHERE id=?')
+      .get(String(id ?? ''));
+    if (!row || (!includeDisabled && row.enabled !== 1)) return null;
+    return this.#roleRowToObject(row);
+  }
+
+  /**
+   * Freeze the role's effective settings into the task spec at creation time (P2 role snapshot).
+   * Callers may pass an explicit `roleSnapshot` (e.g. tests / imports); it is kept as-is.
+   */
+  #withRoleSnapshot(spec) {
+    if (!spec?.roleId || spec.roleSnapshot !== undefined) return spec;
+    const role = this.getRole(spec.roleId, { includeDisabled: true });
+    return role ? { ...spec, roleSnapshot: buildRoleSnapshot(role) } : spec;
+  }
+
+  /** Export enabled roles (optionally only `ids`) as a portable template document. */
+  exportRoles(ids = null) {
+    const wanted = Array.isArray(ids) && ids.length ? new Set(ids) : null;
+    const roles = this.listRoles().filter(r => !wanted || wanted.has(r.id));
+    if (!roles.length) throw this.#roleError('ROLE_NOT_FOUND');
+    return buildRoleExport(roles);
+  }
+
+  /**
+   * Import a role template document atomically. Existing enabled ids are replaced when
+   * `overwrite` is true, otherwise skipped; soft-deleted ids are revived. Any validation error
+   * rolls back the whole import. `dryRun` runs the exact same path and always rolls back,
+   * so previews match the real outcome.
+   */
+  importRoles(input, { overwrite = false, dryRun = false } = {}) {
+    const doc = parseRoleExport(input);
+    const summary = { created: [], replaced: [], revived: [], skipped: [] };
+    const DRY_RUN = Symbol('dry-run');
+    let failedRole = null;
+    try {
+      this.transaction(() => {
+        for (const role of doc.roles) {
+          failedRole = role;
+          const existing = this.getRole(role.id, { includeDisabled: true });
+          // Fields the template omits keep their local values (see RoleTemplateSchema).
+          const provided = Object.fromEntries(Object.entries(role).filter(([, v]) => v !== undefined));
+          const merged = existing
+            ? { ...existing, ...provided }
+            : { description: '', instructions: '', mode: 'read-only', config: {}, ...provided };
+          if (existing?.enabled) {
+            if (!overwrite) { summary.skipped.push(role.id); continue; }
+            this.saveRole(merged);
+            summary.replaced.push(role.id);
+          } else {
+            this.saveRole(merged);
+            this.db.prepare('UPDATE sa_roles SET enabled=1, updated=CURRENT_TIMESTAMP WHERE id=?').run(role.id);
+            (existing ? summary.revived : summary.created).push(role.id);
+          }
+        }
+        failedRole = null;
+        if (dryRun) throw DRY_RUN;
+      });
+    } catch (err) {
+      if (err !== DRY_RUN) {
+        if (failedRole && err?.code) {
+          err.roleId = failedRole.id;
+          err.roleName = failedRole.name;
+        }
+        throw err;
+      }
     }
-    if (typeof role.name !== 'string' || !role.name.trim()) throw new Error('INVALID_ROLE_NAME');
-    if (typeof role.profileId !== 'string' || !role.profileId.trim()) throw new Error('INVALID_PROFILE_ID');
+    return { ...summary, total: doc.roles.length, roles: doc.roles, dryRun };
+  }
+
+  #roleError(code) {
+    const err = new Error(code);
+    err.code = code;
+    return err;
+  }
+
+  /**
+   * Upsert a role. Omitting `config` keeps the stored config (backwards compatible with callers
+   * that only know the legacy fields). Does not change enabled/builtin flags.
+   */
+  saveRole(role) {
+    if (!role || typeof role.id !== 'string' || !ROLE_ID_PATTERN.test(role.id)) {
+      throw this.#roleError('INVALID_ROLE_ID');
+    }
+    const name = typeof role.name === 'string' ? role.name.trim().slice(0, 64) : '';
+    // Names are used as @mention tokens, so they must not contain whitespace or '@'.
+    if (!name || /[\s@]/.test(name)) throw this.#roleError('INVALID_ROLE_NAME');
+    if (typeof role.profileId !== 'string' || !role.profileId.trim()) throw this.#roleError('INVALID_PROFILE_ID');
     const mode = role.mode === 'workspace-write' ? 'workspace-write' : 'read-only';
+    const duplicateName = this.db
+      .prepare('SELECT id FROM sa_roles WHERE enabled=1 AND name=? AND id<>?')
+      .get(name, role.id);
+    if (duplicateName) throw this.#roleError('ROLE_NAME_TAKEN');
+
+    const existing = this.db.prepare('SELECT config_json FROM sa_roles WHERE id=?').get(role.id);
+    const configJson = role.config !== undefined
+      ? JSON.stringify(normalizeRoleConfig(role.config))
+      : (existing?.config_json ?? JSON.stringify(normalizeRoleConfig({})));
+    const nextOrder = this.db.prepare('SELECT COALESCE(MAX(sort_order), -1) + 1 AS n FROM sa_roles').get().n;
+
     this.db.prepare(`
-      INSERT INTO sa_roles(id,name,description,profile_id,instructions,mode,updated)
-      VALUES(?,?,?,?,?,?,CURRENT_TIMESTAMP)
+      INSERT INTO sa_roles(id,name,description,profile_id,instructions,mode,config_json,sort_order,updated)
+      VALUES(?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
       ON CONFLICT(id) DO UPDATE SET
         name=excluded.name,
         description=excluded.description,
         profile_id=excluded.profile_id,
         instructions=excluded.instructions,
         mode=excluded.mode,
+        config_json=excluded.config_json,
         updated=CURRENT_TIMESTAMP
     `).run(
       role.id,
-      role.name.trim().slice(0, 64),
+      name,
       String(role.description ?? '').trim().slice(0, 400),
       role.profileId.trim(),
       String(role.instructions ?? '').trim().slice(0, 4000),
       mode,
+      configJson,
+      nextOrder,
     );
     return this.listRoles();
+  }
+
+  /** Create a new role. Re-creating a soft-deleted id revives and overwrites it. */
+  createRole(role) {
+    return this.transaction(() => {
+      const existing = this.db.prepare('SELECT enabled FROM sa_roles WHERE id=?').get(String(role?.id ?? ''));
+      if (existing?.enabled === 1) throw this.#roleError('ROLE_ID_TAKEN');
+      this.saveRole({ ...role, config: role?.config ?? {} });
+      this.db.prepare('UPDATE sa_roles SET enabled=1, updated=CURRENT_TIMESTAMP WHERE id=?').run(role.id);
+      return this.listRoles();
+    });
+  }
+
+  /**
+   * Soft-delete: historical tasks keep their roleId/roleName, but the role disappears from
+   * @mentions and planning catalogs. Explicit @mentions of it then fail (no silent substitution).
+   */
+  deleteRole(id) {
+    const res = this.db
+      .prepare('UPDATE sa_roles SET enabled=0, updated=CURRENT_TIMESTAMP WHERE id=? AND enabled=1')
+      .run(String(id ?? ''));
+    if (!res.changes) throw this.#roleError('ROLE_NOT_FOUND');
+    return this.listRoles();
+  }
+
+  /** Restore a built-in role's name/description/instructions/mode/config (keeps its Agent binding). */
+  resetRole(id) {
+    const def = DEFAULT_ROLES.find(r => r.id === id);
+    if (!def) throw this.#roleError('ROLE_NOT_BUILTIN');
+    return this.transaction(() => {
+      const clash = this.db.prepare('SELECT id FROM sa_roles WHERE enabled=1 AND name=? AND id<>?').get(def.name, def.id);
+      if (clash) throw this.#roleError('ROLE_NAME_TAKEN');
+      const res = this.db.prepare(`
+        UPDATE sa_roles
+        SET name=?, description=?, instructions=?, mode=?, config_json=?, enabled=1, builtin=1, updated=CURRENT_TIMESTAMP
+        WHERE id=?
+      `).run(def.name, def.description, def.instructions, def.mode, JSON.stringify(normalizeRoleConfig(def.config)), def.id);
+      if (!res.changes) {
+        this.db.prepare(`
+          INSERT INTO sa_roles(id,name,description,profile_id,instructions,mode,config_json,enabled,builtin,sort_order)
+          VALUES(?,?,?,?,?,?,?,1,1,?)
+        `).run(def.id, def.name, def.description, def.profileId, def.instructions, def.mode,
+          JSON.stringify(normalizeRoleConfig(def.config)), DEFAULT_ROLES.indexOf(def));
+      }
+      return this.listRoles();
+    });
   }
 
   event(taskId, attemptId, type, payload, extra = {}) {
@@ -884,7 +1065,7 @@ export class TaskStore {
       const taskId = randomUUID();
       keyToTaskId.set(spec.id, taskId);
       const safeSpec = redactSecrets({
-        ...spec,
+        ...this.#withRoleSnapshot(spec),
         kind: spec.kind || 'execute',
         roleId: spec.roleId ?? null,
         depth: spec.depth ?? 1,
@@ -1447,7 +1628,7 @@ export class TaskStore {
         const state = spec.state || (allDepsDone ? 'READY' : 'BLOCKED');
         entry.state = state;
         const safeSpec = redactSecrets({
-          ...spec,
+          ...this.#withRoleSnapshot(spec),
           dependsOn: deps,
           kind: spec.kind || 'execute',
           roleId: spec.roleId ?? null,
@@ -1504,7 +1685,7 @@ export class TaskStore {
       const state = spec.state || (allDepsDone ? 'READY' : 'BLOCKED');
       const taskId = randomUUID();
       const safeSpec = redactSecrets({
-        ...spec,
+        ...this.#withRoleSnapshot(spec),
         dependsOn: deps,
         kind: spec.kind || 'execute',
         depth,
@@ -4838,7 +5019,9 @@ export class TaskStore {
     const artifacts = this.listArtifacts(task.runId)
       .filter(a => depTaskIds.has(a.taskId) || (task.artifactIds ?? []).includes(a.id));
 
-    const role = task.roleId ? this.listRoles().find(r => r.id === task.roleId) : null;
+    // Prefer the role snapshot frozen at task creation; legacy tasks fall back to the live role.
+    const role = task.roleSnapshot
+      ?? (task.roleId ? this.getRole(task.roleId, { includeDisabled: true }) : null);
     const instructions = [];
     if (role?.instructions) instructions.push(role.instructions);
     if (Array.isArray(task.instructions)) instructions.push(...task.instructions);

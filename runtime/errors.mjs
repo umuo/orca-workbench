@@ -39,6 +39,14 @@ export function formatUserError(error) {
   if (code === 'PLUGIN_INVALID_RESULT') return raw || '插件返回的结果格式无效。';
   if (code === 'ACP_SUPERVISOR_UNAVAILABLE') return raw;
   if (code === 'ACP_SUPERVISOR_INVALID_RESPONSE') return raw;
+  if (code === 'INVALID_ROLE_ID') return '职位 ID 需以小写字母开头，仅含小写字母/数字/-/_，最长 40 位。';
+  if (code === 'INVALID_ROLE_NAME') return '职位名称不能为空，且不能包含空格或 @。';
+  if (code === 'INVALID_PROFILE_ID') return '请为职位选择绑定的执行 Agent。';
+  if (code === 'INVALID_ROLE_CONFIG') return '职位配置格式无效。';
+  if (code === 'ROLE_ID_TAKEN') return '该职位 ID 已存在，请换一个。';
+  if (code === 'ROLE_NAME_TAKEN') return '已有同名职位，职位名称用于 @ 指派，需保持唯一。';
+  if (code === 'ROLE_NOT_FOUND') return '职位不存在或已删除。';
+  if (code === 'ROLE_NOT_BUILTIN') return '仅内置职位支持恢复默认。';
   if (raw.includes('ACP_AUTH_UNAVAILABLE')) return '所选本地 ACP CLI 账号未授权或额度不可用，请检查对应官方 CLI 登录态。';
   if (code === 'ACP_EXTERNAL_VOLUME_TIMEOUT' || raw.includes('ACP_EXTERNAL_VOLUME_TIMEOUT')) {
     return '启动位于外置磁盘（/Volumes/*）的本地 ACP CLI 超时：请在 macOS 系统弹窗中点击「允许」，或前往「系统设置 → 隐私与安全性 → 文件与文件夹 → Orca」开启「外置宗卷」权限后重试。';

@@ -464,9 +464,24 @@
         <div class="view-header">
           <div>
             <h2>职位配置（@Role）</h2>
-            <p class="muted">将业务职位绑定到具体执行 Agent 与运行模式。修改职位不会篡改历史任务的已锁定执行者。</p>
+            <p class="muted">将业务职位绑定到具体执行 Agent 与运行模式，可新建自定义职位。修改或删除职位不会篡改历史任务的已锁定执行者。</p>
+            <p id="roles-status" class="roles-status hidden" role="status" aria-live="polite"></p>
           </div>
-          <button id="roles-back" class="btn-secondary small">← 返回对话</button>
+          <div class="btn-row roles-header-actions">
+            <button id="roles-import" type="button" class="btn-secondary small" title="从 JSON 职位模板导入">
+              <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.5v7.5M5 7l3 3 3-3"/><path d="M2.5 10.5v1.5a1.5 1.5 0 0 0 1.5 1.5h8a1.5 1.5 0 0 0 1.5-1.5v-1.5"/></svg>
+              <span>导入</span>
+            </button>
+            <button id="roles-export" type="button" class="btn-secondary small" title="导出全部职位为 JSON 模板">
+              <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 10V2.5M5 5.5l3-3 3 3"/><path d="M2.5 10.5v1.5a1.5 1.5 0 0 0 1.5 1.5h8a1.5 1.5 0 0 0 1.5-1.5v-1.5"/></svg>
+              <span>导出</span>
+            </button>
+            <button id="roles-new" type="button" class="btn-primary small">
+              <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>
+              <span>新建职位</span>
+            </button>
+            <button id="roles-back" class="btn-secondary small">← 返回对话</button>
+          </div>
         </div>
         <div id="roles-grid" class="roles-grid"></div>
       </div>
@@ -1238,6 +1253,10 @@
       <h2 id="confirm-dialog-title" class="confirm-dialog-title">确认删除对话</h2>
       <p id="confirm-dialog-desc" class="confirm-dialog-desc"></p>
       <div id="confirm-dialog-warning" class="confirm-dialog-warning hidden" role="note"></div>
+      <label id="confirm-dialog-option" class="confirm-dialog-option hidden">
+        <input type="checkbox" id="confirm-dialog-option-input">
+        <span id="confirm-dialog-option-label"></span>
+      </label>
       <div class="confirm-dialog-actions">
         <button id="confirm-dialog-cancel" type="button" class="ghost-btn">取消</button>
         <button id="confirm-dialog-confirm" type="button" class="danger-btn">删除对话</button>

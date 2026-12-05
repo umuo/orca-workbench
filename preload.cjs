@@ -36,6 +36,13 @@ contextBridge.exposeInMainWorld('desktop', {
   },
   listRoles: () => ipcRenderer.invoke('roles:list'),
   saveRole: role => ipcRenderer.invoke('roles:save', role),
+  createRole: role => ipcRenderer.invoke('roles:create', role),
+  deleteRole: id => ipcRenderer.invoke('roles:delete', id),
+  resetRole: id => ipcRenderer.invoke('roles:reset', id),
+  getRoleMeta: () => ipcRenderer.invoke('roles:meta'),
+  exportRoles: ids => ipcRenderer.invoke('roles:export', ids),
+  pickRoleImport: () => ipcRenderer.invoke('roles:import-pick'),
+  applyRoleImport: (token, opts) => ipcRenderer.invoke('roles:import-apply', token, opts),
   readLogs: limit => ipcRenderer.invoke('diagnostics:logs', limit),
 
   // Project / Workspace, File Diffs, Tree & Test Runner

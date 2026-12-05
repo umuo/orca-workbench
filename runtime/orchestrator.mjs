@@ -2,6 +2,7 @@ import { listAgents } from '../agents.mjs';
 import { dispatch, dispatchParallel, cancel, cancelRun, awaitTasks, resolvePermissionApproval } from './executor.mjs';
 import { inspectRepository, integrateBranches, applyApprovedMerge } from './workspace.mjs';
 import { redactText } from './policy.mjs';
+import { findRoleByCapability } from './roles.mjs';
 import { resolveApprovalEvidence } from './approval-evidence.mjs';
 import { runWorkspaceTests } from './test-runner.mjs';
 import { DuoWorkflowRunner } from './duo-workflow.mjs';
@@ -17,6 +18,8 @@ export class Orchestrator {
     this.taskTimeoutMs = options.taskTimeoutMs ?? 120000;
     this.cancelGraceMs = options.cancelGraceMs ?? 5000;
     this.defaultEnablePermissionBridge = options.defaultEnablePermissionBridge === true;
+    // Optional `(skillId, projectRoot) => { name, instructions } | null` used for role Skills.
+    this.loadSkill = typeof options.loadSkill === 'function' ? options.loadSkill : null;
     this.activeWorkflows = new Set();
     this.duoWorkflow = new DuoWorkflowRunner({ store: this.store, orchestrator: this });
     this.agyCodexWorkflow = this.duoWorkflow;
@@ -124,6 +127,7 @@ export class Orchestrator {
     return dispatch(this.store, taskId, {
       timeoutMs: this.taskTimeoutMs,
       enablePermissionBridge: this.defaultEnablePermissionBridge,
+      ...(this.loadSkill ? { loadSkill: this.loadSkill } : {}),
       ...options,
       agents,
       worktreeBaseDir: options.worktreeBaseDir ?? this.worktreeBaseDir,
@@ -135,6 +139,7 @@ export class Orchestrator {
     return dispatchParallel(this.store, taskIds, {
       timeoutMs: this.taskTimeoutMs,
       enablePermissionBridge: this.defaultEnablePermissionBridge,
+      ...(this.loadSkill ? { loadSkill: this.loadSkill } : {}),
       ...options,
       agents,
       worktreeBaseDir: options.worktreeBaseDir ?? this.worktreeBaseDir,
@@ -211,8 +216,12 @@ export class Orchestrator {
     }
 
     const agents = options.agents ?? await this.getAgents();
-    const roles = this.store.listRoles();
-    const reviewerRole = roles.find(r => r.id === (options.reviewerRoleId || 'reviewer'));
+    // Pick the reviewer by capability instead of a hard-coded role id, so custom review roles work.
+    const reviewerRole = findRoleByCapability(this.store.listRoles(), 'review', {
+      preferId: options.reviewerRoleId || null,
+      preferAgentId: options.reviewerAgentId || null,
+      agents,
+    });
     const reviewerAgentId = options.reviewerAgentId || reviewerRole?.profileId;
     const reviewerAgent = agents.find(a => a.id === reviewerAgentId && a.canExecute);
     if (!reviewerAgent) {
@@ -302,7 +311,7 @@ export class Orchestrator {
       id: reviewPlanKey,
       agentId: reviewerAgent.id,
       agent: reviewerAgent.name,
-      roleId: reviewerRole?.id ?? 'reviewer',
+      roleId: reviewerRole?.id ?? null,
       roleName: reviewerRole?.name ?? '审查官',
       kind: 'review',
       mode: 'read-only',
@@ -692,6 +701,13 @@ export class Orchestrator {
       || null;
 
     const mode = sourceRun.projectRoot ? 'workspace-write' : (prevWorkerTask?.mode || 'read-only');
+    // Rework keeps the previous worker's role; otherwise fall back to any role that can implement.
+    const fallbackImplementRole = prevWorkerTask?.roleId
+      ? null
+      : findRoleByCapability(this.store.listRoles(), 'implement', {
+        preferAgentId: matchedAgent?.id || null,
+        agents: availableAgents,
+      });
     // If Round N was not merged via Git merge approval and has an unmerged headCommit, branch Round N+1 from it cleanly.
     const unmergedBaseCommit = (!delivery.mergeApprovalId && delivery.commitSha && sourceRun.workspaces?.some(w => w.headCommit === delivery.commitSha))
       ? delivery.commitSha
@@ -717,8 +733,8 @@ export class Orchestrator {
           id: `rework-r${nextRound}`,
           agentId: matchedAgent?.id || prevWorkerTask?.agentId || 'codex',
           agent: matchedAgent?.name || prevWorkerTask?.agent || matchedAgent?.id || 'Worker',
-          roleId: prevWorkerTask?.roleId || 'backend',
-          roleName: prevWorkerTask?.roleName || '研发工程师',
+          roleId: prevWorkerTask?.roleId || fallbackImplementRole?.id || null,
+          roleName: prevWorkerTask?.roleName || fallbackImplementRole?.name || '研发工程师',
           kind: 'repair',
           mode,
           objective: `第 ${nextRound} 轮返工修复：${safeFeedback.slice(0, 140)}`,

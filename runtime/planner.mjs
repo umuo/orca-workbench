@@ -4,7 +4,7 @@ import { InMemoryStore } from '@mastra/core/storage';
 import { createTool } from '@mastra/core/tools';
 import { z } from 'zod';
 import { listAgents } from '../agents.mjs';
-import { resolveMentions } from './roles.mjs';
+import { resolveMentions, summarizeRolesForAgent } from './roles.mjs';
 import { runSteerableMastraSession } from './supervisor.mjs';
 import {
   isAcpSupervisorModel,
@@ -173,7 +173,7 @@ export function planningTools(team, accept, options = {}) {
         name,
         ...(vendor ? { vendor } : {}),
         ...(capabilities ? { capabilities } : {}),
-        ...(roles.length ? { roles: roles.filter(r => r.profileId === id).map(r => ({ id: r.id, name: r.name, mode: r.mode })) } : {}),
+        ...(roles.length ? { roles: summarizeRolesForAgent(roles, id) } : {}),
       })),
     }),
     create_plan: createTool({
@@ -442,7 +442,7 @@ export async function followUpWithSession({
         id,
         name,
         vendor,
-        roles: roles.filter(r => r.profileId === id).map(r => ({ id: r.id, name: r.name, mode: r.mode })),
+        roles: summarizeRolesForAgent(roles, id),
       })),
     }),
     add_tasks: createTool({

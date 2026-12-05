@@ -4,7 +4,7 @@ import { InMemoryStore } from '@mastra/core/storage';
 import { createTool } from '@mastra/core/tools';
 import { z } from 'zod';
 import { listAgents } from '../agents.mjs';
-import { resolveMentions } from './roles.mjs';
+import { resolveMentions, summarizeRolesForAgent } from './roles.mjs';
 import { validatePlan, validateAdditionalTasks } from './planner.mjs';
 import { runWorkspaceTests } from './test-runner.mjs';
 import {
@@ -342,7 +342,7 @@ export async function handleUserTurn({
         name,
         vendor,
         capabilities,
-        roles: roles.filter(r => r.profileId === id).map(r => ({ id: r.id, name: r.name, mode: r.mode })),
+        roles: summarizeRolesForAgent(roles, id),
       })),
     }),
     create_plan: createTool({
