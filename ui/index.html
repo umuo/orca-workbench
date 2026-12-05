@@ -12,6 +12,7 @@
   <script src="./markdown.js" defer></script>
   <script src="./work-log.js" defer></script>
   <script src="./sidebar-model.js" defer></script>
+  <script src="./workspace-nav.js" defer></script>
   <script src="../node_modules/tom-select/dist/js/tom-select.complete.min.js" defer></script>
   <script src="./app.js" defer></script>
 </head>
@@ -73,6 +74,17 @@
         <kbd>⌘,</kbd>
       </button>
     </div>
+    <div
+      id="sidebar-resizer"
+      class="sidebar-resizer"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="拖拽调整左侧栏宽度（双击恢复默认）"
+      aria-valuemin="200"
+      aria-valuemax="480"
+      aria-valuenow="256"
+      tabindex="0"
+    ></div>
   </aside>
 
   <!-- CENTER MAIN AREA: Processing Timeline on Top + Pinned Composer at Bottom -->
@@ -231,6 +243,15 @@
           </div>
         </div>
       </div>
+
+      <!-- Floating Conversation Turn Anchors (Minimap Rail + Hover Preview) -->
+      <nav id="chat-anchor-rail" class="chat-anchor-rail hidden" aria-label="对话定位锚点">
+        <div id="chat-anchor-ticks" class="chat-anchor-ticks" role="list"></div>
+        <div id="chat-anchor-popover" class="chat-anchor-popover hidden" role="tooltip" aria-hidden="true">
+          <div id="chat-anchor-popover-title" class="chat-anchor-popover-title"></div>
+          <div id="chat-anchor-popover-body" class="chat-anchor-popover-body"></div>
+        </div>
+      </nav>
 
       <!-- Bottom-Pinned Composer Dock (Minimal, typing-first) -->
       <div class="composer-dock">

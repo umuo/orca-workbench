@@ -43,6 +43,13 @@ function getActivePluginViewSubscriptionCount() {
   return pluginViewEventSubscribers.size;
 }
 let selectedSourceKey = '';
+let chatAnchors = [];
+let chatAnchorsSig = '';
+let chatAnchorHoveredIndex = -1;
+let chatAnchorInViewSet = new Set();
+let chatAnchorRafId = 0;
+let chatAnchorFlashTimer = null;
+let chatAnchorFlashedEl = null;
 let agentViewMode = localStorage.getItem('super-agent.agentViewMode') || 'split';
 let executionMode = localStorage.getItem('super-agent.executionMode') || 'step';
 if (executionMode === 'agy_codex_accept') {
@@ -910,6 +917,7 @@ function restoreWorkspaceScroll(convId = active) {
     requestAnimationFrame(() => {
       if (currentView === 'workspace' && (!convId || active === convId)) {
         scroller.scrollTop = targetTop;
+        scheduleChatAnchorActiveSync();
       }
       suppressWorkspaceScrollSave = false;
     });
@@ -917,6 +925,7 @@ function restoreWorkspaceScroll(convId = active) {
 }
 
 el('timeline-scroll').addEventListener('scroll', () => {
+  if (currentView === 'workspace' && chatAnchors.length) scheduleChatAnchorActiveSync();
   if (currentView !== 'workspace' || suppressWorkspaceScrollSave) return;
   const top = el('timeline-scroll').scrollTop;
   if (active && pendingScrollRestoreConvId === active && top === 0 && (workspaceScrollTopByConv.get(active) || 0) > 0) {
@@ -984,7 +993,12 @@ function switchView(target, settingsSection = null) {
     void refreshSkills().then(() => { if (currentView === 'roles') renderRolesView(); });
   }
   if (target === 'team') renderTeamMatrix();
-  if (target === 'workspace') restoreWorkspaceScroll(active);
+  if (target === 'workspace') {
+    restoreWorkspaceScroll(active);
+    renderChatAnchors(currentDraft());
+  } else {
+    hideChatAnchors();
+  }
   if (isPluginTarget) void activatePluginView(target.slice('plugin:'.length));
 
   const targetPane = isPluginTarget ? panes.pluginHost : panes[target];
@@ -1185,10 +1199,54 @@ for (const btn of document.querySelectorAll('.ins-tab')) {
   btn.onclick = () => switchInspectorTab(btn.dataset.tab);
 }
 
+const workspaceNavApi = typeof window.OrcaWorkspaceNav === 'object' && window.OrcaWorkspaceNav
+  ? window.OrcaWorkspaceNav
+  : null;
+const SIDEBAR_WIDTH_STORAGE_KEY = 'super-agent.sidebarWidth';
+let preferredSidebarWidth = workspaceNavApi
+  ? workspaceNavApi.parseSavedSidebarWidth(localStorage.getItem(SIDEBAR_WIDTH_STORAGE_KEY))
+  : null;
+
+function applySidebarWidth(explicitWidth = null, { persist = false, updatePreferred = false } = {}) {
+  const inspectorOpen = !document.body.classList.contains('closed');
+  const winW = window.innerWidth || 1320;
+  let clamped;
+  let bounds = { min: 200, max: 480 };
+  if (workspaceNavApi) {
+    bounds = workspaceNavApi.computeSidebarBounds({ windowWidth: winW, inspectorOpen });
+    const target = explicitWidth !== null
+      ? explicitWidth
+      : (preferredSidebarWidth ?? (winW <= 1080 ? workspaceNavApi.SIDEBAR_NARROW_DEFAULT_WIDTH : workspaceNavApi.SIDEBAR_DEFAULT_WIDTH));
+    clamped = workspaceNavApi.clampSidebarWidth(target, { windowWidth: winW, inspectorOpen });
+  } else {
+    const raw = explicitWidth !== null ? explicitWidth : (preferredSidebarWidth ?? (winW <= 1080 ? 224 : 256));
+    clamped = Math.round(Math.min(480, Math.max(200, Number(raw) || 256)));
+  }
+
+  if (updatePreferred || persist) {
+    preferredSidebarWidth = clamped;
+  }
+  if (persist) {
+    localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(clamped));
+  }
+  document.documentElement.style.setProperty('--sidebar-w', `${clamped}px`);
+
+  const resizer = el('sidebar-resizer');
+  if (resizer) {
+    resizer.setAttribute('aria-valuemin', String(bounds.min));
+    resizer.setAttribute('aria-valuemax', String(bounds.max));
+    resizer.setAttribute('aria-valuenow', String(clamped));
+  }
+  return clamped;
+}
+
 function showSidebar(open, persist = true) {
   document.body.classList.toggle('sidebar-collapsed', !open);
   if (el('toggle-sidebar')) el('toggle-sidebar').setAttribute('aria-expanded', String(open));
   if (persist) localStorage.setItem('super-agent.sidebarOpen', String(Boolean(open)));
+  if (currentView === 'workspace' && chatAnchors.length) {
+    requestAnimationFrame(() => scheduleChatAnchorActiveSync());
+  }
 }
 const savedSidebarOpen = localStorage.getItem('super-agent.sidebarOpen');
 showSidebar(savedSidebarOpen !== 'false', false);
@@ -1200,11 +1258,143 @@ function showInspector(open, persist = true) {
   document.body.classList.toggle('closed', !open);
   el('toggle').setAttribute('aria-expanded', String(open));
   if (persist) localStorage.setItem('super-agent.inspectorOpen', String(Boolean(open)));
+  applySidebarWidth(null);
+  if (currentView === 'workspace' && chatAnchors.length) {
+    requestAnimationFrame(() => scheduleChatAnchorActiveSync());
+  }
 }
 el('toggle').onclick = () => showInspector(el('inspector').hidden);
 // Default hidden right inspector for spacious personal-agent chat layout
 const savedInspectorOpen = localStorage.getItem('super-agent.inspectorOpen');
 showInspector(savedInspectorOpen === 'true', false);
+
+(function initSidebarResizer() {
+  const resizer = el('sidebar-resizer');
+  const sidebarEl = document.querySelector('.sidebar');
+  if (!resizer || !sidebarEl) return;
+
+  let dragState = null;
+
+  const finishResize = ({ persist = true } = {}) => {
+    if (!dragState) return;
+    const state = dragState;
+    dragState = null;
+    resizer.classList.remove('is-resizing');
+    document.body.classList.remove('sidebar-resizing');
+    if (state.pointerId != null) {
+      try {
+        if (resizer.hasPointerCapture?.(state.pointerId)) {
+          resizer.releasePointerCapture(state.pointerId);
+        }
+      } catch {}
+    }
+    if (persist && Number.isFinite(preferredSidebarWidth)) {
+      localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(preferredSidebarWidth));
+    }
+    scheduleChatAnchorActiveSync();
+  };
+
+  resizer.addEventListener('pointerdown', e => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    if (document.body.classList.contains('sidebar-collapsed')) return;
+    const measured = sidebarEl.getBoundingClientRect().width;
+    const startWidth = measured > 0 ? measured : applySidebarWidth(null);
+    dragState = {
+      pointerId: e.pointerId ?? null,
+      startX: e.clientX,
+      startWidth,
+      origPreferred: preferredSidebarWidth,
+    };
+    e.preventDefault();
+    if (dragState.pointerId != null) {
+      try { resizer.setPointerCapture?.(dragState.pointerId); } catch {}
+    }
+    resizer.classList.add('is-resizing');
+    document.body.classList.add('sidebar-resizing');
+  });
+
+  window.addEventListener('pointermove', e => {
+    if (!dragState) return;
+    if (dragState.pointerId != null && e.pointerId != null && e.pointerId !== dragState.pointerId) return;
+    const nextWidth = dragState.startWidth + (e.clientX - dragState.startX);
+    applySidebarWidth(nextWidth, { updatePreferred: true });
+    scheduleChatAnchorActiveSync();
+  });
+
+  window.addEventListener('pointerup', e => {
+    if (!dragState) return;
+    if (dragState.pointerId != null && e.pointerId != null && e.pointerId !== dragState.pointerId) return;
+    finishResize({ persist: true });
+  });
+
+  window.addEventListener('pointercancel', e => {
+    if (!dragState) return;
+    if (dragState.pointerId != null && e.pointerId != null && e.pointerId !== dragState.pointerId) return;
+    finishResize({ persist: true });
+  });
+
+  resizer.addEventListener('lostpointercapture', () => {
+    if (dragState) finishResize({ persist: true });
+  });
+
+  window.addEventListener('keydown', e => {
+    if (!dragState || e.key !== 'Escape') return;
+    e.preventDefault();
+    const { origPreferred } = dragState;
+    preferredSidebarWidth = origPreferred;
+    if (origPreferred === null) localStorage.removeItem(SIDEBAR_WIDTH_STORAGE_KEY);
+    else localStorage.setItem(SIDEBAR_WIDTH_STORAGE_KEY, String(origPreferred));
+    applySidebarWidth(null);
+    finishResize({ persist: false });
+  });
+
+  resizer.addEventListener('dblclick', e => {
+    e.preventDefault();
+    preferredSidebarWidth = null;
+    localStorage.removeItem(SIDEBAR_WIDTH_STORAGE_KEY);
+    applySidebarWidth(null);
+    scheduleChatAnchorActiveSync();
+  });
+
+  resizer.addEventListener('keydown', e => {
+    if (document.body.classList.contains('sidebar-collapsed')) return;
+    const inspectorOpen = !document.body.classList.contains('closed');
+    const bounds = workspaceNavApi
+      ? workspaceNavApi.computeSidebarBounds({ windowWidth: window.innerWidth, inspectorOpen })
+      : { min: 200, max: 480 };
+    const step = e.shiftKey ? 48 : 16;
+    const cur = sidebarEl.getBoundingClientRect().width || applySidebarWidth(null);
+
+    if (e.key === 'ArrowLeft') {
+      e.preventDefault();
+      applySidebarWidth(cur - step, { persist: true, updatePreferred: true });
+      scheduleChatAnchorActiveSync();
+    } else if (e.key === 'ArrowRight') {
+      e.preventDefault();
+      applySidebarWidth(cur + step, { persist: true, updatePreferred: true });
+      scheduleChatAnchorActiveSync();
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      applySidebarWidth(bounds.min, { persist: true, updatePreferred: true });
+      scheduleChatAnchorActiveSync();
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      applySidebarWidth(bounds.max, { persist: true, updatePreferred: true });
+      scheduleChatAnchorActiveSync();
+    } else if (e.key === 'Enter' || e.key === '0') {
+      e.preventDefault();
+      preferredSidebarWidth = null;
+      localStorage.removeItem(SIDEBAR_WIDTH_STORAGE_KEY);
+      applySidebarWidth(null);
+      scheduleChatAnchorActiveSync();
+    }
+  });
+})();
+
+window.addEventListener('resize', () => {
+  applySidebarWidth(null);
+  scheduleChatAnchorActiveSync();
+});
 
 const team = () => agents.filter(a => a.canExecute && !excluded.includes(a.id));
 function currentDraft() { return drafts.find(d => d.id === active); }
@@ -5826,6 +6016,285 @@ async function handleForkFromMessage(draft, msg) {
   }
 }
 
+function hideChatAnchors() {
+  if (chatAnchorRafId && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(chatAnchorRafId);
+    chatAnchorRafId = 0;
+  }
+  const rail = el('chat-anchor-rail');
+  const popover = el('chat-anchor-popover');
+  const ticks = el('chat-anchor-ticks');
+  const workspacePane = el('view-workspace');
+  if (rail) rail.classList.add('hidden');
+  if (popover) {
+    popover.classList.remove('is-open');
+    popover.classList.add('hidden');
+    popover.setAttribute('aria-hidden', 'true');
+  }
+  if (ticks && ticks.childNodes.length) ticks.replaceChildren();
+  if (workspacePane) workspacePane.classList.remove('has-chat-anchors');
+  chatAnchors = [];
+  chatAnchorsSig = '';
+  chatAnchorHoveredIndex = -1;
+  chatAnchorInViewSet = new Set();
+}
+
+function applyChatAnchorTickStyles() {
+  const ticksEl = el('chat-anchor-ticks');
+  if (!ticksEl) return;
+  const children = ticksEl.children;
+  for (let i = 0; i < children.length; i++) {
+    const btn = children[i];
+    const inView = chatAnchorInViewSet.has(i);
+    const hovered = i === chatAnchorHoveredIndex;
+    btn.classList.toggle('is-in-view', inView);
+    btn.classList.toggle('is-hovered', hovered);
+    if (inView) btn.setAttribute('aria-current', 'true');
+    else btn.removeAttribute('aria-current');
+    const widthPx = workspaceNavApi
+      ? workspaceNavApi.computeTickWidth(i, chatAnchorHoveredIndex, chatAnchorInViewSet)
+      : (hovered ? 24 : (inView ? 15 : 10));
+    btn.style.setProperty('--tick-w', `${widthPx}px`);
+  }
+}
+
+function positionChatAnchorPopover(index) {
+  const railEl = el('chat-anchor-rail');
+  const ticksEl = el('chat-anchor-ticks');
+  const popover = el('chat-anchor-popover');
+  const wsEl = el('view-workspace');
+  const titleEl = el('chat-anchor-popover-title');
+  const bodyEl = el('chat-anchor-popover-body');
+  const anchor = chatAnchors[index];
+  const btn = ticksEl?.children?.[index];
+  if (!railEl || !ticksEl || !popover || !wsEl || !anchor || !btn) return;
+
+  if (titleEl) titleEl.textContent = anchor.title || '';
+  if (bodyEl) bodyEl.textContent = anchor.preview || '';
+
+  popover.classList.remove('hidden');
+  popover.setAttribute('aria-hidden', 'false');
+
+  const railRect = railEl.getBoundingClientRect();
+  const tickRect = btn.getBoundingClientRect();
+  const wsRect = wsEl.getBoundingClientRect();
+  const popH = popover.offsetHeight || 96;
+  const dockEl = wsEl.querySelector('.composer-dock');
+  const dockReserve = dockEl ? Math.max(96, Math.min(dockEl.offsetHeight + 12, wsRect.height * 0.45)) : 96;
+
+  const rawTop = (tickRect.top + tickRect.height / 2) - railRect.top - popH / 2;
+  const minTop = (wsRect.top + 12) - railRect.top;
+  const maxTop = Math.max(minTop, (wsRect.bottom - dockReserve - popH) - railRect.top);
+  popover.style.top = `${Math.round(Math.max(minTop, Math.min(maxTop, rawTop)))}px`;
+  popover.classList.add('is-open');
+}
+
+function setChatAnchorHover(index) {
+  const next = Number.isInteger(index) && index >= 0 && index < chatAnchors.length ? index : -1;
+  chatAnchorHoveredIndex = next;
+  applyChatAnchorTickStyles();
+  const popover = el('chat-anchor-popover');
+  if (next >= 0) {
+    positionChatAnchorPopover(next);
+  } else if (popover) {
+    popover.classList.remove('is-open');
+    popover.classList.add('hidden');
+    popover.setAttribute('aria-hidden', 'true');
+  }
+}
+
+function syncChatAnchorActive() {
+  if (currentView !== 'workspace' || !chatAnchors.length) return;
+  const scroller = el('timeline-scroll');
+  const turnsWrap = el('conversation-turns');
+  const ticksEl = el('chat-anchor-ticks');
+  if (!scroller || !turnsWrap || !ticksEl) return;
+
+  const nodeByKey = new Map();
+  for (const child of turnsWrap.children) {
+    if (child.dataset?.renderKey) {
+      nodeByKey.set(child.dataset.renderKey, child);
+    }
+  }
+
+  const scrollerRect = scroller.getBoundingClientRect();
+  const scrollTop = scroller.scrollTop;
+  const viewportBottom = scrollTop + scroller.clientHeight;
+  const liveBox = el('conversation-live-turn');
+  const liveVisible = Boolean(liveBox && !liveBox.classList.contains('hidden'));
+  const liveBottom = liveVisible ? (scrollTop + (liveBox.getBoundingClientRect().bottom - scrollerRect.top)) : null;
+
+  const ranges = chatAnchors.map(anchor => {
+    const startNode = nodeByKey.get(anchor.renderKey);
+    const endNode = nodeByKey.get(anchor.endRenderKey) || startNode;
+    if (!startNode) return { start: 0, end: 0 };
+    const start = scrollTop + (startNode.getBoundingClientRect().top - scrollerRect.top);
+    let end = scrollTop + ((endNode || startNode).getBoundingClientRect().bottom - scrollerRect.top);
+    if (anchor.hasLiveTail && liveBottom !== null && liveBottom > end) {
+      end = liveBottom;
+    }
+    return { start, end };
+  });
+
+  const inView = workspaceNavApi
+    ? workspaceNavApi.computeInViewAnchorIndices(ranges, scrollTop, viewportBottom)
+    : (ranges.length ? [0] : []);
+  chatAnchorInViewSet = new Set(inView);
+  applyChatAnchorTickStyles();
+
+  if (ticksEl.scrollHeight > ticksEl.clientHeight && chatAnchorHoveredIndex < 0 && inView.length) {
+    const activeBtn = ticksEl.children[inView[0]];
+    if (activeBtn) {
+      const btnTop = activeBtn.offsetTop;
+      const btnBottom = btnTop + activeBtn.offsetHeight;
+      if (btnTop < ticksEl.scrollTop + 4) {
+        ticksEl.scrollTop = Math.max(0, btnTop - 8);
+      } else if (btnBottom > ticksEl.scrollTop + ticksEl.clientHeight - 4) {
+        ticksEl.scrollTop = btnBottom - ticksEl.clientHeight + 8;
+      }
+    }
+  }
+}
+
+function scheduleChatAnchorActiveSync() {
+  if (currentView !== 'workspace' || !chatAnchors.length) return;
+  if (typeof requestAnimationFrame !== 'function') {
+    syncChatAnchorActive();
+    return;
+  }
+  if (chatAnchorRafId) return;
+  chatAnchorRafId = requestAnimationFrame(() => {
+    chatAnchorRafId = 0;
+    syncChatAnchorActive();
+  });
+}
+
+function jumpToChatAnchor(index) {
+  const anchor = chatAnchors[index];
+  const scroller = el('timeline-scroll');
+  const turnsWrap = el('conversation-turns');
+  if (!anchor || !scroller || !turnsWrap) return;
+
+  const targetEl = turnsWrap.querySelector(`[data-render-key="${CSS.escape(anchor.renderKey)}"]`);
+  if (!targetEl) return;
+
+  const scrollerRect = scroller.getBoundingClientRect();
+  const targetRect = targetEl.getBoundingClientRect();
+  const targetTop = Math.max(0, scroller.scrollTop + (targetRect.top - scrollerRect.top) - 18);
+
+  if (chatAnchorFlashTimer) {
+    clearTimeout(chatAnchorFlashTimer);
+    chatAnchorFlashTimer = null;
+  }
+  if (chatAnchorFlashedEl) {
+    chatAnchorFlashedEl.classList.remove('anchor-jump-highlight');
+    chatAnchorFlashedEl = null;
+  }
+  void targetEl.offsetWidth;
+  targetEl.classList.add('anchor-jump-highlight');
+  chatAnchorFlashedEl = targetEl;
+  chatAnchorFlashTimer = setTimeout(() => {
+    targetEl.classList.remove('anchor-jump-highlight');
+    if (chatAnchorFlashedEl === targetEl) chatAnchorFlashedEl = null;
+    chatAnchorFlashTimer = null;
+  }, 900);
+
+  scroller.scrollTo({ top: targetTop, behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
+  scheduleChatAnchorActiveSync();
+}
+
+function renderChatAnchors(draft) {
+  const rail = el('chat-anchor-rail');
+  const ticksEl = el('chat-anchor-ticks');
+  const workspacePane = el('view-workspace');
+  const processFeed = el('process-feed');
+  if (!rail || !ticksEl || !workspacePane) return;
+  if (!draft || currentView !== 'workspace' || processFeed?.classList.contains('hidden')) {
+    hideChatAnchors();
+    return;
+  }
+
+  const anchors = workspaceNavApi
+    ? workspaceNavApi.buildChatAnchors(getEffectiveMessages(draft), getMessageRenderKey, liveTurnByConv.get(draft.id) || null)
+    : [];
+  if (anchors.length < 2) {
+    hideChatAnchors();
+    return;
+  }
+
+  rail.classList.remove('hidden');
+  workspacePane.classList.add('has-chat-anchors');
+
+  const sig = anchors
+    .map(a => `${a.renderKey}\0${a.endRenderKey}\0${a.title}\0${a.preview}\0${a.hasLiveTail ? 1 : 0}`)
+    .join('\n');
+  if (sig !== chatAnchorsSig) {
+    chatAnchorsSig = sig;
+    chatAnchors = anchors;
+    const buttons = anchors.map(anchor => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'chat-anchor-tick';
+      btn.dataset.anchorIndex = String(anchor.index);
+      btn.dataset.renderKey = anchor.renderKey;
+      btn.setAttribute('aria-label', `跳转到第 ${anchor.index + 1} 轮：${anchor.title}`);
+      const bar = document.createElement('span');
+      bar.className = 'chat-anchor-bar';
+      bar.setAttribute('aria-hidden', 'true');
+      btn.append(bar);
+      return btn;
+    });
+    ticksEl.replaceChildren(...buttons);
+    if (chatAnchorHoveredIndex >= anchors.length) {
+      setChatAnchorHover(-1);
+    } else if (chatAnchorHoveredIndex >= 0) {
+      positionChatAnchorPopover(chatAnchorHoveredIndex);
+    }
+  }
+  scheduleChatAnchorActiveSync();
+}
+
+(function initChatAnchorEvents() {
+  const ticksEl = el('chat-anchor-ticks');
+  if (!ticksEl) return;
+
+  const findIndex = target => {
+    const btn = target instanceof Element ? target.closest('.chat-anchor-tick') : null;
+    if (!btn || !ticksEl.contains(btn)) return -1;
+    const idx = Number(btn.dataset.anchorIndex);
+    return Number.isInteger(idx) ? idx : -1;
+  };
+
+  ticksEl.addEventListener('pointermove', e => {
+    const idx = findIndex(e.target);
+    if (idx >= 0 && idx !== chatAnchorHoveredIndex) {
+      setChatAnchorHover(idx);
+    }
+  });
+  ticksEl.addEventListener('mouseover', e => {
+    const idx = findIndex(e.target);
+    if (idx >= 0 && idx !== chatAnchorHoveredIndex) {
+      setChatAnchorHover(idx);
+    }
+  });
+  ticksEl.addEventListener('pointerleave', () => {
+    setChatAnchorHover(-1);
+  });
+  ticksEl.addEventListener('focusin', e => {
+    const idx = findIndex(e.target);
+    if (idx >= 0) setChatAnchorHover(idx);
+  });
+  ticksEl.addEventListener('focusout', e => {
+    if (!ticksEl.contains(e.relatedTarget)) {
+      setChatAnchorHover(-1);
+    }
+  });
+  ticksEl.addEventListener('click', e => {
+    const idx = findIndex(e.target);
+    if (idx >= 0) jumpToChatAnchor(idx);
+  });
+})();
+
 function renderConversationTurns(draft, opts = {}) {
   const wrap = el('conversation-turns');
   const scroller = el('timeline-scroll');
@@ -5839,6 +6308,7 @@ function renderConversationTurns(draft, opts = {}) {
     renderedConversationId = draft.id;
     editingMessageId = null;
     inlineEditDrafts.clear();
+    hideChatAnchors();
   }
 
   const messages = getEffectiveMessages(draft);
@@ -5945,8 +6415,10 @@ function renderConversationTurns(draft, opts = {}) {
   if (scroller && addedBrandNew && (wasNearBottom || opts.scrollToBottom)) {
     requestAnimationFrame(() => {
       scroller.scrollTop = scroller.scrollHeight;
+      scheduleChatAnchorActiveSync();
     });
   }
+  renderChatAnchors(draft);
 }
 
 // ===== Delegated Execution Summary Bar (Default Collapsed) + Inline Actionable Alerts =====
@@ -8684,6 +9156,7 @@ function displayPlan(draft, opts = {}) {
       if (currentView === 'workspace' && active === draft.id && !pendingScrollRestoreConvId) {
         if (!opts.scrollToBottom && Math.abs(scroller.scrollTop - scheduledTop) > 4) return;
         scroller.scrollTop = scroller.scrollHeight;
+        scheduleChatAnchorActiveSync();
       }
     });
   };
@@ -8708,6 +9181,7 @@ function displayPlan(draft, opts = {}) {
     renderedConversationId = draft.id;
     editingMessageId = null;
     inlineEditDrafts.clear();
+    hideChatAnchors();
   }
   renderLiveConversationTurn(draft);
   syncComposerModeControls(draft);
@@ -12249,7 +12723,11 @@ function renderLiveConversationTurn(draft) {
   const state = liveTurnByConv.get(draft.id);
   const replying = isDraftReplying(draft);
   if (!state && !replying) {
+    const wasVisible = !box.classList.contains('hidden');
     resetLiveTurnDomSkeleton(box);
+    if (wasVisible && currentView === 'workspace' && active === draft.id) {
+      renderChatAnchors(draft);
+    }
     return;
   }
 
@@ -12375,8 +12853,12 @@ function renderLiveConversationTurn(draft) {
     requestAnimationFrame(() => {
       if (currentView === 'workspace' && active === draft.id) {
         scroller.scrollTop = scroller.scrollHeight;
+        scheduleChatAnchorActiveSync();
       }
     });
+  }
+  if (currentView === 'workspace' && draft && active === draft.id) {
+    renderChatAnchors(draft);
   }
 }
 
