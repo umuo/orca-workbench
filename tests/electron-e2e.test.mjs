@@ -2177,20 +2177,82 @@ lines.on('line', async raw => {
         text: c.textContent,
       }));
 
-      // Test swimlanes toggle & conversation scope filter
+      const measureBoardLayout = () => {
+        const rect = sel => {
+          const el = document.querySelector(sel);
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          return {
+            top: Math.round(r.top),
+            left: Math.round(r.left),
+            width: Math.round(r.width),
+            height: Math.round(r.height),
+          };
+        };
+        const cols = [...document.querySelectorAll('#view-plugin-host .tb-column')].map(c => {
+          const cr = c.getBoundingClientRect();
+          const hr = c.querySelector('.tb-column-head')?.getBoundingClientRect();
+          return {
+            col: c.dataset.column,
+            left: Math.round(cr.left),
+            width: Math.round(cr.width),
+            headHeight: hr ? Math.round(hr.height) : 0,
+          };
+        });
+        return {
+          header: rect('#view-plugin-host .tb-header'),
+          controls: rect('#view-plugin-host .tb-controls'),
+          scopeAllBtn: rect('#view-plugin-host [data-scope="all"]'),
+          scopeProjectBtn: rect('#view-plugin-host [data-scope="project"]'),
+          toolbar: rect('#view-plugin-host .tb-toolbar'),
+          filterRow: rect('#view-plugin-host .tb-filter-row'),
+          columnsGrid: rect('#view-plugin-host .tb-columns-grid'),
+          columnsHidden: document.querySelector('#view-plugin-host .tb-columns-grid')?.classList.contains('hidden') ?? true,
+          cols,
+        };
+      };
+
+      const layoutProjectBefore = measureBoardLayout();
+
+      // Test swimlanes toggle & scope switches (all / conversation / empty / project)
       document.querySelector('#view-plugin-host [data-action="toggle-swimlane"]').click();
       await new Promise(r => setTimeout(r, 40));
       const swimlaneCount = document.querySelectorAll('#view-plugin-host .tb-swimlane').length;
       document.querySelector('#view-plugin-host [data-action="toggle-swimlane"]').click();
       await new Promise(r => setTimeout(r, 40));
 
+      document.querySelector('#view-plugin-host [data-scope="all"]').click();
+      const allLoaded = await waitFor(() => (
+        document.getElementById('view-plugin-host').textContent.includes('OTHER_PROJECT_HIDDEN_TASK') ? true : null
+      ), 25);
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const layoutAll = measureBoardLayout();
+
       document.querySelector('#view-plugin-host [data-scope="conversation"]').click();
       const convOnlyCount = await waitFor(() => {
         const len = document.querySelectorAll('#view-plugin-host .tb-card').length;
         return len === 2 ? len : null;
       }, 25);
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const layoutConv = measureBoardLayout();
+
+      const searchInput = document.querySelector('#view-plugin-host [data-role="search"]');
+      searchInput.value = '__NO_MATCH_EMPTY__';
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+      const emptyOverlayShown = await waitFor(() => (
+        document.querySelector('#view-plugin-host .tb-board-empty.is-overlay:not(.hidden)') ? true : null
+      ), 25);
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const layoutEmpty = measureBoardLayout();
+
+      searchInput.value = '';
+      searchInput.dispatchEvent(new Event('input', { bubbles: true }));
+      await waitFor(() => document.querySelectorAll('#view-plugin-host .tb-card').length === 2, 25);
+
       document.querySelector('#view-plugin-host [data-scope="project"]').click();
       await waitFor(() => document.querySelectorAll('#view-plugin-host .tb-card').length === 3);
+      await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const layoutProjectAfter = measureBoardLayout();
 
       // Step 3: Click Conversation B's waiting-approval card on the board -> enters existing approval UI
       const bCard = document.querySelector('#view-plugin-host .tb-card[data-task-id="${tasksB[0].taskId}"]');
@@ -2216,7 +2278,16 @@ lines.on('line', async raw => {
         cardsInfo,
         hasOtherProjTask: document.getElementById('view-plugin-host').textContent.includes('OTHER_PROJECT_HIDDEN_TASK'),
         swimlaneCount,
+        allLoaded: Boolean(allLoaded),
         convOnlyCount,
+        emptyOverlayShown: Boolean(emptyOverlayShown),
+        layoutSnapshots: {
+          projectBefore: layoutProjectBefore,
+          all: layoutAll,
+          conv: layoutConv,
+          empty: layoutEmpty,
+          projectAfter: layoutProjectAfter,
+        },
         approvalVisible: Boolean(approvalVisible),
         activeAtApproval,
         returnedReady: Boolean(returnedReady),
@@ -2225,6 +2296,33 @@ lines.on('line', async raw => {
 
     assert.equal(initialBoard.loadedCount, 3, 'Current-project board must show exact 3 tasks (2 from A, 1 from B; C hidden)');
     assert.equal(initialBoard.hasOtherProjTask, false, 'Tasks from other projectRoot must be excluded');
+    assert.equal(initialBoard.allLoaded, true, 'All-projects scope must display OTHER_PROJECT_HIDDEN_TASK');
+    assert.equal(initialBoard.emptyOverlayShown, true, 'Empty board filter state must show centered overlay card over 4-column backdrop');
+
+    const assertLayoutAligned = (base, next, label) => {
+      assert.equal(next.columnsHidden, false, `${label}: 4-column grid must remain visible`);
+      for (const boxKey of ['header', 'controls', 'scopeAllBtn', 'scopeProjectBtn', 'toolbar', 'filterRow', 'columnsGrid']) {
+        assert.ok(base[boxKey] && next[boxKey], `${label}: ${boxKey} rect missing`);
+        for (const prop of ['top', 'left', 'width', 'height']) {
+          assert.ok(
+            Math.abs(base[boxKey][prop] - next[boxKey][prop]) <= 1,
+            `${label} shifted ${boxKey}.${prop}: expected ~${base[boxKey][prop]}, got ${next[boxKey][prop]}`,
+          );
+        }
+      }
+      assert.equal(next.cols.length, base.cols.length, `${label}: column count mismatch`);
+      for (let i = 0; i < base.cols.length; i++) {
+        assert.equal(next.cols[i].col, base.cols[i].col);
+        assert.ok(Math.abs(base.cols[i].left - next.cols[i].left) <= 1, `${label}: column ${next.cols[i].col} left shifted (${base.cols[i].left} vs ${next.cols[i].left})`);
+        assert.ok(Math.abs(base.cols[i].width - next.cols[i].width) <= 1, `${label}: column ${next.cols[i].col} width shifted (${base.cols[i].width} vs ${next.cols[i].width})`);
+        assert.ok(Math.abs(base.cols[i].headHeight - next.cols[i].headHeight) <= 1, `${label}: column ${next.cols[i].col} headHeight shifted (${base.cols[i].headHeight} vs ${next.cols[i].headHeight})`);
+      }
+    };
+    const { projectBefore, all, conv, empty, projectAfter } = initialBoard.layoutSnapshots;
+    assertLayoutAligned(projectBefore, all, 'project -> all');
+    assertLayoutAligned(projectBefore, conv, 'project -> conversation');
+    assertLayoutAligned(projectBefore, empty, 'project -> empty');
+    assertLayoutAligned(projectBefore, projectAfter, 'project -> projectAfter');
     const cExec = initialBoard.cardsInfo.find(c => c.taskId === tasksA[0].taskId);
     const cRev = initialBoard.cardsInfo.find(c => c.taskId === tasksA[1].taskId);
     const cAppr = initialBoard.cardsInfo.find(c => c.taskId === tasksB[0].taskId);

@@ -233,6 +233,7 @@ export async function mount(container, hostApi) {
   let toastTimer = null;
   let refreshInFlight = false;
   let pendingRefresh = false;
+  let refreshSeq = 0;
   let destroyed = false;
 
   // Drawer & modal state
@@ -290,7 +291,9 @@ export async function mount(container, hostApi) {
   const liveTxt = document.createElement('span');
   liveTxt.textContent = '实时同步';
   liveTag.append(liveDot, liveTxt);
-  titleRow.append(heading, liveTag);
+  const todayBadge = document.createElement('span');
+  todayBadge.className = 'tb-today-stat hidden';
+  titleRow.append(heading, liveTag, todayBadge);
 
   const subline = document.createElement('div');
   subline.className = 'tb-subline';
@@ -401,9 +404,6 @@ export async function mount(container, hostApi) {
     kpiRow.append(kBtn);
     kpiButtons.set(item.id, kBtn);
   }
-  const todayBadge = document.createElement('span');
-  todayBadge.className = 'tb-today-stat hidden';
-  kpiRow.append(todayBadge);
 
   const filterRow = document.createElement('div');
   filterRow.className = 'tb-filter-row';
@@ -1700,6 +1700,12 @@ export async function mount(container, hostApi) {
     showToast(parts.join('，') || '未执行任何放行操作', failCount > 0 && okCount === 0);
   }
 
+  function syncScopeButtons() {
+    btnScopeAll.classList.toggle('active', scope === 'all');
+    btnScopeProject.classList.toggle('active', scope === 'project');
+    btnScopeConv.classList.toggle('active', scope === 'conversation');
+  }
+
   function renderBoard() {
     if (destroyed) return;
     hostContext = hostApi.getContext ? hostApi.getContext() : hostContext;
@@ -1708,9 +1714,7 @@ export async function mount(container, hostApi) {
     }
     syncAutopilotButton();
 
-    btnScopeAll.classList.toggle('active', scope === 'all');
-    btnScopeProject.classList.toggle('active', scope === 'project');
-    btnScopeConv.classList.toggle('active', scope === 'conversation');
+    syncScopeButtons();
 
     btnViewBoard.classList.toggle('active', viewMode === 'board');
     btnSwimlane.classList.toggle('active', viewMode === 'swimlane');
@@ -1745,7 +1749,9 @@ export async function mount(container, hostApi) {
     const countText = model.filteredCount !== model.totalCount
       ? `显示 ${model.filteredCount} / ${model.totalCount} 项任务`
       : `共 ${model.totalCount} 项任务`;
-    setTextIfChanged(subline, `${scopeSummary} · ${countText}`);
+    const sublineText = `${scopeSummary} · ${countText}`;
+    setTextIfChanged(subline, sublineText);
+    if (subline.title !== sublineText) subline.title = sublineText;
 
     for (const [colId, btn] of kpiButtons.entries()) {
       const cnt = model.summary[colId] ?? 0;
@@ -1776,6 +1782,8 @@ export async function mount(container, hostApi) {
 
     if (viewMode === 'list') {
       columnsGrid.classList.add('hidden');
+      columnsGrid.classList.remove('is-empty-backdrop');
+      boardEmptyEl.classList.remove('is-overlay');
       swimlanesWrap.classList.add('hidden');
       const hasRows = model.flatCards.length > 0;
       listViewWrap.classList.toggle('hidden', !hasRows);
@@ -1784,6 +1792,8 @@ export async function mount(container, hostApi) {
       else updateEmptyState(model.totalCount === 0, isFiltered);
     } else if (viewMode === 'swimlane') {
       columnsGrid.classList.add('hidden');
+      columnsGrid.classList.remove('is-empty-backdrop');
+      boardEmptyEl.classList.remove('is-overlay');
       listViewWrap.classList.add('hidden');
       swimlanesWrap.classList.toggle('hidden', model.swimlanes.length === 0);
       boardEmptyEl.classList.toggle('hidden', model.swimlanes.length > 0);
@@ -1812,82 +1822,81 @@ export async function mount(container, hostApi) {
     } else {
       swimlanesWrap.classList.add('hidden');
       listViewWrap.classList.add('hidden');
+      columnsGrid.classList.remove('hidden');
 
-      if (model.totalCount === 0) {
-        columnsGrid.classList.add('hidden');
-        boardEmptyEl.classList.remove('hidden');
-        updateEmptyState(true, false);
-      } else if (model.filteredCount === 0) {
-        columnsGrid.classList.add('hidden');
-        boardEmptyEl.classList.remove('hidden');
-        updateEmptyState(false, true);
-      } else {
-        columnsGrid.classList.remove('hidden');
-        boardEmptyEl.classList.add('hidden');
+      const isBoardEmpty = model.totalCount === 0 || model.filteredCount === 0;
+      columnsGrid.classList.toggle('is-empty-backdrop', isBoardEmpty);
+      boardEmptyEl.classList.toggle('is-overlay', isBoardEmpty);
+      boardEmptyEl.classList.toggle('hidden', !isBoardEmpty);
+      if (isBoardEmpty) {
+        updateEmptyState(model.totalCount === 0, model.totalCount > 0 && model.filteredCount === 0);
+      }
 
-        for (const colDef of BOARD_COLUMNS) {
-          const colSlot = columnNodes.get(colDef.id);
-          const hiddenCol = (hideDone && colDef.id === 'done' && columnFilter !== 'done')
-            || (columnFilter !== 'all' && columnFilter !== colDef.id);
-          colSlot.colEl.classList.toggle('hidden', hiddenCol);
-          if (hiddenCol) continue;
+      for (const colDef of BOARD_COLUMNS) {
+        const colSlot = columnNodes.get(colDef.id);
+        const hiddenCol = (hideDone && colDef.id === 'done' && columnFilter !== 'done')
+          || (columnFilter !== 'all' && columnFilter !== colDef.id);
+        colSlot.colEl.classList.toggle('hidden', hiddenCol);
+        if (hiddenCol) continue;
 
-          const allCards = model.columns[colDef.id] || [];
-          setTextIfChanged(colSlot.colCount, String(allCards.length));
+        const allCards = isBoardEmpty ? [] : (model.columns[colDef.id] || []);
+        setTextIfChanged(colSlot.colCount, String(allCards.length));
 
-          if (colDef.id === 'attention' && colSlot.bulkBtn) {
-            const { actionables, redlineSkippedCount, hasGitMerge } = collectAttentionBulkActionables(allCards);
-            if (!actionables.length) {
-              bulkApproveConfirmPending = false;
-              colSlot.bulkBtn.classList.add('hidden');
-              colSlot.bulkBtn.classList.remove('is-confirm');
-            } else {
-              colSlot.bulkBtn.classList.remove('hidden');
-              colSlot.bulkBtn.disabled = bulkApproveBusy;
-              const confirming = hasGitMerge && bulkApproveConfirmPending;
-              colSlot.bulkBtn.classList.toggle('is-confirm', confirming);
-              setTextIfChanged(colSlot.bulkBtn, bulkApproveBusy ? '放行中…' : (confirming ? '确认全部放行？' : '全部放行'));
-              colSlot.bulkBtn.title = confirming
-                ? '再次点击确认执行批量放行（含本地合并，不执行 git push）'
-                : (redlineSkippedCount > 0
-                  ? `一键放行 ${actionables.length} 项（将保留 ${redlineSkippedCount} 项硬红线审批单独确认）`
-                  : `一键放行 ${actionables.length} 项审批与交付验收`);
-              colSlot.bulkBtn.onclick = () => void runBulkApproveAttention();
-            }
-          }
-
-          let visibleCards = allCards;
-          let foldedCount = 0;
-          if (colDef.id === 'done' && !showAllDone && allCards.length > DONE_FOLD_LIMIT) {
-            visibleCards = allCards.slice(0, DONE_FOLD_LIMIT);
-            foldedCount = allCards.length - DONE_FOLD_LIMIT;
-          }
-
-          const cardNodes = visibleCards.map(c => getOrCreateCardNode(c));
-          if (cardNodes.length > 0) {
-            colSlot.emptyEl.classList.add('hidden');
-            reconcileChildren(colSlot.listEl, cardNodes);
+        if (colDef.id === 'attention' && colSlot.bulkBtn) {
+          const { actionables, redlineSkippedCount, hasGitMerge } = collectAttentionBulkActionables(allCards);
+          if (!actionables.length) {
+            bulkApproveConfirmPending = false;
+            colSlot.bulkBtn.classList.add('hidden');
+            colSlot.bulkBtn.classList.remove('is-confirm');
           } else {
-            colSlot.emptyEl.classList.remove('hidden');
-            reconcileChildren(colSlot.listEl, [colSlot.emptyEl]);
+            colSlot.bulkBtn.classList.remove('hidden');
+            colSlot.bulkBtn.disabled = bulkApproveBusy;
+            const confirming = hasGitMerge && bulkApproveConfirmPending;
+            colSlot.bulkBtn.classList.toggle('is-confirm', confirming);
+            setTextIfChanged(colSlot.bulkBtn, bulkApproveBusy ? '放行中…' : (confirming ? '确认全部放行？' : '全部放行'));
+            colSlot.bulkBtn.title = confirming
+              ? '再次点击确认执行批量放行（含本地合并，不执行 git push）'
+              : (redlineSkippedCount > 0
+                ? `一键放行 ${actionables.length} 项（将保留 ${redlineSkippedCount} 项硬红线审批单独确认）`
+                : `一键放行 ${actionables.length} 项审批与交付验收`);
+            colSlot.bulkBtn.onclick = () => void runBulkApproveAttention();
           }
+        }
 
-          if (colDef.id === 'done' && allCards.length > DONE_FOLD_LIMIT) {
-            colSlot.colFoot.classList.remove('hidden');
-            const toggleFoldBtn = makeButton({
-              cls: 'tb-fold-btn',
-              text: showAllDone ? `收起更早已完成 (保留最新 ${DONE_FOLD_LIMIT} 条)` : `展开更早已完成 (+${foldedCount})`,
-              action: 'toggle-all-done',
-            });
-            toggleFoldBtn.onclick = () => {
-              showAllDone = !showAllDone;
-              renderBoard();
-            };
-            colSlot.colFoot.replaceChildren(toggleFoldBtn);
-          } else {
-            colSlot.colFoot.classList.add('hidden');
-            if (colSlot.colFoot.childNodes.length) colSlot.colFoot.replaceChildren();
-          }
+        let visibleCards = allCards;
+        let foldedCount = 0;
+        if (colDef.id === 'done' && !showAllDone && allCards.length > DONE_FOLD_LIMIT) {
+          visibleCards = allCards.slice(0, DONE_FOLD_LIMIT);
+          foldedCount = allCards.length - DONE_FOLD_LIMIT;
+        }
+
+        const cardNodes = visibleCards.map(c => getOrCreateCardNode(c));
+        if (cardNodes.length > 0) {
+          colSlot.emptyEl.classList.add('hidden');
+          reconcileChildren(colSlot.listEl, cardNodes);
+        } else if (isBoardEmpty) {
+          colSlot.emptyEl.classList.add('hidden');
+          reconcileChildren(colSlot.listEl, []);
+        } else {
+          colSlot.emptyEl.classList.remove('hidden');
+          reconcileChildren(colSlot.listEl, [colSlot.emptyEl]);
+        }
+
+        if (colDef.id === 'done' && allCards.length > DONE_FOLD_LIMIT) {
+          colSlot.colFoot.classList.remove('hidden');
+          const toggleFoldBtn = makeButton({
+            cls: 'tb-fold-btn',
+            text: showAllDone ? `收起更早已完成 (保留最新 ${DONE_FOLD_LIMIT} 条)` : `展开更早已完成 (+${foldedCount})`,
+            action: 'toggle-all-done',
+          });
+          toggleFoldBtn.onclick = () => {
+            showAllDone = !showAllDone;
+            renderBoard();
+          };
+          colSlot.colFoot.replaceChildren(toggleFoldBtn);
+        } else {
+          colSlot.colFoot.classList.add('hidden');
+          if (colSlot.colFoot.childNodes.length) colSlot.colFoot.replaceChildren();
         }
       }
     }
@@ -2570,13 +2579,19 @@ export async function mount(container, hostApi) {
       return;
     }
     refreshInFlight = true;
+    const requestedScope = scope;
+    const reqSeq = ++refreshSeq;
     try {
       hostContext = hostApi.getContext ? hostApi.getContext() : hostContext;
       const snap = await hostApi.getTaskSnapshot({
-        scope,
-        conversationId: scope === 'conversation' ? hostContext.activeConversationId : null,
+        scope: requestedScope,
+        conversationId: requestedScope === 'conversation' ? hostContext.activeConversationId : null,
       });
       if (destroyed) return;
+      if (scope !== requestedScope || reqSeq !== refreshSeq) {
+        pendingRefresh = true;
+        return;
+      }
       lastSnapshot = snap;
       if (typeof hostApi.getActiveConversations === 'function') {
         try {
@@ -2609,6 +2624,7 @@ export async function mount(container, hostApi) {
     btn.onclick = () => {
       if (scope === targetScope) return;
       scope = targetScope;
+      syncScopeButtons();
       persistUserPrefs();
       void refreshSnapshot();
     };
