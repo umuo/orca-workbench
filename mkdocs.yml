@@ -1,0 +1,29 @@
+site_name: Orca Workbench
+site_description: Orca 本地多 Agent 开发工作台的使用与开发文档
+repo_url: https://github.com/umuo/orca-workbench
+repo_name: umuo/orca-workbench
+edit_uri: edit/main/docs/
+theme:
+  name: mkdocs
+  locale: zh_CN
+plugins:
+  - search:
+      lang: [zh, en]
+nav:
+  - 首页: index.md
+  - 使用指南:
+      - 快速开始: guides/getting-started.md
+      - 从需求到交付: guides/workflows.md
+      - 项目工具与自动化: guides/project-tools.md
+  - 开发指南:
+      - 代码结构: development/architecture.md
+      - 测试、打包与文档: development/contributing.md
+  - 设计档案:
+      - 初版技术设计: archive/technical-design.md
+      - Phase 0 验证记录: archive/phase-0.md
+validation:
+  nav:
+    omitted_files: warn
+  links:
+    anchors: warn
+    unrecognized_links: warn
