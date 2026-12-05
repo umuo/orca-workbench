@@ -118,7 +118,12 @@
   // hljs returns an escaped HTML string; we parse it in an inert DOMParser document and
   // rebuild only <span class="hljs-*"> + text nodes, so this renderer never assigns innerHTML.
   const HL_MAX_CHARS = 100000;
-  const HL_AUTO_MAX_CHARS = 20000;
+  const HL_AUTO_MAX_CHARS = 4000;
+  const AUTO_LANG_SUBSET = [
+    'javascript', 'typescript', 'python', 'bash', 'json',
+    'sql', 'html', 'xml', 'css', 'yaml', 'markdown',
+    'go', 'rust', 'java', 'cpp', 'diff',
+  ];
   const PLAIN_LANGS = new Set(['text', 'txt', 'plain', 'plaintext', 'log', 'output']);
   const HIGHLIGHT_CACHE_MAX = 64;
   const highlightCache = new Map();
@@ -178,8 +183,8 @@
       let result = null;
       if (name && hljs.getLanguage(name)) {
         result = hljs.highlight(text, { language: name, ignoreIllegals: true });
-      } else if (!name && text.length <= HL_AUTO_MAX_CHARS) {
-        const auto = hljs.highlightAuto(text);
+      } else if (!name && !plainOnly && text.length <= HL_AUTO_MAX_CHARS) {
+        const auto = hljs.highlightAuto(text, AUTO_LANG_SUBSET);
         if (auto.relevance >= 5) result = auto;
       }
       if (!result) {

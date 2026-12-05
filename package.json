@@ -75,6 +75,7 @@
     "@agentclientprotocol/codex-acp": "2.12.1",
     "@agentclientprotocol/sdk": "2.12.0",
     "@highlightjs/cdn-assets": "^11.12.0",
+    "d3": "^7.9.2",
     "fuse.js": "^7.1.0",
     "tom-select": "^2.7.0"
   },

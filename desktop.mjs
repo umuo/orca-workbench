@@ -13,6 +13,7 @@ import { TurnQueueCoordinator } from './runtime/turn-queue.mjs';
 import { isDuoWorkflowMode, WORKFLOW_MODE_DUO } from './runtime/duo-workflow.mjs';
 import { getActiveWorkerCount, shutdownAllWorkers, sessionPermissionGrants } from './runtime/executor.mjs';
 import { evictWarmAcpSession, shutdownAllWarmAcpSessions } from './runtime/acp-supervisor.mjs';
+import { prewarmMastraWorker, shutdownMastraWorker } from './runtime/mastra-worker-host.mjs';
 import {
   DEFAULT_RUNTIME_MODE,
   DEFAULT_INTERACTION_MODE,
@@ -322,13 +323,27 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     let currentSettings = await appSettings.load();
     defaultAcpComplianceGuard.configure(currentSettings);
 
+    const CANONICAL_CACHE_TTL_MS = 10000;
+    const CANONICAL_CACHE_MAX = 500;
+    const canonicalDirCache = new Map();
     function canonicalDir(p) {
       if (typeof p !== 'string' || !p.trim()) return '';
-      let resolved = path.resolve(p.trim());
+      const trimmed = p.trim();
+      const cached = canonicalDirCache.get(trimmed);
+      if (cached && Date.now() - cached.ts < CANONICAL_CACHE_TTL_MS) {
+        return cached.value;
+      }
+      let resolved = path.resolve(trimmed);
       try {
         if (existsSync(resolved)) resolved = realpathSync(resolved);
       } catch {}
-      return resolved.length > 1 ? resolved.replace(/\/+$/, '') : resolved;
+      const out = resolved.length > 1 ? resolved.replace(/\/+$/, '') : resolved;
+      if (canonicalDirCache.size >= CANONICAL_CACHE_MAX) {
+        const oldestKey = canonicalDirCache.keys().next().value;
+        if (oldestKey !== undefined) canonicalDirCache.delete(oldestKey);
+      }
+      canonicalDirCache.set(trimmed, { value: out, ts: Date.now() });
+      return out;
     }
 
     if (!process.env.SUPER_AGENT_PROJECT_ROOT && isExistingDir(currentSettings.lastProjectRoot)) {
@@ -650,11 +665,11 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       driverKind: 'mastra-coordinator',
       supportsLiveDelivery: true,
     };
-    async function syncCoordinatorMeta() {
+    async function syncCoordinatorMeta(prefetchedAgents = null) {
       try {
-        const desc = await settings.describe();
+        const desc = await settings.describe({ agents: prefetchedAgents });
         if (desc?.provider === 'acp') {
-          const all = await listAgents();
+          const all = Array.isArray(prefetchedAgents) ? prefetchedAgents : await listAgents();
           const spec = String(desc.model || '').trim();
           const rawAgentId = spec.includes('/') ? spec.split('/')[0] : spec;
           const profile = all.find(a => a.id === rawAgentId) || desc.acpAgent || null;
@@ -852,7 +867,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     }
 
     handle('agents:list', async () => {
-      const all = await listAgents();
+      const all = await listAgents({ fresh: true });
       scheduleAntigravityLabelSync(all);
       return all.map(publicAgentSummary);
     });
@@ -1774,7 +1789,11 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
         typeof title === 'string' && title.trim() ? title.trim() : null,
       );
     });
-    handle('runs:history', () => store.history().map(rec => ({
+    handle('runs:history', () => store.history({
+      includeEvents: false,
+      includeWorkspaces: false,
+      includeUsage: false,
+    }).map(rec => ({
       ...rec,
       projectRoot: rec.projectRoot ? canonicalDir(rec.projectRoot) : null,
       isReplying: activeDirectConversations.has(rec.id),
@@ -1982,8 +2001,8 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
         : extractMentionsFromText(directives.text, roles, allAgents);
       const resolvedMentions = resolveMentions(rawMentions, roles, allAgents, team);
       const allowedTeam = allAgents.filter(a => a.canExecute && team.includes(a.id));
-      const model = await settings.resolve();
-      const coordMeta = await syncCoordinatorMeta();
+      const model = await settings.resolve({ agents: allAgents });
+      const coordMeta = await syncCoordinatorMeta(allAgents);
 
       const { runtimeMode, interactionMode } = resolveEffectiveConversationModes(run.conversationId, extra);
       const { contextText, cleanAttachments, cleanFileRefs } = await buildTurnAttachmentAndFileContext(extra);
@@ -2137,7 +2156,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       const resolvedMentions = isDuoMode
         ? []
         : resolveMentions(rawMentions, roles, allAgents, team);
-      const coordMeta = await syncCoordinatorMeta();
+      const coordMeta = await syncCoordinatorMeta(allAgents);
 
       const previous = store.reserve(request, conversation, goal, team);
       if (previous) return previous;
@@ -2223,7 +2242,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
           };
         }
 
-        const model = await settings.resolve();
+        const model = await settings.resolve({ agents: allAgents });
         const { handleUserTurn } = await import('./runtime/supervisor.mjs');
         const effectiveGoal = contextText ? `${directives.text}${contextText}` : directives.text;
         const outcome = await handleUserTurn({
@@ -2466,9 +2485,24 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     const windowStateFile = path.join(userDataDir, 'window-state.json');
     const savedBounds = await loadWindowState(windowStateFile);
     const win = openWindow(savedBounds, windowStateFile);
+    if (!isE2E) {
+      win.once('ready-to-show', () => {
+        settings.read().then(s => {
+          if (s?.provider && s.provider !== 'acp') {
+            const t = setTimeout(() => prewarmMastraWorker(), 1200);
+            t.unref?.();
+          }
+        }).catch(() => {});
+      });
+    }
+    let confirmedClose = false;
+    let closingPromptOpen = false;
     win.on('close', e => {
-      if (isE2E || !currentSettings.confirmOnQuit || getActiveWorkerCount() === 0) return;
-      const choice = dialog.showMessageBoxSync(win, {
+      if (confirmedClose || isE2E || !currentSettings.confirmOnQuit || getActiveWorkerCount() === 0) return;
+      e.preventDefault();
+      if (closingPromptOpen) return;
+      closingPromptOpen = true;
+      void dialog.showMessageBox(win, {
         type: 'warning',
         buttons: ['继续运行', '退出应用'],
         defaultId: 0,
@@ -2476,8 +2510,14 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
         title: '存在正在执行的子任务',
         message: `当前有 ${getActiveWorkerCount()} 个子 Agent 任务正在运行，确定要退出 Orca 吗？`,
         detail: '退出后未完成的尝试将在下次启动时标记为「中断待核查」，不会自动重放。',
+      }).then(({ response }) => {
+        if (response === 1 && !win.isDestroyed()) {
+          confirmedClose = true;
+          win.close();
+        }
+      }).catch(() => {}).finally(() => {
+        closingPromptOpen = false;
       });
-      if (choice === 0) e.preventDefault();
     });
 
     app.on('before-quit', () => {
@@ -2499,6 +2539,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       shutdownAllWarmAcpSessions();
       try { orchestrator.duoWorkflow.shutdownAll(); } catch {}
       shutdownAllWorkers();
+      shutdownMastraWorker();
       pluginRegistry.shutdownAll();
       turnQueue.destroy();
       logger.info('app', 'Orca shutting down cleanly');

@@ -132,6 +132,22 @@ export class ModelSettings {
     this._probeAgent = deps.probeAgent ?? null;
     this._catalogCache = new Map();
     this._inflightAcpProbes = new Map();
+    this._decryptedCache = new Map();
+  }
+
+  async #decryptKey(encryptedB64) {
+    if (!encryptedB64 || typeof encryptedB64 !== 'string') return '';
+    if (this._decryptedCache.has(encryptedB64)) {
+      return this._decryptedCache.get(encryptedB64);
+    }
+    const storage = await this.#storage();
+    const plaintext = storage.decryptString(Buffer.from(encryptedB64, 'base64'));
+    if (this._decryptedCache.size >= 32) {
+      const oldest = this._decryptedCache.keys().next().value;
+      if (oldest !== undefined) this._decryptedCache.delete(oldest);
+    }
+    this._decryptedCache.set(encryptedB64, plaintext);
+    return plaintext;
   }
 
   async #getAgents() {
@@ -189,15 +205,17 @@ export class ModelSettings {
     }
   }
 
-  async describe() {
+  async describe(options = {}) {
     const { provider, model, baseUrl, apiMode, encryptedKeys } = await this.read();
     const spec = MODEL_PROVIDERS[provider] ?? MODEL_PROVIDERS.openai;
     const effectiveUrl = spec.isAcp
       ? ''
       : (baseUrl || (provider === 'openai-compatible' ? (this._env.OPENAI_COMPATIBLE_BASE_URL ?? '') : spec.url));
 
-    let acpAgents = [];
-    try { acpAgents = await this.#getAgents(); } catch {}
+    let acpAgents = Array.isArray(options?.agents) ? options.agents : [];
+    if (!Array.isArray(options?.agents)) {
+      try { acpAgents = await this.#getAgents(); } catch {}
+    }
     const executableAcp = acpAgents.filter(a => a.canExecute);
     const { agentId: parsedAcpAgentId, acpModel: parsedAcpModel } = spec.isAcp
       ? parseAcpModelSpec(model)
@@ -273,6 +291,7 @@ export class ModelSettings {
     );
     await rename(temp, this.file);
     this._catalogCache.delete(provider);
+    this._decryptedCache.clear();
     return this.describe();
   }
 
@@ -511,8 +530,7 @@ export class ModelSettings {
     const encrypted = saved.encryptedKeys?.[provider];
     let apiKey;
     if (encrypted) {
-      const storage = await this.#storage();
-      apiKey = storage.decryptString(Buffer.from(encrypted, 'base64'));
+      apiKey = await this.#decryptKey(encrypted);
     } else {
       apiKey = this._env[spec.env];
     }
@@ -678,6 +696,7 @@ export class ModelSettings {
       const answer = await this._promptKey(spec.label);
       if (!answer) throw new Error('EMPTY_KEY');
       encryptedKeys[provider] = storage.encryptString(answer).toString('base64');
+      this._decryptedCache.clear();
     }
 
     const temp = this.file + '.' + randomUUID();
@@ -688,17 +707,18 @@ export class ModelSettings {
     );
     await rename(temp, this.file);
     this._catalogCache.delete(provider);
+    this._decryptedCache.clear();
     return this.describe();
   }
 
-  async resolve() {
+  async resolve(options = {}) {
     const { provider, model, baseUrl, apiMode, encryptedKeys } = await this.read();
     if (!model) throw new Error('SUPERVISOR_MODEL_REQUIRED');
     const spec = MODEL_PROVIDERS[provider];
 
     if (spec?.isAcp) {
       const { agentId, acpModel } = parseAcpModelSpec(model);
-      const allAgents = await this.#getAgents();
+      const allAgents = Array.isArray(options?.agents) ? options.agents : await this.#getAgents();
       const profile = allAgents.find(a => a.id === agentId);
       if (!profile || !profile.canExecute) {
         const err = new Error(`所选主 ACP Agent「${profile?.name || agentId}」当前不可执行，请在「⚙ 设置 → 本地 Agent」检查 CLI 安装或启用状态。`);
@@ -723,8 +743,7 @@ export class ModelSettings {
     const encrypted = encryptedKeys?.[provider];
     let apiKey;
     if (encrypted) {
-      const storage = await this.#storage();
-      apiKey = storage.decryptString(Buffer.from(encrypted, 'base64'));
+      apiKey = await this.#decryptKey(encrypted);
     } else {
       apiKey = this._env[spec.env];
     }

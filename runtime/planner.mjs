@@ -1,16 +1,26 @@
-import { Agent } from '@mastra/core/agent';
-import { AgentController } from '@mastra/core/agent-controller';
-import { InMemoryStore } from '@mastra/core/storage';
-import { createTool } from '@mastra/core/tools';
 import { z } from 'zod';
 import { listAgents } from '../agents.mjs';
 import { resolveMentions, summarizeRolesForAgent } from './roles.mjs';
-import { runSteerableMastraSession } from './supervisor.mjs';
+import { runSteerableMastraSession, loadMastraCore } from './supervisor.mjs';
+import { isSerializableHttpModel, runMastraWorkerRequest } from './mastra-worker-host.mjs';
 import {
   isAcpSupervisorModel,
   planWithAcpSupervisor,
   followUpWithAcpSupervisor,
 } from './acp-supervisor.mjs';
+
+function makeTool(def, toolFactory = null) {
+  if (typeof toolFactory === 'function') return toolFactory(def);
+  return {
+    id: def.id,
+    description: def.description,
+    inputSchema: def.inputSchema,
+    execute: async (input, ...rest) => {
+      const parsed = def.inputSchema ? def.inputSchema.parse(input ?? {}) : input;
+      return def.execute(parsed, ...rest);
+    },
+  };
+}
 
 const taskSchema = z.object({
   id: z.string().regex(/^[a-z][a-z0-9_-]{0,39}$/),
@@ -163,8 +173,9 @@ export function validateAdditionalTasks(input, existingPlanKeys, team, options =
 export function planningTools(team, accept, options = {}) {
   const roles = options.roles ?? [];
   const resolvedMentions = options.resolvedMentions ?? [];
+  const toolFactory = options.createTool ?? null;
   return {
-    list_agents: createTool({
+    list_agents: makeTool({
       id: 'list_agents',
       description: 'List the agents, roles, and capabilities authorized for this run.',
       inputSchema: z.object({}),
@@ -175,8 +186,8 @@ export function planningTools(team, accept, options = {}) {
         ...(capabilities ? { capabilities } : {}),
         ...(roles.length ? { roles: summarizeRolesForAgent(roles, id) } : {}),
       })),
-    }),
-    create_plan: createTool({
+    }, toolFactory),
+    create_plan: makeTool({
       id: 'create_plan',
       description: 'Record a validated task plan with owners, roles, dependencies, and acceptance criteria.',
       inputSchema: planSchema,
@@ -185,7 +196,7 @@ export function planningTools(team, accept, options = {}) {
         accept(tasks);
         return { accepted: true, taskIds: tasks.map(t => t.id) };
       },
-    }),
+    }, toolFactory),
   };
 }
 
@@ -193,11 +204,11 @@ export function planningTools(team, accept, options = {}) {
  * Full 12-tool TDD §7.2 Mastra orchestration tool suite.
  * Uses the exact same thin product orchestration layer — no second implementation.
  */
-export function createOrchestrationTools({ store, orchestrator, team, roles = [], resolvedMentions = [], onPlan }) {
-  const base = planningTools(team, tasks => { if (onPlan) onPlan(tasks); }, { roles, resolvedMentions });
+export function createOrchestrationTools({ store, orchestrator, team, roles = [], resolvedMentions = [], onPlan, createTool: toolFactory = null }) {
+  const base = planningTools(team, tasks => { if (onPlan) onPlan(tasks); }, { roles, resolvedMentions, createTool: toolFactory });
   return {
     ...base,
-    dispatch_task: createTool({
+    dispatch_task: makeTool({
       id: 'dispatch_task',
       description: 'Submit a single READY task for execution (non-blocking). Returns attemptId.',
       inputSchema: z.object({
@@ -205,8 +216,8 @@ export function createOrchestrationTools({ store, orchestrator, team, roles = []
         idempotencyKey: z.string().optional(),
       }),
       execute: async ({ taskId, idempotencyKey }) => orchestrator.dispatchTask(taskId, { idempotencyKey }),
-    }),
-    dispatch_parallel: createTool({
+    }, toolFactory),
+    dispatch_parallel: makeTool({
       id: 'dispatch_parallel',
       description: 'Validate and submit multiple independent READY tasks concurrently.',
       inputSchema: z.object({
@@ -214,8 +225,8 @@ export function createOrchestrationTools({ store, orchestrator, team, roles = []
         idempotencyPrefix: z.string().optional(),
       }),
       execute: async ({ taskIds, idempotencyPrefix }) => orchestrator.dispatchParallel(taskIds, { idempotencyPrefix }),
-    }),
-    get_task_status: createTool({
+    }, toolFactory),
+    get_task_status: makeTool({
       id: 'get_task_status',
       description: 'Query task state, acceptanceState, waiting reason, and latest activity.',
       inputSchema: z.object({ taskId: z.string() }),
@@ -231,8 +242,8 @@ export function createOrchestrationTools({ store, orchestrator, team, roles = []
           activity: t.activity,
         };
       },
-    }),
-    get_task_result: createTool({
+    }, toolFactory),
+    get_task_result: makeTool({
       id: 'get_task_result',
       description: 'Return structured task summary and associated Artifact references.',
       inputSchema: z.object({ taskId: z.string() }),
@@ -243,8 +254,8 @@ export function createOrchestrationTools({ store, orchestrator, team, roles = []
         }));
         return { taskId, state: t.state, acceptanceState: t.acceptanceState, result: t.result, artifacts };
       },
-    }),
-    await_tasks: createTool({
+    }, toolFactory),
+    await_tasks: makeTool({
       id: 'await_tasks',
       description: 'Wait via persistent event notification until target tasks finish or require approval (no polling).',
       inputSchema: z.object({
@@ -252,14 +263,14 @@ export function createOrchestrationTools({ store, orchestrator, team, roles = []
         timeoutMs: z.number().int().min(1000).max(300000).optional(),
       }),
       execute: async ({ taskIds, timeoutMs }) => orchestrator.awaitTasks(taskIds, { timeoutMs }),
-    }),
-    send_message: createTool({
+    }, toolFactory),
+    send_message: makeTool({
       id: 'send_message',
       description: 'Steer an active agent if supported, otherwise queue instruction for the next turn.',
       inputSchema: z.object({ taskId: z.string(), text: z.string().min(1).max(8000) }),
       execute: async ({ taskId, text }) => orchestrator.sendMessage(taskId, text),
-    }),
-    request_review: createTool({
+    }, toolFactory),
+    request_review: makeTool({
       id: 'request_review',
       description: 'Create an independent Reviewer task receiving real artifacts, diff, and acceptance criteria.',
       inputSchema: z.object({
@@ -270,8 +281,8 @@ export function createOrchestrationTools({ store, orchestrator, team, roles = []
         acceptance: z.string().optional(),
       }),
       execute: async input => orchestrator.requestReview(input.runId, input),
-    }),
-    request_merge: createTool({
+    }, toolFactory),
+    request_merge: makeTool({
       id: 'request_merge',
       description: 'Generate an integration merge plan and request explicit user approval before merging.',
       inputSchema: z.object({
@@ -279,14 +290,14 @@ export function createOrchestrationTools({ store, orchestrator, team, roles = []
         targetBranch: z.string().optional(),
       }),
       execute: async ({ runId, targetBranch }) => orchestrator.requestMerge(runId, { targetBranch }),
-    }),
-    cancel_task: createTool({
+    }, toolFactory),
+    cancel_task: makeTool({
       id: 'cancel_task',
       description: 'Request cancellation of a task and wait for confirmation.',
       inputSchema: z.object({ taskId: z.string() }),
       execute: async ({ taskId }) => orchestrator.cancelTask(taskId),
-    }),
-    retry_task: createTool({
+    }, toolFactory),
+    retry_task: makeTool({
       id: 'retry_task',
       description: 'Create a new attempt for a FAILED or INTERRUPTED task with optimistic version check.',
       inputSchema: z.object({
@@ -294,7 +305,7 @@ export function createOrchestrationTools({ store, orchestrator, team, roles = []
         expectedVersion: z.number().int().optional(),
       }),
       execute: async ({ taskId, expectedVersion }) => orchestrator.retryTask(taskId, { expectedVersion }),
-    }),
+    }, toolFactory),
   };
 }
 
@@ -323,10 +334,11 @@ export async function planWithSession(goal, team, model, options = {}) {
       timeoutMs: options.timeoutMs ?? 120000,
     });
   }
+  const { Agent, AgentController, InMemoryStore, createTool } = await loadMastraCore();
   let plan;
   const roles = options.roles ?? [];
   const resolvedMentions = options.resolvedMentions ?? [];
-  const tools = planningTools(team, tasks => { plan = tasks; }, { roles, resolvedMentions });
+  const tools = planningTools(team, tasks => { plan = tasks; }, { roles, resolvedMentions, createTool });
 
   const mentionPrompt = resolvedMentions.length
     ? `\n用户明确指定的角色/执行者（禁止静默替换）：${resolvedMentions.map(m => `${m.label} -> agentId="${m.agentId}"${m.roleId ? ` (roleId="${m.roleId}")` : ''}`).join('；')}。`
@@ -433,61 +445,29 @@ export async function followUpWithSession({
 
   const existingKeys = run.tasks.map(t => t.planKey || t.id);
 
-  const tools = {
-    list_agents: createTool({
-      id: 'list_agents',
-      description: 'List available agents and role bindings for this run.',
-      inputSchema: z.object({}),
-      execute: async () => team.map(({ id, name, vendor }) => ({
-        id,
-        name,
-        vendor,
-        roles: summarizeRolesForAgent(roles, id),
-      })),
-    }),
-    add_tasks: createTool({
-      id: 'add_tasks',
-      description: 'Append one or more new validated tasks to the current run. May depend on existing planKeys.',
-      inputSchema: planSchema,
-      execute: async input => {
-        const validated = validateAdditionalTasks(input, existingKeys, team, { roles, resolvedMentions });
-        const appended = store.appendTasksToRun(run.runId, validated);
-        for (const t of appended) {
-          existingKeys.push(t.planKey);
-          addedTasks.push(t);
-        }
-        return { added: true, taskIds: appended.map(t => t.planKey) };
-      },
-    }),
-    send_task_instruction: createTool({
-      id: 'send_task_instruction',
-      description: 'Queue a follow-up instruction for an existing task by its planKey.',
-      inputSchema: z.object({
-        planKey: z.string(),
-        instruction: z.string().trim().min(1).max(4000),
-      }),
-      execute: async ({ planKey, instruction }) => {
-        const target = store.tasks(run.runId).find(t => t.planKey === planKey || t.taskId === planKey);
-        if (!target) throw new Error(`Unknown task: ${planKey}`);
-        const res = orchestrator.sendMessage(target.taskId, instruction);
-        sentInstructions.push({ planKey: target.planKey, instruction });
-        return res;
-      },
-    }),
-    request_review: createTool({
-      id: 'request_review',
-      description: 'Create an independent Reviewer task inspecting completed tasks in this run.',
-      inputSchema: z.object({
-        objective: z.string().optional(),
-        acceptance: z.string().optional(),
-      }),
-      execute: async input => {
-        const res = await orchestrator.requestReview(run.runId, input);
-        reviewCreated = res.reviewTask;
-        addedTasks.push(res.reviewTask);
-        return { reviewTaskKey: res.reviewTask.planKey, state: res.reviewTask.state };
-      },
-    }),
+  const followUpHandlers = {
+    add_tasks: async input => {
+      const validated = validateAdditionalTasks(input, existingKeys, team, { roles, resolvedMentions });
+      const appended = store.appendTasksToRun(run.runId, validated);
+      for (const t of appended) {
+        existingKeys.push(t.planKey);
+        addedTasks.push(t);
+      }
+      return { added: true, taskIds: appended.map(t => t.planKey) };
+    },
+    send_task_instruction: async ({ planKey, instruction }) => {
+      const target = store.tasks(run.runId).find(t => t.planKey === planKey || t.taskId === planKey);
+      if (!target) throw new Error(`Unknown task: ${planKey}`);
+      const res = orchestrator.sendMessage(target.taskId, instruction);
+      sentInstructions.push({ planKey: target.planKey, instruction });
+      return res;
+    },
+    request_review: async input => {
+      const res = await orchestrator.requestReview(run.runId, input);
+      reviewCreated = res.reviewTask;
+      addedTasks.push(res.reviewTask);
+      return { reviewTaskKey: res.reviewTask.planKey, state: res.reviewTask.state };
+    },
   };
 
   const taskSummary = run.tasks.map(t =>
@@ -495,80 +475,140 @@ export async function followUpWithSession({
   ).join('\n');
 
   const recentHistory = messages.slice(-8).map(m => `${m.role === 'user' ? '用户' : 'Orca'}: ${m.content.slice(0, 300)}`).join('\n');
-  const mentionHint = resolvedMentions.length
-    ? `\n本次用户明确指派（禁止静默替换）：${resolvedMentions.map(m => `${m.label} -> agentId="${m.agentId}"${m.roleId ? ` (roleId="${m.roleId}")` : ''}`).join('；')}。`
-    : '';
-  const skillsHint = skillContexts.length
-    ? `\n【启用技能 Skills】\n${skillContexts.map(s => `### ${s.name}\n${s.instructions.slice(0, 1200)}`).join('\n\n')}`
-    : '';
-  const goalHint = goalMode ? '\n【/goal 持续目标模式】请补充完整可验收的子任务以便持续自治闭环完成目标。' : '';
 
-  const supervisor = new Agent({
-    id: 'super-agent-followup',
-    name: 'Orca',
-    model,
-    instructions:
-      '你是用户的私人 AI 管家（Orca），正在多轮对话中随时响应用户并帮用户管理手底下的执行 Agent（你自己不亲自写代码干活）：\n' +
-      '1. 日常追问、进度汇报、结果总结、思路讨论：直接用自然简洁的中文答复，不要强行调用写工具。\n' +
-      '2. 需要新增工作或调整方案：调用 add_tasks 追加不重名的新子任务（可用 dependsOn 依赖已有 planKey）。\n' +
-      '3. 需要给手下已有任务传话/补充指令：调用 send_task_instruction。\n' +
-      '4. 需要独立验收审查：调用 request_review。\n' +
-      '最后用自然简洁的中文向用户汇报。' + mentionHint + goalHint + skillsHint,
-  });
-
-  const controller = new AgentController({
-    id: 'super-agent-followup-controller',
-    agent: supervisor,
-    tools,
-    storage: new InMemoryStore({ id: 'followup-session' }),
-    maxSteps: 5,
-    modes: [{ id: 'coordinate', name: '协调', availableTools: Object.keys(tools) }],
-  });
-
-  try {
-    await controller.init();
-    const session = await controller.createSession({ resourceId: 'local-project' });
-    for (const toolName of Object.keys(tools)) {
-      await session.permissions.setForTool({ toolName, policy: 'allow' });
-    }
-
-    const prompt = [
-      '【当前 Run 任务状态】',
-      taskSummary || '(无任务)',
-      recentHistory ? `\n【近期对话】\n${recentHistory}` : '',
-      `\n【用户最新消息】\n${followUpText}`,
-    ].filter(Boolean).join('\n');
-
-    onProgress?.({ kind: 'stage', stage: 'waiting', label: '主 Agent 正在思考…' });
-    const outcome = await runSteerableMastraSession({
-      session,
-      content: prompt,
+  if (isSerializableHttpModel(model)) {
+    const workerRes = await runMastraWorkerRequest('followUp', {
+      taskSummary,
+      recentHistory,
+      followUpText,
+      team,
+      roles,
+      resolvedMentions,
+      skillContexts,
+      goalMode,
+      model,
       timeoutMs,
-      onDelta: delta => onProgress?.({ kind: 'reply_delta', delta }),
-      onSteerReset: () => {
-        assistantReply = '';
-        onProgress?.({ kind: 'reset' });
-      },
+    }, {
+      toolHandlers: followUpHandlers,
+      onProgress,
       onRegisterLive,
     });
-    assistantReply = outcome.text;
+    assistantReply = workerRes?.reply || '';
+  } else {
+    const { Agent, AgentController, InMemoryStore, createTool } = await loadMastraCore();
+    const tools = {
+      list_agents: createTool({
+        id: 'list_agents',
+        description: 'List available agents and role bindings for this run.',
+        inputSchema: z.object({}),
+        execute: async () => team.map(({ id, name, vendor }) => ({
+          id,
+          name,
+          vendor,
+          roles: summarizeRolesForAgent(roles, id),
+        })),
+      }),
+      add_tasks: createTool({
+        id: 'add_tasks',
+        description: 'Append one or more new validated tasks to the current run. May depend on existing planKeys.',
+        inputSchema: planSchema,
+        execute: followUpHandlers.add_tasks,
+      }),
+      send_task_instruction: createTool({
+        id: 'send_task_instruction',
+        description: 'Queue a follow-up instruction for an existing task by its planKey.',
+        inputSchema: z.object({
+          planKey: z.string(),
+          instruction: z.string().trim().min(1).max(4000),
+        }),
+        execute: followUpHandlers.send_task_instruction,
+      }),
+      request_review: createTool({
+        id: 'request_review',
+        description: 'Create an independent Reviewer task inspecting completed tasks in this run.',
+        inputSchema: z.object({
+          objective: z.string().optional(),
+          acceptance: z.string().optional(),
+        }),
+        execute: followUpHandlers.request_review,
+      }),
+    };
 
-    if (!assistantReply.trim()) {
-      const parts = [];
-      if (addedTasks.length) {
-        parts.push(`已追加 ${addedTasks.length} 个子任务：${addedTasks.map(t => `[${t.planKey}] ${t.agent}`).join('、')}`);
+    const mentionHint = resolvedMentions.length
+      ? `\n本次用户明确指派（禁止静默替换）：${resolvedMentions.map(m => `${m.label} -> agentId="${m.agentId}"${m.roleId ? ` (roleId="${m.roleId}")` : ''}`).join('；')}。`
+      : '';
+    const skillsHint = skillContexts.length
+      ? `\n【启用技能 Skills】\n${skillContexts.map(s => `### ${s.name}\n${s.instructions.slice(0, 1200)}`).join('\n\n')}`
+      : '';
+    const goalHint = goalMode ? '\n【/goal 持续目标模式】请补充完整可验收的子任务以便持续自治闭环完成目标。' : '';
+
+    const supervisor = new Agent({
+      id: 'super-agent-followup',
+      name: 'Orca',
+      model,
+      instructions:
+        '你是用户的私人 AI 管家（Orca），正在多轮对话中随时响应用户并帮用户管理手底下的执行 Agent（你自己不亲自写代码干活）：\n' +
+        '1. 日常追问、进度汇报、结果总结、思路讨论：直接用自然简洁的中文答复，不要强行调用写工具。\n' +
+        '2. 需要新增工作或调整方案：调用 add_tasks 追加不重名的新子任务（可用 dependsOn 依赖已有 planKey）。\n' +
+        '3. 需要给手下已有任务传话/补充指令：调用 send_task_instruction。\n' +
+        '4. 需要独立验收审查：调用 request_review。\n' +
+        '最后用自然简洁的中文向用户汇报。' + mentionHint + goalHint + skillsHint,
+    });
+
+    const controller = new AgentController({
+      id: 'super-agent-followup-controller',
+      agent: supervisor,
+      tools,
+      storage: new InMemoryStore({ id: 'followup-session' }),
+      maxSteps: 5,
+      modes: [{ id: 'coordinate', name: '协调', availableTools: Object.keys(tools) }],
+    });
+
+    try {
+      await controller.init();
+      const session = await controller.createSession({ resourceId: 'local-project' });
+      for (const toolName of Object.keys(tools)) {
+        await session.permissions.setForTool({ toolName, policy: 'allow' });
       }
-      if (sentInstructions.length) {
-        parts.push(`已向 ${sentInstructions.map(s => s.planKey).join('、')} 下发补充指令`);
-      }
-      if (reviewCreated) {
-        parts.push(`已创建独立审查任务 [${reviewCreated.planKey}]`);
-      }
-      assistantReply = parts.length ? parts.join('；') + '。' : '已收到指令并更新当前对话状态。';
+
+      const prompt = [
+        '【当前 Run 任务状态】',
+        taskSummary || '(无任务)',
+        recentHistory ? `\n【近期对话】\n${recentHistory}` : '',
+        `\n【用户最新消息】\n${followUpText}`,
+      ].filter(Boolean).join('\n');
+
+      onProgress?.({ kind: 'stage', stage: 'waiting', label: '主 Agent 正在思考…' });
+      const outcome = await runSteerableMastraSession({
+        session,
+        content: prompt,
+        timeoutMs,
+        onDelta: delta => onProgress?.({ kind: 'reply_delta', delta }),
+        onSteerReset: () => {
+          assistantReply = '';
+          onProgress?.({ kind: 'reset' });
+        },
+        onRegisterLive,
+      });
+      assistantReply = outcome.text;
+    } finally {
+      await controller.destroy();
     }
-
-    return { reply: assistantReply.trim(), addedTasks, sentInstructions, reviewCreated };
-  } finally {
-    await controller.destroy();
   }
+
+  if (!assistantReply.trim()) {
+    const parts = [];
+    if (addedTasks.length) {
+      parts.push(`已追加 ${addedTasks.length} 个子任务：${addedTasks.map(t => `[${t.planKey}] ${t.agent}`).join('、')}`);
+    }
+    if (sentInstructions.length) {
+      parts.push(`已向 ${sentInstructions.map(s => s.planKey).join('、')} 下发补充指令`);
+    }
+    if (reviewCreated) {
+      parts.push(`已创建独立审查任务 [${reviewCreated.planKey}]`);
+    }
+    assistantReply = parts.length ? parts.join('；') + '。' : '已收到指令并更新当前对话状态。';
+  }
+
+  return { reply: assistantReply.trim(), addedTasks, sentInstructions, reviewCreated };
 }

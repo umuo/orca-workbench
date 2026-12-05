@@ -12,6 +12,7 @@ import {
 import { extractAcpModels } from './acp-runtime.mjs';
 
 const INSTANCE_ID_RE = /^[a-z][a-z0-9_-]{1,39}$/;
+const LIST_CACHE_TTL_MS = 5000;
 
 /**
  * T3 Code–inspired ProviderInstanceRegistry:
@@ -30,11 +31,21 @@ export class ProviderInstanceRegistry {
     this.probedCache = new Map();
     this.accountLabels = new Map();
     this.loaded = false;
+    this._listCache = null;
+    this._listCacheAt = 0;
+    this._inflightList = null;
+  }
+
+  #invalidateListCache() {
+    this._listCache = null;
+    this._listCacheAt = 0;
+    this._inflightList = null;
   }
 
   setStorageFile(file) {
     this.storageFile = file;
     this.loaded = false;
+    this.#invalidateListCache();
   }
 
   async #ensureLoaded() {
@@ -134,6 +145,7 @@ export class ProviderInstanceRegistry {
   }
 
   async #persist() {
+    this.#invalidateListCache();
     if (!this.storageFile) return;
     await mkdir(path.dirname(this.storageFile), { recursive: true });
     const payload = {
@@ -249,7 +261,26 @@ export class ProviderInstanceRegistry {
     return this.addDriverInstance({ driverId: id, id, name: driver.name, profileIsolation: 'default' });
   }
 
-  async listInstances() {
+  async listInstances(options = {}) {
+    const fresh = options?.fresh === true;
+    if (!fresh && this._listCache && Date.now() - this._listCacheAt < LIST_CACHE_TTL_MS) {
+      return this._listCache;
+    }
+    if (!fresh && this._inflightList) {
+      return this._inflightList;
+    }
+    const job = this.#computeInstances().then(result => {
+      this._listCache = result;
+      this._listCacheAt = Date.now();
+      return result;
+    }).finally(() => {
+      if (this._inflightList === job) this._inflightList = null;
+    });
+    this._inflightList = job;
+    return job;
+  }
+
+  async #computeInstances() {
     await this.#ensureLoaded();
     const builtIns = await Promise.all(
       [...this.driverInstances.values()].map(async inst => {
@@ -489,6 +520,7 @@ export class ProviderInstanceRegistry {
   }
 
   registerMemoryProfile(profile) {
+    this.#invalidateListCache();
     this.memoryCustom.set(profile.id, {
       id: profile.id,
       name: profile.name || profile.id,
@@ -502,6 +534,7 @@ export class ProviderInstanceRegistry {
   }
 
   clearMemoryProfiles() {
+    this.#invalidateListCache();
     this.memoryCustom.clear();
   }
 

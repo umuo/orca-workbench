@@ -11,14 +11,30 @@ import {
   normalizeApprovalDecision,
 } from './permission-policy.mjs';
 
+const NORMALIZE_ROOT_CACHE_TTL_MS = 10000;
+const NORMALIZE_ROOT_CACHE_MAX = 256;
+const normalizeRootCache = new Map();
+
 function normalizeProjectRootPath(dirPath) {
   if (!dirPath || typeof dirPath !== 'string' || !dirPath.trim()) return null;
-  const resolved = path.resolve(dirPath.trim());
-  try {
-    return existsSync(resolved) ? realpathSync(resolved) : resolved;
-  } catch {
-    return resolved;
+  const trimmed = dirPath.trim();
+  const cached = normalizeRootCache.get(trimmed);
+  if (cached && Date.now() - cached.ts < NORMALIZE_ROOT_CACHE_TTL_MS) {
+    return cached.value;
   }
+  const resolved = path.resolve(trimmed);
+  let normalized = resolved;
+  try {
+    normalized = existsSync(resolved) ? realpathSync(resolved) : resolved;
+  } catch {
+    normalized = resolved;
+  }
+  if (normalizeRootCache.size >= NORMALIZE_ROOT_CACHE_MAX) {
+    const oldestKey = normalizeRootCache.keys().next().value;
+    if (oldestKey !== undefined) normalizeRootCache.delete(oldestKey);
+  }
+  normalizeRootCache.set(trimmed, { value: normalized, ts: Date.now() });
+  return normalized;
 }
 
 export const TASK_STATES = Object.freeze([
@@ -426,6 +442,8 @@ export class TaskStore {
     this.#ensureColumn('sa_conversations', 'manual_title', 'INTEGER NOT NULL DEFAULT 0');
     this.#ensureColumn('sa_conversations', 'runtime_mode', 'TEXT');
     this.#ensureColumn('sa_conversations', 'interaction_mode', 'TEXT');
+    this.#ensureColumn('sa_conversations', 'parent_conversation_id', 'TEXT');
+    this.#ensureColumn('sa_conversations', 'fork_from_message_id', 'TEXT');
 
     this.#ensureColumn('sa_workflow_sessions', 'lead_session_ref', 'TEXT');
     this.#ensureColumn('sa_workflow_sessions', 'builder_session_ref', 'TEXT');
@@ -444,6 +462,27 @@ export class TaskStore {
     this.#ensureColumn('sa_workflow_sessions', 'builder_model', 'TEXT');
 
     this.#migrateConversations();
+    this.#migrateConversationLineage();
+
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_sa_messages_conv ON sa_messages(conversation_id);
+      CREATE INDEX IF NOT EXISTS idx_sa_messages_run ON sa_messages(run_id);
+      CREATE INDEX IF NOT EXISTS idx_sa_requests_conv ON sa_requests(conversation);
+      CREATE INDEX IF NOT EXISTS idx_sa_requests_run ON sa_requests(run);
+      CREATE INDEX IF NOT EXISTS idx_sa_tasks_run ON sa_tasks(run);
+      CREATE INDEX IF NOT EXISTS idx_sa_attempts_task ON sa_attempts(task);
+      CREATE INDEX IF NOT EXISTS idx_sa_events_run_seq ON sa_events(run_id, seq);
+      CREATE INDEX IF NOT EXISTS idx_sa_events_task ON sa_events(task);
+      CREATE INDEX IF NOT EXISTS idx_sa_artifacts_task ON sa_artifacts(task_id);
+      CREATE INDEX IF NOT EXISTS idx_sa_artifacts_run ON sa_artifacts(run_id);
+      CREATE INDEX IF NOT EXISTS idx_sa_approvals_run ON sa_approvals(run_id);
+      CREATE INDEX IF NOT EXISTS idx_sa_approvals_task ON sa_approvals(task_id);
+      CREATE INDEX IF NOT EXISTS idx_sa_workspaces_run ON sa_workspaces(run_id);
+      CREATE INDEX IF NOT EXISTS idx_sa_usage_run ON sa_usage(run_id);
+      CREATE INDEX IF NOT EXISTS idx_sa_runs_conv ON sa_runs(conversation);
+      CREATE INDEX IF NOT EXISTS idx_sa_conversations_arch_upd ON sa_conversations(archived, updated);
+      CREATE INDEX IF NOT EXISTS idx_sa_conversations_parent ON sa_conversations(parent_conversation_id);
+    `);
   }
 
   #migrateDuplicateParentRunsAndCreateIndex() {
@@ -581,6 +620,35 @@ export class TaskStore {
       const ts = m.created || nowIso;
       upsert.run(m.conversation_id, String(m.content || '新对话').slice(0, 120), null, m.run_id ?? null, ts, ts);
     }
+  }
+
+  /**
+   * Backfill parent_conversation_id / fork_from_message_id on existing databases created before
+   * explicit lineage columns existed, using the latest copied message's metadata.forkedFrom.
+   */
+  #migrateConversationLineage() {
+    const existingIds = new Set(this.db.prepare('SELECT id FROM sa_conversations').all().map(r => r.id));
+    const missing = this.db.prepare('SELECT id FROM sa_conversations WHERE parent_conversation_id IS NULL').all();
+    if (!missing.length) return;
+    const msgStmt = this.db.prepare('SELECT metadata_json FROM sa_messages WHERE conversation_id=? ORDER BY rowid DESC');
+    const updateStmt = this.db.prepare('UPDATE sa_conversations SET parent_conversation_id=?, fork_from_message_id=? WHERE id=?');
+    this.transaction(() => {
+      for (const conv of missing) {
+        const rows = msgStmt.all(conv.id);
+        for (const r of rows) {
+          let meta;
+          try { meta = JSON.parse(r.metadata_json || '{}'); } catch { meta = null; }
+          const parentId = meta?.forkedFrom?.conversationId;
+          if (typeof parentId === 'string' && parentId && parentId !== conv.id && existingIds.has(parentId)) {
+            const msgId = typeof meta.forkedFrom.messageId === 'string' && meta.forkedFrom.messageId
+              ? meta.forkedFrom.messageId
+              : null;
+            updateStmt.run(parentId, msgId, conv.id);
+            break;
+          }
+        }
+      }
+    });
   }
 
   /**
@@ -1382,6 +1450,7 @@ export class TaskStore {
       this.db.prepare('DELETE FROM sa_queued_messages WHERE conversation_id=?').run(id);
       this.db.prepare('DELETE FROM sa_conversation_queue_state WHERE conversation_id=?').run(id);
       this.db.prepare('DELETE FROM sa_steers WHERE conversation_id=?').run(id);
+      this.db.prepare('UPDATE sa_conversations SET parent_conversation_id=NULL, fork_from_message_id=NULL WHERE parent_conversation_id=?').run(id);
       this.db.prepare('DELETE FROM sa_conversations WHERE id=?').run(id);
       return { deleted: true, id, deletedRunIds: runIds };
     });
@@ -1535,11 +1604,12 @@ export class TaskStore {
       const forkedTitle = customTitle
         ? baseTitle
         : (baseTitle.endsWith('（分叉）') ? baseTitle : `${baseTitle}（分叉）`);
+      const effectiveForkMsgId = upToMessageId || (rows.length ? rows[rows.length - 1].id : null);
 
       this.db.prepare(`
-        INSERT INTO sa_conversations(id, title, project_root, latest_run_id, archived, created, updated)
-        VALUES(?,?,?,NULL,0,?,?)
-      `).run(newConvId, forkedTitle, sourceConv?.project_root ?? null, nowIso, nowIso);
+        INSERT INTO sa_conversations(id, title, project_root, latest_run_id, archived, parent_conversation_id, fork_from_message_id, created, updated)
+        VALUES(?,?,?,NULL,0,?,?,?,?)
+      `).run(newConvId, forkedTitle, sourceConv?.project_root ?? null, conversationId, effectiveForkMsgId, nowIso, nowIso);
 
       const insertMsg = this.db.prepare(`
         INSERT INTO sa_messages(id,conversation_id,run_id,role,content,mentions_json,metadata_json,created)
@@ -1548,6 +1618,7 @@ export class TaskStore {
       for (const r of rows) {
         const meta = JSON.parse(r.metadata_json || '{}');
         meta.forkedFrom = { conversationId, messageId: r.id };
+        meta.originMessageId = meta.originMessageId || r.id;
         insertMsg.run(
           randomUUID(),
           newConvId,
@@ -1572,6 +1643,8 @@ export class TaskStore {
         workspaces: [],
         usage: null,
         state: 'DIRECT',
+        parentConversationId: conversationId,
+        forkFromMessageId: effectiveForkMsgId,
         forkedFrom: { conversationId, messageId: upToMessageId },
         created: nowIso,
         updated: nowIso,
@@ -3350,9 +3423,10 @@ export class TaskStore {
     return this.db.prepare('SELECT id FROM sa_tasks WHERE run=? ORDER BY rowid').all(runId).map(t => this.get(t.id));
   }
 
-  history() {
+  history({ includeEvents = true, includeWorkspaces = true, includeUsage = true } = {}) {
     const convs = this.db.prepare(`
-      SELECT id, title, project_root, latest_run_id, manual_title, runtime_mode, interaction_mode, created, updated
+      SELECT id, title, project_root, latest_run_id, manual_title, runtime_mode, interaction_mode,
+             parent_conversation_id, fork_from_message_id, created, updated
       FROM sa_conversations
       WHERE archived = 0
       ORDER BY updated ASC, rowid ASC
@@ -3381,12 +3455,17 @@ export class TaskStore {
         delivery,
         runStatus: runRow?.status || null,
         plan: runId ? this.tasks(runId) : [],
-        events: runId ? this.replayEvents(runId, 0, 200) : [],
+        events: runId && includeEvents ? this.replayEvents(runId, 0, 200) : [],
         messages: this.listMessages(conv.id),
         approvals: runId ? this.listApprovals(runId) : [],
-        workspaces: runId ? this.listWorkspaces(runId) : [],
-        usage: runId ? this.getRunUsage(runId) : null,
+        workspaces: runId && includeWorkspaces ? this.listWorkspaces(runId) : [],
+        usage: runId && includeUsage ? this.getRunUsage(runId) : null,
         state: latestReq?.state || runRow?.status || 'DIRECT',
+        parentConversationId: conv.parent_conversation_id || null,
+        forkFromMessageId: conv.fork_from_message_id || null,
+        forkedFrom: conv.parent_conversation_id
+          ? { conversationId: conv.parent_conversation_id, messageId: conv.fork_from_message_id || null }
+          : null,
         queue: this.getQueueState(conv.id),
         steers: this.listSteers(conv.id),
         created: conv.created,

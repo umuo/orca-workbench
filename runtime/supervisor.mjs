@@ -1,17 +1,33 @@
-import { Agent } from '@mastra/core/agent';
-import { AgentController } from '@mastra/core/agent-controller';
-import { InMemoryStore } from '@mastra/core/storage';
-import { createTool } from '@mastra/core/tools';
 import { z } from 'zod';
 import { listAgents } from '../agents.mjs';
 import { resolveMentions, summarizeRolesForAgent } from './roles.mjs';
 import { validatePlan, validateAdditionalTasks } from './planner.mjs';
 import { runWorkspaceTests } from './test-runner.mjs';
+import { isSerializableHttpModel, runMastraWorkerRequest } from './mastra-worker-host.mjs';
 import {
   isAcpSupervisorModel,
   handleUserTurnWithAcp,
   superviseRunWithAcp,
 } from './acp-supervisor.mjs';
+
+let mastraCorePromise = null;
+
+export async function loadMastraCore() {
+  if (!mastraCorePromise) {
+    mastraCorePromise = Promise.all([
+      import('@mastra/core/agent'),
+      import('@mastra/core/agent-controller'),
+      import('@mastra/core/storage'),
+      import('@mastra/core/tools'),
+    ]).then(([agentMod, ctrlMod, storageMod, toolsMod]) => ({
+      Agent: agentMod.Agent,
+      AgentController: ctrlMod.AgentController,
+      InMemoryStore: storageMod.InMemoryStore,
+      createTool: toolsMod.createTool,
+    }));
+  }
+  return mastraCorePromise;
+}
 
 function extractSessionTextDelta(evt) {
   if (evt?.type === 'message_update' && evt.event?.type === 'text-delta' && typeof evt.event.delta === 'string') {
@@ -329,6 +345,24 @@ export async function handleUserTurn({
     });
   }
 
+  if (isSerializableHttpModel(model)) {
+    return runMastraWorkerRequest('handleUserTurn', {
+      goal,
+      team,
+      roles,
+      resolvedMentions,
+      historyMessages,
+      skillContexts,
+      goalMode,
+      model,
+      timeoutMs,
+    }, {
+      onProgress,
+      onRegisterLive,
+    });
+  }
+
+  const { Agent, AgentController, InMemoryStore, createTool } = await loadMastraCore();
   let createdPlan = null;
   let directReply = '';
 
@@ -527,161 +561,175 @@ export async function superviseRun({
     let tookAction = false;
     let turnReply = '';
     const existingKeys = run.tasks.map(t => t.planKey);
-
-    const tools = {
-      dispatch_parallel: createTool({
-        id: 'dispatch_parallel',
-        description: 'Dispatch all or specific READY tasks concurrently and wait until they settle.',
-        inputSchema: z.object({
-          taskIds: z.array(z.string()).optional(),
-        }),
-        execute: async ({ taskIds }) => {
-          tookAction = true;
-          const dispatched = taskIds?.length
-            ? await orchestrator.dispatchParallel(taskIds, { agents: allAgents })
-            : await orchestrator.dispatchAllReady(runId, { agents: allAgents });
-          if (!dispatched.length) return { dispatched: 0, settled: [] };
-          const settled = await orchestrator.awaitTasks(dispatched.map(d => d.taskId), { timeoutMs });
-          return {
-            dispatched: dispatched.length,
-            settled: settled.map(t => ({
-              taskId: t.taskId,
-              planKey: t.planKey,
-              state: t.state,
-              result: String(t.result || '').slice(0, 400),
-            })),
-          };
-        },
-      }),
-      run_workspace_tests: createTool({
-        id: 'run_workspace_tests',
-        description: 'Run allowlisted project/worktree tests to collect real test_output evidence.',
-        inputSchema: z.object({
-          command: z.string().optional(),
-          taskId: z.string().optional(),
-        }),
-        execute: async ({ command, taskId }) => {
-          tookAction = true;
-          const latestRun = store.getRun(runId);
-          const ws = taskId
-            ? latestRun.workspaces.find(w => w.taskId === taskId)
-            : latestRun.workspaces.filter(w => w.status === 'INTEGRATED' || w.status === 'COMPLETED').at(-1);
-          const cwd = ws?.rootPath || latestRun.projectRoot;
-          if (!cwd) return { ok: false, skipped: true, output: 'No workspace directory available' };
-          const res = await runWorkspaceTests({
-            cwd,
-            command: command || null,
-            store,
-            runId,
-            taskId: taskId || null,
-            workspaceId: ws?.id ?? null,
-            branch: ws?.branch ?? null,
-            headCommit: ws?.headCommit ?? null,
-          });
-          return { ok: res.ok, skipped: res.skipped, exitCode: res.exitCode, command: res.command, output: res.output.slice(-1500) };
-        },
-      }),
-      add_tasks: createTool({
-        id: 'add_tasks',
-        description: 'Append targeted repair or follow-up tasks based on real test/review findings.',
-        inputSchema: planSchema,
-        execute: async input => {
-          tookAction = true;
-          const validated = validateAdditionalTasks(input, existingKeys, team, { roles });
-          const appended = store.appendTasksToRun(runId, validated);
-          for (const t of appended) existingKeys.push(t.planKey);
-          return { added: appended.map(t => ({ taskId: t.taskId, planKey: t.planKey, state: t.state })) };
-        },
-      }),
-      request_review: createTool({
-        id: 'request_review',
-        description: 'Create and run an independent Reviewer task on completed tasks, returning its real review outcome.',
-        inputSchema: z.object({
-          objective: z.string().optional(),
-          acceptance: z.string().optional(),
-        }),
-        execute: async input => {
-          tookAction = true;
-          const { reviewTask, integration } = await orchestrator.requestReview(runId, { ...input, agents: allAgents });
-          await orchestrator.dispatchTask(reviewTask.taskId, { agents: allAgents });
-          const [settled] = await orchestrator.awaitTasks([reviewTask.taskId], { timeoutMs });
-          const outcome = settled.state === 'SUCCEEDED'
-            ? orchestrator.evaluateReviewOutcome(reviewTask.taskId, { autoCreateRepair: false })
-            : { passed: false, repairTask: null };
-          return {
-            reviewTaskKey: reviewTask.planKey,
-            state: settled.state,
-            passed: outcome.passed,
-            conflicts: integration?.conflicts ?? [],
-            reviewResult: String(settled.result || '').slice(0, 600),
-          };
-        },
-      }),
-      request_merge: createTool({
-        id: 'request_merge',
-        description: 'Create an approval-gated Git merge request bound to actionDigest (never merges without user approval).',
-        inputSchema: z.object({ targetBranch: z.string().optional() }),
-        execute: async ({ targetBranch }) => {
-          tookAction = true;
-          const res = await orchestrator.requestMerge(runId, { targetBranch });
-          return { waitingApproval: true, approvalId: res.approval.id, title: res.approval.title };
-        },
-      }),
-      get_task_result: createTool({
-        id: 'get_task_result',
-        description: 'Inspect full output and artifacts of a specific task.',
-        inputSchema: z.object({ taskId: z.string() }),
-        execute: async ({ taskId }) => {
-          const t = store.get(taskId);
-          const arts = store.listArtifacts(runId, taskId).map(a => ({
-            kind: a.kind, sha256: a.sha256.slice(0, 12), content: String(a.content || '').slice(0, 1200),
-          }));
-          return { planKey: t.planKey, state: t.state, acceptanceState: t.acceptanceState, result: String(t.result || '').slice(0, 1500), artifacts: arts };
-        },
-      }),
+    const toolHandlers = {
+      dispatch_parallel: async ({ taskIds }) => {
+        tookAction = true;
+        const dispatched = taskIds?.length
+          ? await orchestrator.dispatchParallel(taskIds, { agents: allAgents })
+          : await orchestrator.dispatchAllReady(runId, { agents: allAgents });
+        if (!dispatched.length) return { dispatched: 0, settled: [] };
+        const settled = await orchestrator.awaitTasks(dispatched.map(d => d.taskId), { timeoutMs });
+        return {
+          dispatched: dispatched.length,
+          settled: settled.map(t => ({
+            taskId: t.taskId,
+            planKey: t.planKey,
+            state: t.state,
+            result: String(t.result || '').slice(0, 400),
+          })),
+        };
+      },
+      run_workspace_tests: async ({ command, taskId }) => {
+        tookAction = true;
+        const latestRun = store.getRun(runId);
+        const ws = taskId
+          ? latestRun.workspaces.find(w => w.taskId === taskId)
+          : latestRun.workspaces.filter(w => w.status === 'INTEGRATED' || w.status === 'COMPLETED').at(-1);
+        const cwd = ws?.rootPath || latestRun.projectRoot;
+        if (!cwd) return { ok: false, skipped: true, output: 'No workspace directory available' };
+        const res = await runWorkspaceTests({
+          cwd,
+          command: command || null,
+          store,
+          runId,
+          taskId: taskId || null,
+          workspaceId: ws?.id ?? null,
+          branch: ws?.branch ?? null,
+          headCommit: ws?.headCommit ?? null,
+        });
+        return { ok: res.ok, skipped: res.skipped, exitCode: res.exitCode, command: res.command, output: res.output.slice(-1500) };
+      },
+      add_tasks: async input => {
+        tookAction = true;
+        const validated = validateAdditionalTasks(input, existingKeys, team, { roles });
+        const appended = store.appendTasksToRun(runId, validated);
+        for (const t of appended) existingKeys.push(t.planKey);
+        return { added: appended.map(t => ({ taskId: t.taskId, planKey: t.planKey, state: t.state })) };
+      },
+      request_review: async input => {
+        tookAction = true;
+        const { reviewTask, integration } = await orchestrator.requestReview(runId, { ...input, agents: allAgents });
+        await orchestrator.dispatchTask(reviewTask.taskId, { agents: allAgents });
+        const [settled] = await orchestrator.awaitTasks([reviewTask.taskId], { timeoutMs });
+        const outcome = settled.state === 'SUCCEEDED'
+          ? orchestrator.evaluateReviewOutcome(reviewTask.taskId, { autoCreateRepair: false })
+          : { passed: false, repairTask: null };
+        return {
+          reviewTaskKey: reviewTask.planKey,
+          state: settled.state,
+          passed: outcome.passed,
+          conflicts: integration?.conflicts ?? [],
+          reviewResult: String(settled.result || '').slice(0, 600),
+        };
+      },
+      request_merge: async ({ targetBranch }) => {
+        tookAction = true;
+        const res = await orchestrator.requestMerge(runId, { targetBranch });
+        return { waitingApproval: true, approvalId: res.approval.id, title: res.approval.title };
+      },
+      get_task_result: async ({ taskId }) => {
+        const t = store.get(taskId);
+        const arts = store.listArtifacts(runId, taskId).map(a => ({
+          kind: a.kind, sha256: a.sha256.slice(0, 12), content: String(a.content || '').slice(0, 1200),
+        }));
+        return { planKey: t.planKey, state: t.state, acceptanceState: t.acceptanceState, result: String(t.result || '').slice(0, 1500), artifacts: arts };
+      },
     };
 
-    const supervisor = new Agent({
-      id: 'super-agent-supervisor-loop',
-      name: 'Orca',
-      model,
-      instructions:
-        '你是常驻 Orca 监督主循环（Loop(Model, Harness, Context(AgentRefs))）。\n' +
-        '根据当前 Run 的真实状态与硬证据自主决定下一步：\n' +
-        '1. 有 READY 任务时，调用 dispatch_parallel 执行并等待结果。\n' +
-        '2. 执行任务完成后，如有本地代码目录可调用 run_workspace_tests 获取真实测试证据；若测试失败，分析报错并调用 add_tasks 创建精准修复任务。\n' +
-        '3. 测试/产出就绪后调用 request_review 发起独立审查；若审查未通过，分析审查意见并调用 add_tasks 定向修复。\n' +
-        '4. 审查通过且存在可合并的 Git 分支时，调用 request_merge 生成合并审批单后停止等待用户批准。\n' +
-        '5. 若全部完成、等待审批或需要人工介入，不调用工具，直接用简洁中文汇报结论。',
-    });
-
-    const controller = new AgentController({
-      id: `super-agent-loop-${turns}`,
-      agent: supervisor,
-      tools,
-      storage: new InMemoryStore({ id: `loop-${turns}` }),
-      maxSteps: 6,
-      modes: [{ id: 'supervise', name: '监督编排', availableTools: Object.keys(tools) }],
-    });
-
-    try {
-      await controller.init();
-      const session = await controller.createSession({ resourceId: 'local-project' });
-      for (const toolName of Object.keys(tools)) {
-        await session.permissions.setForTool({ toolName, policy: 'allow' });
-      }
-
-      const digest = buildEvidenceDigest(store, runId) + steerNote;
-      const outcome = await runSteerableMastraSession({
-        session,
-        content: digest,
+    const digest = buildEvidenceDigest(store, runId) + steerNote;
+    if (isSerializableHttpModel(model)) {
+      const outcome = await runMastraWorkerRequest('superviseTurn', {
+        digest,
+        turnNo: turns,
+        model,
         timeoutMs,
-        onSteerReset: () => { turnReply = ''; },
+      }, {
+        toolHandlers,
         onRegisterLive,
       });
-      turnReply = outcome.text;
-    } finally {
-      await controller.destroy();
+      turnReply = outcome?.text || '';
+    } else {
+      const { Agent, AgentController, InMemoryStore, createTool } = await loadMastraCore();
+      const tools = {
+        dispatch_parallel: createTool({
+          id: 'dispatch_parallel',
+          description: 'Dispatch all or specific READY tasks concurrently and wait until they settle.',
+          inputSchema: z.object({ taskIds: z.array(z.string()).optional() }),
+          execute: toolHandlers.dispatch_parallel,
+        }),
+        run_workspace_tests: createTool({
+          id: 'run_workspace_tests',
+          description: 'Run allowlisted project/worktree tests to collect real test_output evidence.',
+          inputSchema: z.object({ command: z.string().optional(), taskId: z.string().optional() }),
+          execute: toolHandlers.run_workspace_tests,
+        }),
+        add_tasks: createTool({
+          id: 'add_tasks',
+          description: 'Append targeted repair or follow-up tasks based on real test/review findings.',
+          inputSchema: planSchema,
+          execute: toolHandlers.add_tasks,
+        }),
+        request_review: createTool({
+          id: 'request_review',
+          description: 'Create and run an independent Reviewer task on completed tasks, returning its real review outcome.',
+          inputSchema: z.object({ objective: z.string().optional(), acceptance: z.string().optional() }),
+          execute: toolHandlers.request_review,
+        }),
+        request_merge: createTool({
+          id: 'request_merge',
+          description: 'Create an approval-gated Git merge request bound to actionDigest (never merges without user approval).',
+          inputSchema: z.object({ targetBranch: z.string().optional() }),
+          execute: toolHandlers.request_merge,
+        }),
+        get_task_result: createTool({
+          id: 'get_task_result',
+          description: 'Inspect full output and artifacts of a specific task.',
+          inputSchema: z.object({ taskId: z.string() }),
+          execute: toolHandlers.get_task_result,
+        }),
+      };
+
+      const supervisor = new Agent({
+        id: 'super-agent-supervisor-loop',
+        name: 'Orca',
+        model,
+        instructions:
+          '你是常驻 Orca 监督主循环（Loop(Model, Harness, Context(AgentRefs))）。\n' +
+          '根据当前 Run 的真实状态与硬证据自主决定下一步：\n' +
+          '1. 有 READY 任务时，调用 dispatch_parallel 执行并等待结果。\n' +
+          '2. 执行任务完成后，如有本地代码目录可调用 run_workspace_tests 获取真实测试证据；若测试失败，分析报错并调用 add_tasks 创建精准修复任务。\n' +
+          '3. 测试/产出就绪后调用 request_review 发起独立审查；若审查未通过，分析审查意见并调用 add_tasks 定向修复。\n' +
+          '4. 审查通过且存在可合并的 Git 分支时，调用 request_merge 生成合并审批单后停止等待用户批准。\n' +
+          '5. 若全部完成、等待审批或需要人工介入，不调用工具，直接用简洁中文汇报结论。',
+      });
+
+      const controller = new AgentController({
+        id: `super-agent-loop-${turns}`,
+        agent: supervisor,
+        tools,
+        storage: new InMemoryStore({ id: `loop-${turns}` }),
+        maxSteps: 6,
+        modes: [{ id: 'supervise', name: '监督编排', availableTools: Object.keys(tools) }],
+      });
+
+      try {
+        await controller.init();
+        const session = await controller.createSession({ resourceId: 'local-project' });
+        for (const toolName of Object.keys(tools)) {
+          await session.permissions.setForTool({ toolName, policy: 'allow' });
+        }
+
+        const outcome = await runSteerableMastraSession({
+          session,
+          content: digest,
+          timeoutMs,
+          onSteerReset: () => { turnReply = ''; },
+          onRegisterLive,
+        });
+        turnReply = outcome.text;
+      } finally {
+        await controller.destroy();
+      }
     }
 
     if (turnReply.trim()) {

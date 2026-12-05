@@ -10,8 +10,8 @@ export function clearCustomAgents() {
   defaultProviderRegistry.clearMemoryProfiles();
 }
 
-export function listAgents() {
-  return defaultProviderRegistry.listInstances();
+export function listAgents(opts) {
+  return defaultProviderRegistry.listInstances(opts);
 }
 
 export function publicAgentSummary(agent) {

@@ -14,11 +14,20 @@ import {
 } from './antigravity-setup.mjs';
 
 const execFileAsync = promisify(execFile);
+const EXTRA_DIR_CACHE_TTL_MS = 30000;
 let cachedLoginShellDirs = null;
+let cachedExtVolDirs = null;
+let cachedExtVolDirsAt = 0;
+let cachedNvmDirs = null;
+let cachedNvmDirsAt = 0;
 let pathHydratedOnce = false;
 
 export function resetPathDiscoveryCache() {
   cachedLoginShellDirs = null;
+  cachedExtVolDirs = null;
+  cachedExtVolDirsAt = 0;
+  cachedNvmDirs = null;
+  cachedNvmDirsAt = 0;
   pathHydratedOnce = false;
 }
 
@@ -76,6 +85,9 @@ async function resolveMacLoginShellPath() {
 
 async function discoverExternalVolumeBinDirs() {
   if (process.platform !== 'darwin') return [];
+  if (cachedExtVolDirs !== null && Date.now() - cachedExtVolDirsAt < EXTRA_DIR_CACHE_TTL_MS) {
+    return cachedExtVolDirs;
+  }
   try {
     const entries = await readdir('/Volumes');
     const candidates = [];
@@ -92,24 +104,44 @@ async function discoverExternalVolumeBinDirs() {
     const checked = await Promise.allSettled(
       candidates.map(async dir => ((await stat(dir)).isDirectory() ? dir : null)),
     );
-    return checked
+    cachedExtVolDirs = checked
       .filter(r => r.status === 'fulfilled' && Boolean(r.value))
       .map(r => r.value);
+    cachedExtVolDirsAt = Date.now();
+    return cachedExtVolDirs;
   } catch {
+    cachedExtVolDirs = [];
+    cachedExtVolDirsAt = Date.now();
     return [];
   }
+}
+
+async function discoverNvmBinDirs(home) {
+  if (cachedNvmDirs !== null && Date.now() - cachedNvmDirsAt < EXTRA_DIR_CACHE_TTL_MS) {
+    return cachedNvmDirs;
+  }
+  try {
+    const nvmDir = path.join(home, '.nvm', 'versions', 'node');
+    const versions = (await readdir(nvmDir)).sort().reverse();
+    cachedNvmDirs = versions[0] ? [path.join(nvmDir, versions[0], 'bin')] : [];
+  } catch {
+    cachedNvmDirs = [];
+  }
+  cachedNvmDirsAt = Date.now();
+  return cachedNvmDirs;
 }
 
 async function getCandidatePathDirs(envPath = process.env.PATH ?? '') {
   const dirs = new Set(envPath.split(path.delimiter).filter(path.isAbsolute));
   if (process.platform === 'darwin') {
-    const [loginDirs, extVolDirs] = await Promise.all([
+    const home = homedir();
+    const [loginDirs, extVolDirs, nvmDirs] = await Promise.all([
       resolveMacLoginShellPath(),
       discoverExternalVolumeBinDirs(),
+      discoverNvmBinDirs(home),
     ]);
     for (const d of loginDirs) dirs.add(d);
 
-    const home = homedir();
     for (const extra of [
       path.join(home, '.local', 'bin'),
       path.join(home, '.antigravity', 'bin'),
@@ -119,13 +151,7 @@ async function getCandidatePathDirs(envPath = process.env.PATH ?? '') {
     ]) {
       dirs.add(extra);
     }
-    // Also check latest nvm node bin when launched from macOS Finder/Dock (minimal launchd PATH).
-    try {
-      const nvmDir = path.join(home, '.nvm', 'versions', 'node');
-      const versions = (await readdir(nvmDir)).sort().reverse();
-      if (versions[0]) dirs.add(path.join(nvmDir, versions[0], 'bin'));
-    } catch {}
-
+    for (const d of nvmDirs) dirs.add(d);
     for (const d of extVolDirs) dirs.add(d);
   }
   return [...dirs];

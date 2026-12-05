@@ -50,6 +50,8 @@ let chatAnchorInViewSet = new Set();
 let chatAnchorRafId = 0;
 let chatAnchorFlashTimer = null;
 let chatAnchorFlashedEl = null;
+let canvasFocusConvId = null;
+let conversationCanvas = null;
 let agentViewMode = localStorage.getItem('super-agent.agentViewMode') || 'split';
 let executionMode = localStorage.getItem('super-agent.executionMode') || 'step';
 if (executionMode === 'agy_codex_accept') {
@@ -203,6 +205,8 @@ const seenEventIds = new Set();
 const liveStreamByTask = new Map();
 const liveTurnByConv = new Map();
 let liveTurnRenderTimer = null;
+const pendingCanvasStreamConvs = new Set();
+let canvasLiveRenderTimer = null;
 
 const STATE_LABELS = {
   CREATED: '已创建',
@@ -965,6 +969,7 @@ function switchView(target, settingsSection = null) {
     workspace: el('view-workspace'),
     roles: el('view-roles'),
     team: el('view-team'),
+    canvas: el('view-canvas'),
     pluginHost: el('view-plugin-host'),
     settings: el('view-settings'),
   };
@@ -973,6 +978,11 @@ function switchView(target, settingsSection = null) {
     cancelFadeAnimation(pane);
     const show = isPluginTarget ? key === 'pluginHost' : key === target;
     pane.classList.toggle('hidden', !show);
+  }
+  const openCanvasBtn = el('open-canvas-btn');
+  if (openCanvasBtn) {
+    openCanvasBtn.classList.toggle('active', target === 'canvas');
+    openCanvasBtn.setAttribute('aria-pressed', String(target === 'canvas'));
   }
 
   if (target === 'settings') {
@@ -993,6 +1003,10 @@ function switchView(target, settingsSection = null) {
     void refreshSkills().then(() => { if (currentView === 'roles') renderRolesView(); });
   }
   if (target === 'team') renderTeamMatrix();
+  if (target === 'canvas') {
+    const canvasCtrl = ensureConversationCanvas();
+    if (canvasCtrl) canvasCtrl.open(canvasFocusConvId || active);
+  }
   if (target === 'workspace') {
     restoreWorkspaceScroll(active);
     renderChatAnchors(currentDraft());
@@ -1008,8 +1022,21 @@ function switchView(target, settingsSection = null) {
 }
 
 for (const btn of document.querySelectorAll('.side-link-btn')) {
-  btn.onclick = () => switchView(currentView === btn.dataset.view ? 'workspace' : btn.dataset.view);
+  btn.onclick = () => {
+    if (btn.dataset.view === 'canvas' && currentView !== 'canvas') {
+      canvasFocusConvId = active;
+    }
+    switchView(currentView === btn.dataset.view ? 'workspace' : btn.dataset.view);
+  };
 }
+el('open-canvas-btn')?.addEventListener('click', () => {
+  if (currentView === 'canvas') {
+    switchView('workspace');
+  } else {
+    canvasFocusConvId = active;
+    switchView('canvas');
+  }
+});
 el('open-settings').onclick = () => switchView(currentView === 'settings' ? 'workspace' : 'settings');
 el('settings-back').onclick = () => switchView('workspace');
 el('roles-back').onclick = () => switchView('workspace');
@@ -6001,8 +6028,11 @@ async function handleForkFromMessage(draft, msg) {
       title: forked.title,
       manualTitle: Boolean(forked.title),
       body: forked.body || forked.title || '',
+      projectRoot: forked.projectRoot ?? draft.projectRoot ?? null,
       messages: forked.messages || [],
       mentions: [],
+      parentConversationId: forked.parentConversationId ?? draft.id,
+      forkFromMessageId: forked.forkFromMessageId ?? msg.id,
       forkedFrom: forked.forkedFrom,
       created: new Date().toISOString(),
       orderTs: Date.now(),
@@ -6014,6 +6044,353 @@ async function handleForkFromMessage(draft, msg) {
     draft.error = `分叉失败：${err?.message || '未知错误'}`;
     displayDrafts({ skipAnimation: true });
   }
+}
+
+function jumpToConversationMessage(conversationId, messageId = null) {
+  const target = drafts.find(d => d.id === conversationId);
+  if (!target) return;
+  canvasFocusConvId = conversationId;
+  if (active !== target.id) {
+    openDraft(target);
+  }
+  switchView('workspace');
+  if (!messageId) return;
+
+  requestAnimationFrame(() => {
+    const scroller = el('timeline-scroll');
+    const turnsWrap = el('conversation-turns');
+    if (!scroller || !turnsWrap) return;
+    const msgEl = turnsWrap.querySelector(`[data-message-id="${CSS.escape(messageId)}"]`);
+    if (!msgEl) return;
+    const scrollerRect = scroller.getBoundingClientRect();
+    const targetRect = msgEl.getBoundingClientRect();
+    const targetTop = Math.max(0, scroller.scrollTop + (targetRect.top - scrollerRect.top) - 18);
+    if (chatAnchorFlashTimer) {
+      clearTimeout(chatAnchorFlashTimer);
+      chatAnchorFlashTimer = null;
+    }
+    if (chatAnchorFlashedEl) {
+      chatAnchorFlashedEl.classList.remove('anchor-jump-highlight');
+      chatAnchorFlashedEl = null;
+    }
+    void msgEl.offsetWidth;
+    msgEl.classList.add('anchor-jump-highlight');
+    chatAnchorFlashedEl = msgEl;
+    chatAnchorFlashTimer = setTimeout(() => {
+      msgEl.classList.remove('anchor-jump-highlight');
+      if (chatAnchorFlashedEl === msgEl) chatAnchorFlashedEl = null;
+      chatAnchorFlashTimer = null;
+    }, 900);
+    scroller.scrollTo({ top: targetTop, behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
+    scheduleChatAnchorActiveSync();
+  });
+}
+
+async function forkFromCanvasNode({ conversationId, messageId = null, title = null, promptText = '', openInWorkspace = false } = {}) {
+  const srcDraft = drafts.find(d => d.id === conversationId);
+  if (!srcDraft) return null;
+  try {
+    const cleanTitle = typeof title === 'string' && title.trim() ? title.trim() : null;
+    const forked = await window.desktop.forkConversation(conversationId, messageId || null, cleanTitle);
+    const newDraftObj = {
+      id: forked.id,
+      title: forked.title,
+      manualTitle: Boolean(forked.title),
+      body: forked.body || forked.title || '',
+      projectRoot: forked.projectRoot ?? srcDraft.projectRoot ?? null,
+      messages: forked.messages || [],
+      mentions: [],
+      parentConversationId: forked.parentConversationId ?? conversationId,
+      forkFromMessageId: forked.forkFromMessageId ?? messageId ?? null,
+      forkedFrom: forked.forkedFrom,
+      created: forked.created || new Date().toISOString(),
+      orderTs: Date.now(),
+    };
+    drafts.unshift(newDraftObj);
+    canvasFocusConvId = newDraftObj.id;
+
+    if (openInWorkspace) {
+      openDraft(newDraftObj);
+      switchView('workspace');
+      const trimmedPrompt = String(promptText || '').trim();
+      if (trimmedPrompt) {
+        if (usesFollowUpInput(newDraftObj)) newDraftObj.followUpText = trimmedPrompt;
+        else newDraftObj.body = trimmedPrompt;
+        bumpDraftVersion(newDraftObj.id);
+        el('draft').value = trimmedPrompt;
+        autoResizeTextarea();
+        persistDrafts();
+        displayDrafts({ skipAnimation: true });
+        el('assign').click();
+      } else {
+        showSaveStatus('已创建分叉对话', { duration: 1600 });
+      }
+    } else {
+      persistDrafts();
+      displayDrafts({ skipAnimation: true });
+      showSaveStatus('已在画布创建分支', { duration: 1600 });
+    }
+    return newDraftObj;
+  } catch (err) {
+    showSaveStatus(`分叉失败：${cleanIpcError(err, '未知错误')}`, { isError: true, persist: true });
+    return null;
+  }
+}
+
+async function sendMessageFromCanvas({ conversationId, text, forkFromMessageId = null, forkTitle = null } = {}) {
+  const trimmed = String(text || '').trim();
+  if (!trimmed) return { ok: false, error: '消息内容不能为空' };
+
+  let targetDraft = null;
+  if (forkFromMessageId) {
+    const fallbackTitle = (typeof forkTitle === 'string' && forkTitle.trim())
+      ? forkTitle.trim()
+      : trimmed.slice(0, 28);
+    targetDraft = await forkFromCanvasNode({
+      conversationId,
+      messageId: forkFromMessageId,
+      title: fallbackTitle,
+      openInWorkspace: false,
+    });
+    if (!targetDraft) return { ok: false, error: '创建分叉失败' };
+  } else {
+    targetDraft = (conversationId && drafts.find(d => d.id === conversationId)) || currentDraft();
+    if (!targetDraft) {
+      const targetRoot = projectInfo?.rootPath || null;
+      targetDraft = drafts.find(d => (
+        !d.body?.trim() &&
+        !d.plan?.length &&
+        !(d.messages?.length) &&
+        (!targetRoot || !d.projectRoot || d.projectRoot === targetRoot)
+      ));
+      if (!targetDraft) {
+        targetDraft = {
+          id: crypto.randomUUID(),
+          body: '',
+          mentions: [],
+          messages: [],
+          projectRoot: targetRoot,
+          created: new Date().toISOString(),
+          orderTs: Date.now(),
+        };
+        drafts.unshift(targetDraft);
+      }
+    }
+  }
+
+  canvasFocusConvId = targetDraft.id;
+  if (active !== targetDraft.id) {
+    openDraft(targetDraft);
+  }
+
+  const runId = targetDraft.runId || targetDraft.plan?.[0]?.runId || null;
+  const extraDirectives = {
+    goalMode: false,
+    acpCommand: null,
+    skillIds: [],
+    attachments: [],
+    fileReferences: [],
+    runtimeMode: getEffectiveRuntimeMode(targetDraft),
+    interactionMode: getEffectiveInteractionMode(targetDraft),
+  };
+
+  if (isDuoModeValue(executionMode)) {
+    const activeRunWf = activeRunDetail?.runId === runId ? activeRunDetail?.workflowSession : null;
+    const isActiveDuoFollowUp = Boolean(
+      runId &&
+      isDuoModeValue(activeRunWf?.mode) &&
+      !['completed', 'aborted', 'stopped'].includes(activeRunWf.phase),
+    );
+    if (!isActiveDuoFollowUp) {
+      const validation = validateDuoSelection();
+      if (!validation.ok) {
+        targetDraft.error = validation.reason;
+        displayDrafts({ skipAnimation: true });
+        return { ok: false, error: validation.reason };
+      }
+      extraDirectives.duoConfig = validation.config;
+    }
+  }
+
+  if (isConversationBusy(targetDraft)) {
+    try {
+      const res = await window.desktop.enqueueMessage({
+        conversationId: targetDraft.id,
+        content: trimmed,
+        mentions: [],
+        directives: extraDirectives,
+        executionMode,
+        team: team().map(a => a.id),
+      });
+      if (!res || res.ok === false) {
+        throw new Error(res?.message || res?.reason || '后端未确认入队');
+      }
+      if (res.queue) targetDraft.queue = res.queue;
+      if (res.execution) targetDraft.execution = res.execution;
+      delete targetDraft.error;
+      persistDrafts();
+      displayDrafts({ skipAnimation: true });
+      const pos = res.item?.position || res.queue?.items?.length || 1;
+      showSaveStatus(`已加入队列 · 第 ${pos} 条`, { duration: 2200, priority: 'receipt', convId: targetDraft.id });
+      return { ok: true, queued: true, conversationId: targetDraft.id };
+    } catch (err) {
+      const reason = cleanIpcError(err);
+      targetDraft.error = `加入队列失败：${reason}`;
+      displayDrafts({ skipAnimation: true });
+      return { ok: false, error: reason };
+    }
+  }
+
+  await ensureComposerModelPersisted();
+
+  const useFollowUp = Boolean(runId && !['CANCELLED', 'CANCELLING'].includes(targetDraft.runStatus));
+  if (!useFollowUp) {
+    if (!targetDraft.body?.trim()) targetDraft.body = trimmed;
+    if (!targetDraft.created) targetDraft.created = new Date().toISOString();
+    if (!Number.isFinite(targetDraft.orderTs) || !targetDraft.messages?.length) {
+      targetDraft.orderTs = Date.now();
+    }
+    hydratedConversations.add(targetDraft.id);
+  }
+
+  if (inspectedRunOverride?.conversationId === targetDraft.id) {
+    inspectedRunOverride = null;
+  }
+  replyingConversations.add(targetDraft.id);
+  replyingStartedAt.set(targetDraft.id, Date.now());
+  targetDraft.isReplying = true;
+  ensureLiveTurnState(targetDraft.id);
+  delete targetDraft.error;
+
+  const optId = `opt-${crypto.randomUUID()}`;
+  if (!Array.isArray(targetDraft.messages)) targetDraft.messages = [];
+  targetDraft.messages.push({
+    id: optId,
+    role: 'user',
+    content: trimmed,
+    mentions: [],
+    metadata: {
+      optimistic: true,
+      kind: useFollowUp ? 'followup' : 'direct_user',
+      ...(extraDirectives.runtimeMode ? { runtimeMode: extraDirectives.runtimeMode } : {}),
+      ...(extraDirectives.interactionMode ? { interactionMode: extraDirectives.interactionMode } : {}),
+    },
+    created: new Date().toISOString(),
+  });
+  displayTeam();
+  displayDrafts({ skipAnimation: true });
+
+  void (async () => {
+    try {
+      if (useFollowUp) {
+        const res = await window.desktop.sendFollowUp(
+          runId,
+          trimmed,
+          team().map(a => a.id),
+          [],
+          executionMode,
+          extraDirectives,
+        );
+        if (res?.run) {
+          if (inspectedRunOverride?.conversationId === targetDraft.id) inspectedRunOverride = null;
+          targetDraft.plan = res.run.tasks;
+          targetDraft.messages = res.run.messages;
+          targetDraft.approvals = res.run.approvals || [];
+          targetDraft.runStatus = res.run.status || null;
+          if (res.run.queue) targetDraft.queue = res.run.queue;
+          if (Array.isArray(res.run.steers)) targetDraft.steers = mergeSteersById(targetDraft.steers, res.run.steers);
+          if (res.run.execution) targetDraft.execution = res.run.execution;
+          seedKnownMessageKeys(targetDraft);
+        }
+      } else {
+        const res = await window.desktop.allocate(
+          trimmed,
+          team().map(a => a.id),
+          crypto.randomUUID(),
+          targetDraft.id,
+          [],
+          executionMode,
+          extraDirectives,
+        );
+        if (res?.mode === 'direct') {
+          targetDraft.messages = res.messages || targetDraft.messages || [];
+          seedKnownMessageKeys(targetDraft);
+        } else if (res?.cancelled) {
+          targetDraft.plan = res.tasks || [];
+          if (res.runId) targetDraft.runId = res.runId;
+          if (Array.isArray(res.messages)) {
+            targetDraft.messages = res.messages;
+            seedKnownMessageKeys(targetDraft);
+          }
+        } else {
+          const plan = Array.isArray(res) ? res : (res?.tasks || []);
+          targetDraft.plan = plan;
+          targetDraft.runId = res?.runId || plan[0]?.runId || null;
+          if (res?.messages) {
+            targetDraft.messages = res.messages;
+            seedKnownMessageKeys(targetDraft);
+          }
+        }
+      }
+    } catch (error) {
+      if (Array.isArray(targetDraft.messages)) {
+        targetDraft.messages = targetDraft.messages.filter(m => m.id !== optId && !m.metadata?.optimistic);
+      }
+      const msg = String(error?.message || '');
+      if (msg.includes('MENTION_AGENT_UNAVAILABLE') || msg.includes('禁止静默替换')) {
+        targetDraft.error = msg.replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '');
+      } else if (/SUPERVISOR_(MODEL|KEY)_REQUIRED/.test(msg)) {
+        targetDraft.error = '请先在「⚙ 设置 → 模型与提供方」中配置模型 ID 与 API Key。';
+      } else {
+        const prefix = useFollowUp ? '指令失败：' : '规划失败：';
+        targetDraft.error = `${prefix}${msg.replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '')}`;
+      }
+    } finally {
+      replyingConversations.delete(targetDraft.id);
+      replyingStartedAt.delete(targetDraft.id);
+      liveTurnByConv.delete(targetDraft.id);
+      targetDraft.isReplying = false;
+      if (!useFollowUp && !targetDraft.runId) {
+        await refreshQueueState(targetDraft.id);
+      }
+      persistDrafts();
+      displayTeam();
+      displayDrafts({ skipAnimation: currentView !== 'workspace', scrollToBottom: currentView === 'workspace' && active === targetDraft.id });
+      await refreshActiveRun();
+    }
+  })();
+
+  return {
+    ok: true,
+    conversationId: targetDraft.id,
+    optimisticMessageId: optId,
+    liveNodeId: `live:${targetDraft.id}`,
+  };
+}
+
+function ensureConversationCanvas() {
+  if (!conversationCanvas && typeof window.OrcaConversationCanvas?.createConversationCanvas === 'function') {
+    conversationCanvas = window.OrcaConversationCanvas.createConversationCanvas({
+      getConversations: () => drafts,
+      getActiveConversationId: () => active,
+      getReplyingIds: () => replyingConversations,
+      getLiveTurns: () => liveTurnByConv,
+      isConversationBusy: convId => isConversationBusy(drafts.find(d => d.id === convId)),
+      onOpenNodeInChat: jumpToConversationMessage,
+      onForkNode: forkFromCanvasNode,
+      onSendMessage: sendMessageFromCanvas,
+      onStopConversation: stopConversationById,
+      onDeleteBranch: (convId, anchorBtn) => {
+        const targetDraft = drafts.find(d => d.id === convId);
+        if (targetDraft) void deleteConversationFromSidebar(targetDraft, anchorBtn);
+        return false;
+      },
+      onCloseCanvas: () => switchView('workspace'),
+      onCopyText: copyToClipboard,
+      prefersReducedMotion,
+    });
+  }
+  return conversationCanvas;
 }
 
 function hideChatAnchors() {
@@ -9834,15 +10211,16 @@ el('btn-steer')?.addEventListener('click', async () => {
   }
 });
 
-el('btn-stop-turn')?.addEventListener('click', async () => {
-  const draft = currentDraft();
-  if (!draft) return;
+async function stopConversationById(convId) {
+  const draft = drafts.find(d => d.id === convId);
+  if (!draft) return false;
   const stopBtn = el('btn-stop-turn');
-  if (stopBtn) stopBtn.disabled = true;
+  if (stopBtn && active === draft.id) stopBtn.disabled = true;
   try {
     const res = await window.desktop.stopConversation(draft.id);
     replyingConversations.delete(draft.id);
     replyingStartedAt.delete(draft.id);
+    liveTurnByConv.delete(draft.id);
     draft.isReplying = false;
     if (res?.queue) draft.queue = res.queue;
     if (Array.isArray(res?.steers)) draft.steers = mergeSteersById(draft.steers, res.steers);
@@ -9851,13 +10229,20 @@ el('btn-stop-turn')?.addEventListener('click', async () => {
       draft.queue?.items?.length ? '已停止当前任务，队列已保留' : '已停止当前任务',
       { duration: 1800 },
     );
+    return true;
   } catch (err) {
     draft.error = `停止失败：${cleanIpcError(err)}`;
+    return false;
   } finally {
     persistDrafts();
     displayDrafts({ skipAnimation: true });
     await refreshActiveRun();
   }
+}
+
+el('btn-stop-turn')?.addEventListener('click', () => {
+  const draft = currentDraft();
+  if (draft) void stopConversationById(draft.id);
 });
 
 el('btn-resume-queue')?.addEventListener('click', async () => {
@@ -10291,6 +10676,39 @@ try {
 let persistDraftsTimer = null;
 let persistDraftsPendingShowHint = false;
 
+/** Strip SQLite-backed conversation blobs before saving drafts metadata to localStorage. */
+function toPersistableDraftSnapshot(d) {
+  if (!d || typeof d.id !== 'string') return null;
+  const snap = {
+    id: d.id,
+    body: typeof d.body === 'string' ? d.body : '',
+    isReplying: false,
+    execution: null,
+  };
+  if (typeof d.title === 'string' && d.title) snap.title = d.title;
+  if (d.manualTitle) snap.manualTitle = true;
+  if (typeof d.followUpText === 'string' && d.followUpText) snap.followUpText = d.followUpText;
+  if (Array.isArray(d.mentions) && d.mentions.length) snap.mentions = d.mentions;
+  if (Array.isArray(d.followUpMentions) && d.followUpMentions.length) snap.followUpMentions = d.followUpMentions;
+  if (d.projectRoot !== undefined) snap.projectRoot = d.projectRoot;
+  if (d.runId !== undefined) snap.runId = d.runId;
+  if (d.runStatus !== undefined) snap.runStatus = d.runStatus;
+  if (d.goalMode) snap.goalMode = true;
+  if (d.acpCommand !== undefined) snap.acpCommand = d.acpCommand;
+  if (Array.isArray(d.attachedSkills) && d.attachedSkills.length) snap.attachedSkills = d.attachedSkills;
+  if (d.runtimeMode !== undefined) snap.runtimeMode = d.runtimeMode;
+  if (d.interactionMode !== undefined) snap.interactionMode = d.interactionMode;
+  if (d.parentConversationId !== undefined) snap.parentConversationId = d.parentConversationId;
+  if (d.forkFromMessageId !== undefined) snap.forkFromMessageId = d.forkFromMessageId;
+  if (d.forkedFrom !== undefined) snap.forkedFrom = d.forkedFrom;
+  if (d.workId !== undefined) snap.workId = d.workId;
+  if (d.workflowMode !== undefined) snap.workflowMode = d.workflowMode;
+  if (d.created !== undefined) snap.created = d.created;
+  if (Number.isFinite(d.orderTs)) snap.orderTs = d.orderTs;
+  if (typeof d.error === 'string' && d.error) snap.error = d.error;
+  return snap;
+}
+
 function persistDrafts({ showHint = false } = {}) {
   if (persistDraftsTimer) {
     clearTimeout(persistDraftsTimer);
@@ -10298,7 +10716,7 @@ function persistDrafts({ showHint = false } = {}) {
   }
   persistDraftsPendingShowHint = false;
   try {
-    const snapshot = drafts.map(d => ({ ...d, isReplying: false, execution: null }));
+    const snapshot = drafts.map(toPersistableDraftSnapshot).filter(Boolean);
     localStorage.setItem(draftsKey, JSON.stringify({ drafts: snapshot, active }));
     if (showHint) {
       showSaveStatus('已保存', { isError: false, persist: false, duration: 1400, priority: 'low', convId: active });
@@ -10809,7 +11227,17 @@ async function deleteConversationFromSidebar(draft, anchorBtn = null) {
           resolvedApprovalsByRun.delete(oldRunId);
         }
 
+        for (const item of drafts) {
+          if (item.parentConversationId === draft.id) {
+            item.parentConversationId = null;
+            item.forkFromMessageId = null;
+            if (item.forkedFrom?.conversationId === draft.id) item.forkedFrom = null;
+          }
+        }
         drafts = drafts.filter(d => d.id !== draft.id);
+        if (canvasFocusConvId === draft.id) {
+          canvasFocusConvId = active !== draft.id ? active : (drafts[0]?.id || null);
+        }
         if (active === draft.id) {
           if (drafts.length) openDraft(drafts[0]);
           else newDraft();
@@ -11013,9 +11441,39 @@ function renderThreadMenu(draft, anchorBtn, { focusFirst = false } = {}) {
     startThreadRename(draft);
   };
 
+  const canvasItem = document.createElement('button');
+  canvasItem.type = 'button';
+  canvasItem.className = 'thread-menu-item';
+  canvasItem.dataset.menuAction = 'canvas';
+  canvasItem.setAttribute('role', 'menuitem');
+  const svgNs = 'http://www.w3.org/2000/svg';
+  const branchSvg = document.createElementNS(svgNs, 'svg');
+  branchSvg.setAttribute('class', 'ico');
+  branchSvg.setAttribute('viewBox', '0 0 16 16');
+  branchSvg.setAttribute('aria-hidden', 'true');
+  for (const [cx, cy] of [['3.5', '8'], ['12.5', '4.2'], ['12.5', '11.8']]) {
+    const circle = document.createElementNS(svgNs, 'circle');
+    circle.setAttribute('cx', cx);
+    circle.setAttribute('cy', cy);
+    circle.setAttribute('r', '1.6');
+    branchSvg.append(circle);
+  }
+  const branchPath = document.createElementNS(svgNs, 'path');
+  branchPath.setAttribute('d', 'M5.1 8H8a2 2 0 0 0 2-2V4.2h.9M5.1 8H8a2 2 0 0 1 2 2v1.8h.9');
+  branchSvg.append(branchPath);
+  const canvasLabel = document.createElement('span');
+  canvasLabel.textContent = '查看分支图谱';
+  canvasItem.append(branchSvg, canvasLabel);
+  canvasItem.onclick = e => {
+    e.stopPropagation();
+    closeThreadMenu({ restoreFocus: false });
+    canvasFocusConvId = draft.id;
+    switchView('canvas');
+  };
+
   const pluginCommands = getThreadMenuPluginCommands();
-  const menuNodes = [renameItem];
-  const focusableItems = [renameItem];
+  const menuNodes = [renameItem, canvasItem];
+  const focusableItems = [renameItem, canvasItem];
 
   if (pluginCommands.length > 0) {
     const sep = document.createElement('div');
@@ -12237,6 +12695,9 @@ function displayDrafts(opts = {}) {
   displayPlan(current, opts);
   el('title').textContent = draftDisplayTitle(current);
   renderSidebarThreads();
+  if (currentView === 'canvas' && conversationCanvas) {
+    conversationCanvas.refresh({ preserveViewport: true });
+  }
 }
 
 el('search-threads').oninput = () => displayDrafts({ skipAnimation: true });
@@ -12621,6 +13082,29 @@ function scheduleLiveTurnRender() {
   }
 }
 
+function scheduleCanvasLiveStreamUpdate(conversationId) {
+  if (!conversationId) return;
+  pendingCanvasStreamConvs.add(conversationId);
+  if (canvasLiveRenderTimer) return;
+  const flush = () => {
+    canvasLiveRenderTimer = null;
+    if (currentView !== 'canvas' || !conversationCanvas) {
+      pendingCanvasStreamConvs.clear();
+      return;
+    }
+    const ids = [...pendingCanvasStreamConvs];
+    pendingCanvasStreamConvs.clear();
+    for (const cid of ids) {
+      conversationCanvas.updateLiveStream(cid, liveTurnByConv.get(cid) || null);
+    }
+  };
+  if (typeof requestAnimationFrame === 'function') {
+    canvasLiveRenderTimer = requestAnimationFrame(flush);
+  } else {
+    canvasLiveRenderTimer = setTimeout(flush, 16);
+  }
+}
+
 function ensureLiveTurnDomSkeleton(box) {
   if (box._liveInit) return box;
   box._liveInit = true;
@@ -12919,6 +13403,9 @@ function applyHistoryRecords(records = []) {
     if (record.delivery !== undefined) draft.delivery = record.delivery;
     if (record.workId !== undefined) draft.workId = record.workId;
     if (record.workflowMode !== undefined) draft.workflowMode = record.workflowMode;
+    if (record.parentConversationId !== undefined) draft.parentConversationId = record.parentConversationId;
+    if (record.forkFromMessageId !== undefined) draft.forkFromMessageId = record.forkFromMessageId;
+    if (record.forkedFrom !== undefined) draft.forkedFrom = record.forkedFrom;
     if (record.created && !draft.created) draft.created = record.created;
     if (!Number.isFinite(draft.orderTs)) {
       const ts = Date.parse(record.created || record.messages?.[0]?.created || '');
@@ -12926,6 +13413,9 @@ function applyHistoryRecords(records = []) {
     }
     if (record.state === 'INTERRUPTED') draft.error = '上次规划因应用中断未完成，请核查后重新提交。';
     seedKnownMessageKeys(draft);
+  }
+  if (currentView === 'canvas' && conversationCanvas) {
+    conversationCanvas.refresh({ preserveViewport: true });
   }
 }
 
@@ -13114,6 +13604,9 @@ async function flushPendingRunSyncs() {
     }
 
     renderSidebarThreads();
+    if (currentView === 'canvas' && conversationCanvas) {
+      conversationCanvas.refresh({ preserveViewport: true });
+    }
     persistDrafts();
   } catch {}
 }
@@ -13142,6 +13635,9 @@ window.desktop.onRuntimeEvent(evt => {
       pendingHistorySync = true;
       scheduleRunSyncBatch();
     }
+    if (currentView === 'canvas' && conversationCanvas) {
+      conversationCanvas.refresh({ preserveViewport: true });
+    }
     scheduleSidebarRender();
     return;
   }
@@ -13169,6 +13665,9 @@ window.desktop.onRuntimeEvent(evt => {
         displayPlan(targetDraft, { skipAnimation: true });
       }
     }
+    if (currentView === 'canvas' && conversationCanvas) {
+      conversationCanvas.refresh({ preserveViewport: true });
+    }
     scheduleSidebarRender();
     return;
   }
@@ -13177,6 +13676,9 @@ window.desktop.onRuntimeEvent(evt => {
     applyLiveStreamEvent(evt);
     if (currentDraft()?.id === evt.conversationId) {
       scheduleLiveTurnRender();
+    }
+    if (currentView === 'canvas' && conversationCanvas) {
+      scheduleCanvasLiveStreamUpdate(evt.conversationId);
     }
     return;
   }
@@ -13279,6 +13781,9 @@ window.desktop.onRuntimeEvent(evt => {
     } else if (evt.replying) {
       pendingHistorySync = true;
       scheduleRunSyncBatch();
+    }
+    if (currentView === 'canvas' && conversationCanvas) {
+      conversationCanvas.refresh({ preserveViewport: true });
     }
     scheduleSidebarRender();
     return;

@@ -47,6 +47,38 @@ test('TaskStore.rollbackMessages & forkConversation support inclusive rollback, 
 
     // Forked conversation is still completely independent
     assert.equal(store.listMessages(forked.id).length, 2);
+    assert.equal(forked.parentConversationId, convId);
+    assert.equal(forked.forkFromMessageId, m2.id);
+    assert.equal(forked.messages[1].metadata.originMessageId, m2.id);
+
+    // 4. Lineage persists across reopen in history() and child detaches cleanly if parent is deleted
+    const forkedChild = store.forkConversation(forked.id, forked.messages[1].id, '孙分支');
+    assert.equal(forkedChild.parentConversationId, forked.id);
+    assert.equal(forkedChild.messages[1].metadata.originMessageId, m2.id, 'multi-hop keeps original ancestor message id');
+    store.db.close();
+
+    const reopened = new TaskStore(path.join(dir, 'tasks.sqlite'));
+    const hist = reopened.history();
+    const recForked = hist.find(h => h.id === forked.id);
+    const recGrand = hist.find(h => h.id === forkedChild.id);
+    assert.equal(recForked.parentConversationId, convId);
+    assert.equal(recForked.forkFromMessageId, m2.id);
+    assert.equal(recGrand.parentConversationId, forked.id);
+
+    // Simulate legacy DB row missing parent_conversation_id -> backfill on boot from metadata.forkedFrom
+    reopened.db.prepare('UPDATE sa_conversations SET parent_conversation_id=NULL, fork_from_message_id=NULL WHERE id=?').run(forked.id);
+    reopened.db.close();
+    const migrated = new TaskStore(path.join(dir, 'tasks.sqlite'));
+    const recBackfilled = migrated.history().find(h => h.id === forked.id);
+    assert.equal(recBackfilled.parentConversationId, convId);
+    assert.equal(recBackfilled.forkFromMessageId, m2.id);
+
+    // Deleting parent conversation promotes surviving child to independent root cleanly
+    migrated.deleteConversation(convId);
+    const recDetached = migrated.history().find(h => h.id === forked.id);
+    assert.equal(recDetached.parentConversationId, null);
+    assert.equal(recDetached.forkFromMessageId, null);
+    migrated.db.close();
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
