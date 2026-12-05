@@ -18,14 +18,19 @@
     return svg;
   }
 
+  const MAX_INITIAL_DIFF_ROWS = 400;
+
   function createGitWorkbench({
     el,
     desktop,
     copyToClipboard,
     renderHighlightedLines,
     onAfterWorkspaceMutate,
+    onFixCiInComposer,
   }) {
     let lastData = null;
+    let lastPrData = null;
+    let prLoading = false;
     let selectedFile = null; // { path, scope }
     let lastDiffTitle = '';
     let lastDiffText = '';
@@ -342,28 +347,101 @@
         return;
       }
 
-      const frag = document.createDocumentFragment();
+      const fileBuckets = [];
+      let totalRows = 0;
       for (const file of parsedFiles) {
         const fileName = file.newName && file.newName !== '/dev/null'
           ? file.newName
           : (file.oldName || lastDiffTitle);
-        if (parsedFiles.length > 1) {
-          const banner = document.createElement('div');
+        const banner = parsedFiles.length > 1 ? document.createElement('div') : null;
+        if (banner) {
           banner.className = 'diff-file-banner';
           banner.textContent = fileName;
-          frag.append(banner);
         }
         const table = document.createElement('table');
         table.className = `diff-table ${diffMode === 'split' ? 'is-split' : 'is-unified'}`;
         const tbody = document.createElement('tbody');
+        table.append(tbody);
+
+        const rows = [];
         for (const block of file.blocks) {
           const blockRows = diffMode === 'split'
             ? buildSplitBlockRows(block, fileName)
             : buildUnifiedBlockRows(block, fileName);
-          for (const row of blockRows) tbody.append(row);
+          for (const row of blockRows) rows.push(row);
         }
-        table.append(tbody);
-        frag.append(table);
+        totalRows += rows.length;
+        fileBuckets.push({ banner, table, tbody, rows, cursor: 0, mounted: false });
+      }
+
+      const frag = document.createDocumentFragment();
+      let renderedCount = 0;
+
+      const appendChunk = (targetEl, limit) => {
+        let added = 0;
+        for (const bucket of fileBuckets) {
+          if (added >= limit) break;
+          if (bucket.cursor >= bucket.rows.length) continue;
+          if (!bucket.mounted) {
+            if (bucket.banner) targetEl.append(bucket.banner);
+            targetEl.append(bucket.table);
+            bucket.mounted = true;
+          }
+          const sliceEnd = Math.min(bucket.rows.length, bucket.cursor + (limit - added));
+          for (let i = bucket.cursor; i < sliceEnd; i++) {
+            bucket.tbody.append(bucket.rows[i]);
+          }
+          const delta = sliceEnd - bucket.cursor;
+          bucket.cursor = sliceEnd;
+          added += delta;
+          renderedCount += delta;
+        }
+      };
+
+      appendChunk(frag, MAX_INITIAL_DIFF_ROWS);
+
+      let expandBar = null;
+      if (totalRows > renderedCount) {
+        expandBar = document.createElement('div');
+        expandBar.className = 'diff-expand-more';
+        const info = document.createElement('span');
+        const nextBtn = document.createElement('button');
+        nextBtn.type = 'button';
+        nextBtn.className = 'text-btn';
+        const allBtn = document.createElement('button');
+        allBtn.type = 'button';
+        allBtn.className = 'text-btn accent';
+        allBtn.textContent = '全部展开';
+
+        const syncExpandBar = () => {
+          const remaining = totalRows - renderedCount;
+          if (remaining <= 0) {
+            expandBar.remove();
+            return;
+          }
+          info.textContent = `已渲染 ${renderedCount} / ${totalRows} 行（渐进加载以保持流畅）`;
+          nextBtn.textContent = `再展开 ${Math.min(MAX_INITIAL_DIFF_ROWS, remaining)} 行`;
+        };
+
+        nextBtn.onclick = () => {
+          const tempFrag = document.createDocumentFragment();
+          appendChunk(tempFrag, MAX_INITIAL_DIFF_ROWS);
+          bodyEl.insertBefore(tempFrag, expandBar);
+          syncExpandBar();
+        };
+        allBtn.onclick = () => {
+          const tempFrag = document.createDocumentFragment();
+          appendChunk(tempFrag, totalRows - renderedCount);
+          bodyEl.insertBefore(tempFrag, expandBar);
+          syncExpandBar();
+        };
+
+        const btnRow = document.createElement('div');
+        btnRow.className = 'btn-row';
+        btnRow.append(nextBtn, allBtn);
+        expandBar.append(info, btnRow);
+        syncExpandBar();
+        frag.append(expandBar);
       }
 
       bodyEl.replaceChildren(frag);
@@ -825,6 +903,286 @@
       }
     }
 
+    function renderPrBox(prData, gitData) {
+      const box = el('git-pr-box');
+      const body = el('git-pr-body');
+      const refreshBtn = el('git-pr-refresh-btn');
+      if (!box || !body) return;
+
+      const isGit = Boolean(gitData?.isGit);
+      box.classList.toggle('hidden', !isGit);
+      if (!isGit) {
+        body.replaceChildren();
+        return;
+      }
+
+      if (refreshBtn) refreshBtn.disabled = prLoading;
+
+      const nodes = [];
+      if (prLoading && !prData) {
+        const loadingNote = document.createElement('div');
+        loadingNote.className = 'pr-muted-note';
+        loadingNote.textContent = '正在检测分支 PR 与 CI 状态…';
+        nodes.push(loadingNote);
+        body.replaceChildren(...nodes);
+        return;
+      }
+
+      const data = prData || {
+        isGit: true,
+        branch: gitData?.branch,
+        baseBranch: 'main',
+        hasRemote: Boolean(gitData?.hasRemote),
+        commitsAheadOfBase: 0,
+        hasGh: false,
+        pr: null,
+        compareUrl: null,
+        error: null,
+      };
+
+      if (data.error) {
+        const errNote = document.createElement('div');
+        errNote.className = 'pr-muted-note is-warn';
+        errNote.textContent = data.error;
+        nodes.push(errNote);
+      }
+
+      if (data.pr) {
+        const pr = data.pr;
+        const topRow = document.createElement('div');
+        topRow.className = 'pr-card-top';
+
+        const statePill = document.createElement('span');
+        const stLower = String(pr.state || 'OPEN').toLowerCase();
+        statePill.className = `pr-state-pill ${pr.isDraft ? 'is-draft' : (stLower === 'merged' ? 'is-merged' : (stLower === 'closed' ? 'is-closed' : 'is-open'))}`;
+        statePill.textContent = pr.isDraft ? '草稿 PR' : (pr.state || 'OPEN');
+
+        const titleEl = document.createElement('strong');
+        titleEl.className = 'pr-card-title';
+        titleEl.textContent = `#${pr.number} ${pr.title}`;
+        topRow.append(statePill, titleEl);
+        nodes.push(topRow);
+
+        const branchLine = document.createElement('div');
+        branchLine.className = 'pr-branch-meta';
+        branchLine.textContent = `${pr.baseRefName || data.baseBranch} ← ${pr.headRefName || data.branch}`;
+        if (pr.reviewDecision) {
+          const revMap = { APPROVED: '已批准', CHANGES_REQUESTED: '需修改', REVIEW_REQUIRED: '待评审' };
+          const revBadge = document.createElement('span');
+          revBadge.className = 'pr-review-pill';
+          revBadge.textContent = revMap[pr.reviewDecision] || pr.reviewDecision;
+          branchLine.append(revBadge);
+        }
+        nodes.push(branchLine);
+
+        const summaryRow = document.createElement('div');
+        summaryRow.className = 'pr-checks-summary';
+        const totalChecks = (pr.checks || []).length;
+        if (totalChecks === 0) {
+          const emptyChk = document.createElement('span');
+          emptyChk.className = 'pr-muted-note';
+          emptyChk.textContent = '暂无远端 CI 检查记录';
+          summaryRow.append(emptyChk);
+        } else {
+          if (pr.passingChecksCount > 0) {
+            const p = document.createElement('span');
+            p.className = 'pr-check-pill is-pass';
+            p.textContent = `✓ ${pr.passingChecksCount} 通过`;
+            summaryRow.append(p);
+          }
+          if (pr.failedChecksCount > 0) {
+            const f = document.createElement('span');
+            f.className = 'pr-check-pill is-fail';
+            f.textContent = `✕ ${pr.failedChecksCount} 失败`;
+            summaryRow.append(f);
+          }
+          if (pr.pendingChecksCount > 0) {
+            const pend = document.createElement('span');
+            pend.className = 'pr-check-pill is-pending';
+            pend.textContent = `⏳ ${pr.pendingChecksCount} 进行中`;
+            summaryRow.append(pend);
+          }
+        }
+        nodes.push(summaryRow);
+
+        if (totalChecks > 0) {
+          const list = document.createElement('div');
+          list.className = 'pr-check-list';
+          for (const chk of pr.checks.slice(0, 8)) {
+            const row = document.createElement('div');
+            row.className = 'pr-check-row';
+            const badge = document.createElement('span');
+            const cls = chk.state === 'PASS' ? 'is-pass' : (chk.state === 'FAIL' ? 'is-fail' : 'is-pending');
+            badge.className = `pr-check-badge ${cls}`;
+            badge.textContent = chk.state === 'PASS' ? '通过' : (chk.state === 'FAIL' ? '失败' : '运行中');
+            const nameEl = document.createElement('span');
+            nameEl.className = 'pr-check-name';
+            nameEl.textContent = chk.workflow ? `${chk.workflow} / ${chk.name}` : chk.name;
+            row.append(badge, nameEl);
+            if (chk.link && typeof desktop.openExternalUrl === 'function') {
+              const linkBtn = document.createElement('button');
+              linkBtn.type = 'button';
+              linkBtn.className = 'text-btn';
+              linkBtn.textContent = '日志';
+              linkBtn.onclick = () => void desktop.openExternalUrl(chk.link).catch(() => {});
+              row.append(linkBtn);
+            }
+            list.append(row);
+          }
+          nodes.push(list);
+        }
+
+        const actions = document.createElement('div');
+        actions.className = 'pr-actions-row';
+        if (pr.url && typeof desktop.openExternalUrl === 'function') {
+          const openBtn = document.createElement('button');
+          openBtn.type = 'button';
+          openBtn.className = 'text-btn';
+          openBtn.textContent = '浏览器打开 PR ↗';
+          openBtn.onclick = () => void desktop.openExternalUrl(pr.url).catch(() => {});
+          actions.append(openBtn);
+        }
+        if (pr.failedChecksCount > 0 && typeof onFixCiInComposer === 'function') {
+          const fixBtn = document.createElement('button');
+          fixBtn.type = 'button';
+          fixBtn.className = 'text-btn accent';
+          fixBtn.textContent = '让主 Agent 修复失败 CI';
+          fixBtn.onclick = async () => {
+            fixBtn.disabled = true;
+            try {
+              const logsRes = await desktop.getPrFailedCiLogs?.({ prNumber: pr.number });
+              const logText = logsRes?.ok && logsRes.text ? logsRes.text : '';
+              onFixCiInComposer({ pr, logText });
+            } finally {
+              fixBtn.disabled = false;
+            }
+          };
+          actions.append(fixBtn);
+        }
+        nodes.push(actions);
+        body.replaceChildren(...nodes);
+        return;
+      }
+
+      // No PR yet for current branch
+      if (!data.hasRemote) {
+        const note = document.createElement('div');
+        note.className = 'pr-muted-note';
+        note.textContent = '当前仓库未配置 remote，添加远端后可发起 Pull Request。';
+        nodes.push(note);
+        body.replaceChildren(...nodes);
+        return;
+      }
+
+      if (!data.branch || data.branch === 'HEAD' || data.branch === data.baseBranch) {
+        const note = document.createElement('div');
+        note.className = 'pr-muted-note';
+        note.textContent = `当前处于基础分支 (${data.branch || 'HEAD'})，切换到特性分支后即可创建 PR。`;
+        nodes.push(note);
+        body.replaceChildren(...nodes);
+        return;
+      }
+
+      const info = document.createElement('div');
+      info.className = 'pr-branch-meta';
+      info.textContent = `${data.baseBranch} ← ${data.branch} · 领先 ${data.commitsAheadOfBase || 0} 个提交`;
+      nodes.push(info);
+
+      if (!data.hasGh) {
+        const hint = document.createElement('div');
+        hint.className = 'pr-muted-note';
+        hint.textContent = '未检测到 gh CLI，可直接填入标题并在浏览器发起 PR。';
+        nodes.push(hint);
+      }
+
+      const titleInput = document.createElement('input');
+      titleInput.id = 'git-pr-title-input';
+      titleInput.type = 'text';
+      titleInput.className = 'git-pr-input';
+      titleInput.placeholder = '输入 PR 标题…';
+      titleInput.value = `feat: ${data.branch}`;
+
+      const bodyInput = document.createElement('textarea');
+      bodyInput.id = 'git-pr-desc-input';
+      bodyInput.className = 'git-pr-textarea';
+      bodyInput.rows = 2;
+      bodyInput.placeholder = 'PR 说明（可选）';
+
+      const footRow = document.createElement('div');
+      footRow.className = 'pr-actions-row';
+
+      const draftLabel = document.createElement('label');
+      draftLabel.className = 'pr-draft-label';
+      const draftCheck = document.createElement('input');
+      draftCheck.id = 'git-pr-draft-check';
+      draftCheck.type = 'checkbox';
+      draftLabel.append(draftCheck, document.createTextNode(' Draft'));
+
+      const createBtn = document.createElement('button');
+      createBtn.id = 'git-pr-create-btn';
+      createBtn.type = 'button';
+      createBtn.className = 'text-btn accent';
+      createBtn.textContent = data.hasGh ? '创建 PR' : '在浏览器创建 PR ↗';
+      createBtn.onclick = async () => {
+        const title = titleInput.value.trim();
+        if (!title) {
+          setActionStatus('请先填写 PR 标题', 'err');
+          titleInput.focus();
+          return;
+        }
+        createBtn.disabled = true;
+        try {
+          const res = await desktop.createPullRequest?.({
+            title,
+            body: bodyInput.value.trim(),
+            base: data.baseBranch,
+            draft: draftCheck.checked,
+          });
+          if (res?.mode === 'compare_url' && res.url && typeof desktop.openExternalUrl === 'function') {
+            await desktop.openExternalUrl(res.url);
+            setActionStatus(res.message || '已在浏览器打开 PR 发起页', 'ok');
+          } else if (res?.ok && res.url) {
+            setActionStatus(`✓ 已创建 PR：${res.url}`, 'ok');
+            lastPrData = res.status || (await desktop.getPrStatus?.());
+            renderPrBox(lastPrData, lastData);
+          } else if (res?.error) {
+            setActionStatus(res.error, 'err');
+          }
+        } catch (err) {
+          setActionStatus(String(err?.message || '创建 PR 失败'), 'err');
+        } finally {
+          createBtn.disabled = false;
+        }
+      };
+
+      footRow.append(draftLabel, createBtn);
+      if (data.hasGh && data.compareUrl && typeof desktop.openExternalUrl === 'function') {
+        const openCompareBtn = document.createElement('button');
+        openCompareBtn.type = 'button';
+        openCompareBtn.className = 'text-btn';
+        openCompareBtn.textContent = '浏览器对比 ↗';
+        openCompareBtn.onclick = () => void desktop.openExternalUrl(data.compareUrl).catch(() => {});
+        footRow.append(openCompareBtn);
+      }
+
+      nodes.push(titleInput, bodyInput, footRow);
+      body.replaceChildren(...nodes);
+    }
+
+    async function refreshPrWorkbench() {
+      if (typeof desktop.getPrStatus !== 'function') return;
+      prLoading = true;
+      renderPrBox(lastPrData, lastData);
+      try {
+        lastPrData = await desktop.getPrStatus();
+      } catch {
+        lastPrData = null;
+      } finally {
+        prLoading = false;
+        renderPrBox(lastPrData, lastData);
+      }
+    }
+
     async function refreshProjectChanges() {
       try {
         const data = await desktop.projectChanges();
@@ -858,6 +1216,8 @@
 
         renderFilesList(data);
         syncCommitAndPushBox(data);
+        renderPrBox(lastPrData, data);
+        if (data?.isGit) void refreshPrWorkbench();
 
         if (selectedFile?.path && data?.isGit) {
           const exists = (data.files || []).some(f => f.path === selectedFile.path);
@@ -975,12 +1335,17 @@
           if (btn) btn.disabled = false;
         }
       });
+
+      el('git-pr-refresh-btn')?.addEventListener('click', () => {
+        void refreshPrWorkbench();
+      });
     }
 
     wireDomEvents();
 
     return {
       refreshProjectChanges,
+      refreshPrWorkbench,
       renderUnifiedDiff,
       openFileDiff,
       clearSelection,

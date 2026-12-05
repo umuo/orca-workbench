@@ -862,6 +862,7 @@ export async function handleUserTurnWithAcp({
   resolvedMentions = [],
   historyMessages = [],
   skillContexts = [],
+  projectMemoryPrompt = '',
   goalMode = false,
   acpCommand = null,
   projectRoot = null,
@@ -884,6 +885,9 @@ export async function handleUserTurnWithAcp({
     : '';
   const skillsHint = skillContexts.length
     ? `\n【本次启用的技能 Skills（请遵循规范，并在委派子任务 objective 中传达关键要求）】\n${skillContexts.map(s => `### Skill: ${s.name}\n${s.instructions.slice(0, 1500)}`).join('\n\n')}`
+    : '';
+  const memoryHint = typeof projectMemoryPrompt === 'string' && projectMemoryPrompt.trim()
+    ? `\n${projectMemoryPrompt.trim().slice(0, 4800)}`
     : '';
   const goalHint = goalMode
     ? '\n【/goal 持续自治目标模式】用户期望彻底达成目标：请拆解为可验证、可闭环执行的清晰子任务（含实现与验收），不要半途而废。'
@@ -908,6 +912,7 @@ export async function handleUserTurnWithAcp({
     mentionHint,
     goalHint,
     skillsHint,
+    memoryHint,
     historyText ? `近期对话：\n${historyText}` : '',
     `用户消息：\n${goal}`,
     '',
@@ -1041,6 +1046,7 @@ export async function followUpWithAcpSupervisor({
   roles = [],
   resolvedMentions = [],
   skillContexts = [],
+  projectMemoryPrompt = '',
   goalMode = false,
   projectRoot = null,
   runtimeMode = DEFAULT_RUNTIME_MODE,
@@ -1071,6 +1077,9 @@ export async function followUpWithAcpSupervisor({
   const skillsHint = skillContexts.length
     ? `\n【启用技能 Skills】\n${skillContexts.map(s => `### ${s.name}\n${s.instructions.slice(0, 1200)}`).join('\n\n')}`
     : '';
+  const memoryHint = typeof projectMemoryPrompt === 'string' && projectMemoryPrompt.trim()
+    ? `\n${projectMemoryPrompt.trim().slice(0, 3600)}`
+    : '';
   const goalHint = goalMode ? '\n【/goal 持续目标模式】请补充完整可验收的子任务以便持续自治闭环完成目标。' : '';
 
   const initialPrompt = [
@@ -1082,6 +1091,7 @@ export async function followUpWithAcpSupervisor({
     mentionHint,
     goalHint,
     skillsHint,
+    memoryHint,
     `【用户最新消息】\n${followUpText}`,
     '',
     '可选动作 JSON（任选其一）：',

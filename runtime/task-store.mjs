@@ -11,6 +11,11 @@ import {
   normalizeApprovalDecision,
 } from './permission-policy.mjs';
 import { BUILTIN_TASK_TEMPLATES, sanitizeTaskTemplate } from './task-templates.mjs';
+import {
+  composeProjectMemoryPrompt,
+  discoverProjectInstructionFiles,
+  sanitizeMemoryEntry,
+} from './project-memory.mjs';
 
 const NORMALIZE_ROOT_CACHE_TTL_MS = 10000;
 const NORMALIZE_ROOT_CACHE_MAX = 256;
@@ -496,6 +501,38 @@ export class TaskStore {
         created TEXT NOT NULL,
         updated TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS sa_project_memory (
+        id TEXT PRIMARY KEY,
+        project_root TEXT NOT NULL,
+        category TEXT NOT NULL DEFAULT 'conventions',
+        title TEXT NOT NULL,
+        content TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        pinned INTEGER NOT NULL DEFAULT 0,
+        created TEXT NOT NULL,
+        updated TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_sa_project_memory_root
+        ON sa_project_memory(project_root, enabled, pinned);
+      CREATE TABLE IF NOT EXISTS sa_scheduled_tasks (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        project_root TEXT NOT NULL,
+        cron_expr TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        role_id TEXT,
+        autopilot_mode INTEGER NOT NULL DEFAULT 1,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        last_run_at TEXT,
+        last_run_status TEXT,
+        last_run_id TEXT,
+        last_error TEXT,
+        next_run_at TEXT,
+        created TEXT NOT NULL,
+        updated TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_sa_scheduled_tasks_enabled
+        ON sa_scheduled_tasks(enabled, project_root);
     `);
   }
 
@@ -5363,6 +5400,10 @@ export class TaskStore {
     const role = task.roleSnapshot
       ?? (task.roleId ? this.getRole(task.roleId, { includeDisabled: true }) : null);
     const instructions = [];
+    if (runRow?.project_root) {
+      const memPrompt = this.getEffectiveProjectMemoryPrompt(runRow.project_root);
+      if (memPrompt) instructions.push(memPrompt);
+    }
     if (role?.instructions) instructions.push(role.instructions);
     if (Array.isArray(task.instructions)) instructions.push(...task.instructions);
 
@@ -5786,6 +5827,440 @@ export class TaskStore {
     }
     const res = this.db.prepare('DELETE FROM sa_task_templates WHERE id=?').run(id);
     return { ok: true, deleted: res.changes > 0 };
+  }
+
+  // ===== Project Rules & Persistent Memory (P1.2) =====
+  listProjectMemory(projectRoot = '') {
+    const normRoot = projectRoot ? (normalizeProjectRootPath(projectRoot) || projectRoot.trim()) : '';
+    const rows = normRoot
+      ? this.db.prepare(`
+          SELECT id, project_root, category, title, content, enabled, pinned, created, updated
+          FROM sa_project_memory
+          WHERE project_root = ? OR project_root = ''
+          ORDER BY pinned DESC, updated DESC, created DESC
+        `).all(normRoot)
+      : this.db.prepare(`
+          SELECT id, project_root, category, title, content, enabled, pinned, created, updated
+          FROM sa_project_memory
+          ORDER BY pinned DESC, updated DESC, created DESC
+        `).all();
+    return rows.map(r => ({
+      id: r.id,
+      projectRoot: r.project_root,
+      category: r.category,
+      title: r.title,
+      content: r.content,
+      enabled: Boolean(r.enabled),
+      pinned: Boolean(r.pinned),
+      created: r.created,
+      updated: r.updated,
+    }));
+  }
+
+  saveProjectMemory(raw) {
+    const clean = sanitizeMemoryEntry(raw);
+    const normRoot = clean.projectRoot
+      ? (normalizeProjectRootPath(clean.projectRoot) || clean.projectRoot)
+      : '';
+    const nowIso = new Date().toISOString();
+    const id = clean.id || `mem-${randomUUID().slice(0, 8)}`;
+    const existing = clean.id
+      ? this.db.prepare('SELECT id, created FROM sa_project_memory WHERE id=?').get(id)
+      : null;
+    const created = existing?.created || nowIso;
+
+    this.db.prepare(`
+      INSERT INTO sa_project_memory(id, project_root, category, title, content, enabled, pinned, created, updated)
+      VALUES(?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET
+        project_root = excluded.project_root,
+        category = excluded.category,
+        title = excluded.title,
+        content = excluded.content,
+        enabled = excluded.enabled,
+        pinned = excluded.pinned,
+        updated = excluded.updated
+    `).run(
+      id,
+      normRoot,
+      clean.category,
+      clean.title,
+      clean.content,
+      clean.enabled ? 1 : 0,
+      clean.pinned ? 1 : 0,
+      created,
+      nowIso,
+    );
+
+    return {
+      id,
+      projectRoot: normRoot,
+      category: clean.category,
+      title: clean.title,
+      content: clean.content,
+      enabled: clean.enabled,
+      pinned: clean.pinned,
+      created,
+      updated: nowIso,
+    };
+  }
+
+  deleteProjectMemory(memoryId) {
+    const id = String(memoryId ?? '').trim();
+    if (!id) throw new Error('无效的记忆 ID');
+    const res = this.db.prepare('DELETE FROM sa_project_memory WHERE id=?').run(id);
+    return { ok: true, deleted: res.changes > 0 };
+  }
+
+  toggleProjectMemory(memoryId, enabled) {
+    const id = String(memoryId ?? '').trim();
+    if (!id) throw new Error('无效的记忆 ID');
+    const nowIso = new Date().toISOString();
+    const res = this.db.prepare('UPDATE sa_project_memory SET enabled=?, updated=? WHERE id=?')
+      .run(enabled ? 1 : 0, nowIso, id);
+    if (!res.changes) throw new Error('记忆条目不存在');
+    return { ok: true, id, enabled: Boolean(enabled) };
+  }
+
+  getEffectiveProjectMemoryPrompt(projectRoot = '') {
+    const normRoot = projectRoot ? (normalizeProjectRootPath(projectRoot) || projectRoot.trim()) : '';
+    const entries = this.listProjectMemory(normRoot).filter(e => e.enabled);
+    const discoveredFiles = normRoot ? discoverProjectInstructionFiles(normRoot) : [];
+    return composeProjectMemoryPrompt({ entries, discoveredFiles });
+  }
+
+  // ===== Scheduled Autonomous Tasks CRUD (P1.3) =====
+  #formatScheduledTaskRow(row) {
+    if (!row) return null;
+    return {
+      id: row.id,
+      name: row.name,
+      projectRoot: row.project_root || '',
+      cronExpr: row.cron_expr,
+      prompt: row.prompt,
+      roleId: row.role_id || '',
+      autopilotMode: Boolean(row.autopilot_mode),
+      enabled: Boolean(row.enabled),
+      lastRunAt: row.last_run_at || null,
+      lastRunStatus: row.last_run_status || null,
+      lastRunId: row.last_run_id || null,
+      lastError: row.last_error || null,
+      nextRunAt: row.next_run_at || null,
+      created: row.created,
+      updated: row.updated,
+    };
+  }
+
+  listScheduledTasks({ projectRoot = undefined } = {}) {
+    if (typeof projectRoot === 'string' && projectRoot.trim()) {
+      const normRoot = normalizeProjectRootPath(projectRoot) || projectRoot.trim();
+      const rows = this.db.prepare(`
+        SELECT * FROM sa_scheduled_tasks
+        WHERE project_root = ? OR project_root = ''
+        ORDER BY updated DESC, created DESC
+      `).all(normRoot);
+      return rows.map(r => this.#formatScheduledTaskRow(r));
+    }
+    const rows = this.db.prepare(`
+      SELECT * FROM sa_scheduled_tasks
+      ORDER BY updated DESC, created DESC
+    `).all();
+    return rows.map(r => this.#formatScheduledTaskRow(r));
+  }
+
+  getScheduledTask(taskId) {
+    const id = String(taskId ?? '').trim();
+    if (!id) return null;
+    const row = this.db.prepare('SELECT * FROM sa_scheduled_tasks WHERE id=?').get(id);
+    return this.#formatScheduledTaskRow(row);
+  }
+
+  saveScheduledTask(raw = {}) {
+    if (!raw || typeof raw !== 'object') throw new Error('无效的定时任务数据');
+    const name = typeof raw.name === 'string' ? raw.name.trim().replace(/[\r\n\t\x00-\x1f]+/g, ' ').slice(0, 120) : '';
+    if (!name) throw new Error('定时任务名称不能为空');
+    const cronExpr = typeof raw.cronExpr === 'string' ? raw.cronExpr.trim().slice(0, 120) : '';
+    if (!cronExpr) throw new Error('Cron 表达式不能为空');
+    const prompt = typeof raw.prompt === 'string' ? raw.prompt.trim().slice(0, 8000) : '';
+    if (!prompt) throw new Error('执行指令不能为空');
+
+    const rawRoot = typeof raw.projectRoot === 'string' ? raw.projectRoot.trim() : '';
+    const normRoot = rawRoot ? (normalizeProjectRootPath(rawRoot) || rawRoot) : '';
+    const roleId = typeof raw.roleId === 'string' && raw.roleId.trim() ? raw.roleId.trim().slice(0, 80) : null;
+    const nowIso = new Date().toISOString();
+    const id = typeof raw.id === 'string' && raw.id.trim()
+      ? raw.id.trim().slice(0, 80)
+      : `sched-${randomUUID().slice(0, 8)}`;
+    const existing = this.db.prepare('SELECT * FROM sa_scheduled_tasks WHERE id=?').get(id);
+    const created = existing?.created || nowIso;
+
+    this.db.prepare(`
+      INSERT INTO sa_scheduled_tasks(
+        id, name, project_root, cron_expr, prompt, role_id, autopilot_mode, enabled,
+        last_run_at, last_run_status, last_run_id, last_error, next_run_at, created, updated
+      )
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET
+        name = excluded.name,
+        project_root = excluded.project_root,
+        cron_expr = excluded.cron_expr,
+        prompt = excluded.prompt,
+        role_id = excluded.role_id,
+        autopilot_mode = excluded.autopilot_mode,
+        enabled = excluded.enabled,
+        next_run_at = COALESCE(excluded.next_run_at, sa_scheduled_tasks.next_run_at),
+        updated = excluded.updated
+    `).run(
+      id,
+      name,
+      normRoot,
+      cronExpr,
+      prompt,
+      roleId,
+      raw.autopilotMode === false ? 0 : 1,
+      raw.enabled === false ? 0 : 1,
+      existing?.last_run_at || null,
+      existing?.last_run_status || null,
+      existing?.last_run_id || null,
+      existing?.last_error || null,
+      raw.nextRunAt ?? existing?.next_run_at ?? null,
+      created,
+      nowIso,
+    );
+
+    return this.getScheduledTask(id);
+  }
+
+  recordScheduledTaskRun(taskId, {
+    lastRunAt = null,
+    lastRunStatus = null,
+    lastRunId = null,
+    lastError = null,
+    nextRunAt = null,
+  } = {}) {
+    const id = String(taskId ?? '').trim();
+    if (!id) return null;
+    const nowIso = new Date().toISOString();
+    this.db.prepare(`
+      UPDATE sa_scheduled_tasks
+      SET last_run_at = ?,
+          last_run_status = ?,
+          last_run_id = ?,
+          last_error = ?,
+          next_run_at = COALESCE(?, next_run_at),
+          updated = ?
+      WHERE id = ?
+    `).run(lastRunAt, lastRunStatus, lastRunId, lastError, nextRunAt, nowIso, id);
+    return this.getScheduledTask(id);
+  }
+
+  deleteScheduledTask(taskId) {
+    const id = String(taskId ?? '').trim();
+    if (!id) throw new Error('无效的定时任务 ID');
+    const res = this.db.prepare('DELETE FROM sa_scheduled_tasks WHERE id=?').run(id);
+    return { ok: true, deleted: res.changes > 0 };
+  }
+
+  // ===== Usage & Efficiency Analytics (P2) =====
+  getUsageAnalytics({ days = 14, projectRoot = null } = {}) {
+    const clampedDays = Math.max(1, Math.min(90, Math.round(Number(days) || 14)));
+    const normRoot = projectRoot ? (normalizeProjectRootPath(projectRoot) || projectRoot.trim()) : null;
+    const now = new Date();
+    const todayStr = now.toISOString().slice(0, 10);
+
+    const dateLabels = [];
+    const dailyMap = new Map();
+    for (let i = clampedDays - 1; i >= 0; i--) {
+      const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - i));
+      const isoDate = d.toISOString().slice(0, 10);
+      dateLabels.push(isoDate);
+      dailyMap.set(isoDate, {
+        date: isoDate,
+        totalTokens: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        costUsd: 0,
+        runs: 0,
+        _runIds: new Set(),
+      });
+    }
+    const cutoffDate = dateLabels[0];
+
+    const usageRows = normRoot
+      ? this.db.prepare(`
+          SELECT u.run_id, u.agent_id, u.input_tokens, u.output_tokens, u.total_tokens, u.cost_usd, u.source, u.created,
+                 r.goal AS run_goal, r.conversation AS conversation_id, r.created AS run_created
+          FROM sa_usage u
+          JOIN sa_runs r ON r.id = u.run_id
+          WHERE r.project_root = ?
+            AND substr(COALESCE(u.created, r.created), 1, 10) >= ?
+        `).all(normRoot, cutoffDate)
+      : this.db.prepare(`
+          SELECT u.run_id, u.agent_id, u.input_tokens, u.output_tokens, u.total_tokens, u.cost_usd, u.source, u.created,
+                 r.goal AS run_goal, r.conversation AS conversation_id, r.created AS run_created
+          FROM sa_usage u
+          LEFT JOIN sa_runs r ON r.id = u.run_id
+          WHERE substr(COALESCE(u.created, r.created), 1, 10) >= ?
+        `).all(cutoffDate);
+
+    let totalTokens = 0;
+    let inputTokens = 0;
+    let outputTokens = 0;
+    let totalCostUsd = 0;
+    let todayCostUsd = 0;
+    let unknownUsageEntries = 0;
+    const agentMap = new Map();
+    const runCostMap = new Map();
+
+    for (const u of usageRows) {
+      const inTok = typeof u.input_tokens === 'number' ? u.input_tokens : 0;
+      const outTok = typeof u.output_tokens === 'number' ? u.output_tokens : 0;
+      const totTok = typeof u.total_tokens === 'number' ? u.total_tokens : (inTok + outTok);
+      const cost = typeof u.cost_usd === 'number' ? u.cost_usd : 0;
+      const isUnknown = u.total_tokens == null && u.cost_usd == null;
+      if (isUnknown) unknownUsageEntries++;
+
+      totalTokens += totTok;
+      inputTokens += inTok;
+      outputTokens += outTok;
+      totalCostUsd += cost;
+
+      const dayKey = String(u.created || u.run_created || todayStr).slice(0, 10);
+      if (dayKey === todayStr) todayCostUsd += cost;
+      const bucket = dailyMap.get(dayKey);
+      if (bucket) {
+        bucket.totalTokens += totTok;
+        bucket.inputTokens += inTok;
+        bucket.outputTokens += outTok;
+        bucket.costUsd += cost;
+        if (u.run_id) bucket._runIds.add(u.run_id);
+      }
+
+      const agentKey = String(u.agent_id || '').trim() || 'unknown';
+      const ag = agentMap.get(agentKey) || { agentId: agentKey, totalTokens: 0, costUsd: 0, entriesCount: 0 };
+      ag.totalTokens += totTok;
+      ag.costUsd += cost;
+      ag.entriesCount += 1;
+      agentMap.set(agentKey, ag);
+
+      if (u.run_id) {
+        const rr = runCostMap.get(u.run_id) || {
+          runId: u.run_id,
+          conversationId: u.conversation_id || '',
+          title: u.run_goal || u.run_id,
+          totalTokens: 0,
+          costUsd: 0,
+          created: u.run_created || u.created || '',
+        };
+        rr.totalTokens += totTok;
+        rr.costUsd += cost;
+        runCostMap.set(u.run_id, rr);
+      }
+    }
+
+    const runsRows = normRoot
+      ? this.db.prepare(`
+          SELECT id, substr(created, 1, 10) AS day_key
+          FROM sa_runs
+          WHERE project_root = ? AND substr(created, 1, 10) >= ?
+        `).all(normRoot, cutoffDate)
+      : this.db.prepare(`
+          SELECT id, substr(created, 1, 10) AS day_key
+          FROM sa_runs
+          WHERE substr(created, 1, 10) >= ?
+        `).all(cutoffDate);
+    for (const rr of runsRows) {
+      const bucket = dailyMap.get(rr.day_key);
+      if (bucket) bucket._runIds.add(rr.id);
+    }
+
+    const taskStats = normRoot
+      ? this.db.prepare(`
+          SELECT
+            COUNT(*) AS total,
+            SUM(CASE WHEN t.state IN ('DONE', 'COMPLETED', 'MERGED', 'INTEGRATED') OR t.acceptance_state = 'accepted' THEN 1 ELSE 0 END) AS completed,
+            SUM(CASE WHEN t.state IN ('FAILED', 'CANCELLED') THEN 1 ELSE 0 END) AS failed
+          FROM sa_tasks t
+          JOIN sa_runs r ON r.id = t.run
+          WHERE r.project_root = ? AND substr(COALESCE(t.created, r.created), 1, 10) >= ?
+        `).get(normRoot, cutoffDate)
+      : this.db.prepare(`
+          SELECT
+            COUNT(*) AS total,
+            SUM(CASE WHEN t.state IN ('DONE', 'COMPLETED', 'MERGED', 'INTEGRATED') OR t.acceptance_state = 'accepted' THEN 1 ELSE 0 END) AS completed,
+            SUM(CASE WHEN t.state IN ('FAILED', 'CANCELLED') THEN 1 ELSE 0 END) AS failed
+          FROM sa_tasks t
+          LEFT JOIN sa_runs r ON r.id = t.run
+          WHERE substr(COALESCE(t.created, r.created), 1, 10) >= ?
+        `).get(cutoffDate);
+
+    const deliveryStats = normRoot
+      ? this.db.prepare(`
+          SELECT
+            COUNT(*) AS total,
+            SUM(CASE WHEN d.acceptance_status = 'accepted' THEN 1 ELSE 0 END) AS accepted
+          FROM sa_deliveries d
+          JOIN sa_runs r ON r.id = d.run_id
+          WHERE r.project_root = ? AND substr(d.created, 1, 10) >= ?
+        `).get(normRoot, cutoffDate)
+      : this.db.prepare(`
+          SELECT
+            COUNT(*) AS total,
+            SUM(CASE WHEN d.acceptance_status = 'accepted' THEN 1 ELSE 0 END) AS accepted
+          FROM sa_deliveries d
+          WHERE substr(d.created, 1, 10) >= ?
+        `).get(cutoffDate);
+
+    const totalTasks = Number(taskStats?.total || 0);
+    const completedTasks = Number(taskStats?.completed || 0);
+    const failedTasks = Number(taskStats?.failed || 0);
+    const totalDeliveries = Number(deliveryStats?.total || 0);
+    const acceptedDeliveries = Number(deliveryStats?.accepted || 0);
+
+    const dailySeries = dateLabels.map(d => {
+      const b = dailyMap.get(d);
+      return {
+        date: b.date,
+        totalTokens: b.totalTokens,
+        inputTokens: b.inputTokens,
+        outputTokens: b.outputTokens,
+        costUsd: Math.round(b.costUsd * 1e6) / 1e6,
+        runs: b._runIds.size,
+      };
+    });
+
+    const byAgent = Array.from(agentMap.values())
+      .map(a => ({ ...a, costUsd: Math.round(a.costUsd * 1e6) / 1e6 }))
+      .sort((a, b) => b.totalTokens - a.totalTokens || b.costUsd - a.costUsd);
+
+    const topRuns = Array.from(runCostMap.values())
+      .map(r => ({ ...r, costUsd: Math.round(r.costUsd * 1e6) / 1e6 }))
+      .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens)
+      .slice(0, 10);
+
+    return {
+      summary: {
+        days: clampedDays,
+        projectRoot: normRoot || '',
+        totalTokens,
+        inputTokens,
+        outputTokens,
+        totalCostUsd: Math.round(totalCostUsd * 1e6) / 1e6,
+        todayCostUsd: Math.round(todayCostUsd * 1e6) / 1e6,
+        runCount: runsRows.length,
+        totalTasks,
+        completedTasks,
+        failedTasks,
+        taskSuccessRate: totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 1000) / 10 : null,
+        totalDeliveries,
+        acceptedDeliveries,
+        deliveryAcceptRate: totalDeliveries > 0 ? Math.round((acceptedDeliveries / totalDeliveries) * 1000) / 10 : null,
+        unknownUsageEntries,
+      },
+      dailySeries,
+      byAgent,
+      topRuns,
+    };
   }
 
   // Backwards-compatible alias for buildContextPackage.

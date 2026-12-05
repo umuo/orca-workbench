@@ -4800,3 +4800,233 @@ lines.on('line', async line => {
     await rm(projectDir, { recursive: true, force: true });
   }
 });
+
+test('Real Electron Workbench Next-Stage E2E: workbench next-stage features (embedded terminal, PR card, automation/memory, analytics D3, and markdown export)', { timeout: 90000 }, async () => {
+  const userDataDir = await mkdtemp(path.join(tmpdir(), 'orca-next-e2e-ud-'));
+  const projectDir = await mkdtemp(path.join(tmpdir(), 'orca-next-e2e-proj-'));
+
+  const git = args => execFileSync('git', args, { cwd: projectDir, encoding: 'utf8' });
+  git(['init', '-b', 'main']);
+  git(['config', 'user.email', 'e2e@example.com']);
+  git(['config', 'user.name', 'E2E User']);
+  await writeFile(path.join(projectDir, 'package.json'), JSON.stringify({
+    name: 'next-e2e-demo',
+    scripts: { test: 'node --version', lint: 'node --version' },
+  }, null, 2), 'utf8');
+  await writeFile(path.join(projectDir, 'AGENTS.md'), '# Project Conventions\nPrefer existing libraries.\n', 'utf8');
+  git(['add', '.']);
+  git(['commit', '-m', 'init']);
+  git(['remote', 'add', 'origin', 'git@github.com:acme/orca-e2e-demo.git']);
+  git(['checkout', '-b', 'feat/next-stage-ui']);
+  await writeFile(path.join(projectDir, 'feature.js'), 'export const demo = 1;\n', 'utf8');
+  git(['add', '.']);
+  git(['commit', '-m', 'feat branch commit']);
+  await writeFile(path.join(projectDir, 'feature.js'), 'export const demo = 2;\n// uncommitted change\n', 'utf8');
+
+  const seedStore = new TaskStore(path.join(userDataDir, 'super-agent.sqlite'));
+  const convId = 'conv-e2e-next-1';
+  seedStore.upsertConversation({ id: convId, title: 'Next Stage E2E Conv', projectRoot: projectDir });
+  seedStore.addMessage({
+    conversationId: convId,
+    role: 'user',
+    content: 'Please test secret redaction sk-proj-secret1234567890abcdef123456',
+  });
+  seedStore.addMessage({
+    conversationId: convId,
+    role: 'assistant',
+    content: 'Verified next-stage features.',
+  });
+  const seededTasks = seedStore.record(
+    'Seeded analytics run',
+    [{ id: 't1', agentId: 'codex', objective: 'Run checks', acceptance: 'Pass', dependsOn: [] }],
+    'req-next-e2e-1',
+    { conversation: convId, projectRoot: projectDir },
+  );
+  seedStore.recordUsage({
+    runId: seededTasks[0].runId,
+    taskId: seededTasks[0].taskId,
+    agentId: 'codex',
+    inputTokens: 900,
+    outputTokens: 600,
+    totalTokens: 1500,
+    costUsd: 0.25,
+    source: 'api',
+  });
+  seedStore.db.close();
+
+  const port = await getFreePort();
+  const env = { ...process.env };
+  delete env.ELECTRON_RUN_AS_NODE;
+  env.SUPER_AGENT_E2E = '1';
+  env.SUPER_AGENT_USER_DATA = userDataDir;
+  env.SUPER_AGENT_PROJECT_ROOT = projectDir;
+
+  const child = spawn(electronBin, [`--remote-debugging-port=${port}`, repoRoot], {
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  let cdp = null;
+  try {
+    const target = await waitForPageTarget(port);
+    cdp = new CdpClient(target.webSocketDebuggerUrl);
+    await cdp.send('Runtime.enable');
+
+    const booted = await cdp.eval(`(async () => {
+      for (let i = 0; i < 120; i++) {
+        if (
+          window.desktop &&
+          typeof terminalPanel !== 'undefined' &&
+          terminalPanel !== null &&
+          typeof document.querySelector('.ins-tab[data-tab="terminal"]')?.onclick === 'function'
+        ) {
+          return true;
+        }
+        await new Promise(r => setTimeout(r, 80));
+      }
+      return false;
+    })()`);
+    assert.equal(booted, true, 'Workbench bundles failed to initialize');
+
+    // 1. Embedded Terminal tab + PTY echo + tail capture + send to composer
+    const termRes = await cdp.eval(`(async () => {
+      if (document.getElementById('inspector')?.hidden) {
+        document.getElementById('toggle')?.click();
+      }
+      document.querySelector('.ins-tab[data-tab="terminal"]')?.click();
+      let sessions = [];
+      for (let i = 0; i < 60; i++) {
+        sessions = await window.desktop.listTerminals();
+        if (sessions.length > 0) break;
+        await new Promise(r => setTimeout(r, 100));
+      }
+      if (!sessions.length) {
+        return {
+          error: 'no_terminal_session',
+          sessionsCount: 0,
+          termStatus: document.getElementById('term-status-bar')?.textContent || '',
+        };
+      }
+      const sid = sessions[0].id;
+      await new Promise(r => setTimeout(r, 250));
+      await window.desktop.writeTerminal({ sessionId: sid, data: 'echo ORCA_TERM_E2E_OK\\r' });
+      let tail = '';
+      for (let i = 0; i < 50; i++) {
+        tail = await window.desktop.getTerminalTail({ sessionId: sid, maxChars: 2000 });
+        if (tail.includes('ORCA_TERM_E2E_OK')) break;
+        await new Promise(r => setTimeout(r, 100));
+      }
+      document.getElementById('term-send-chat-btn')?.click();
+      await new Promise(r => setTimeout(r, 80));
+      return {
+        sessionsCount: sessions.length,
+        hasEchoToken: tail.includes('ORCA_TERM_E2E_OK'),
+        draftValue: document.getElementById('draft')?.value || '',
+      };
+    })()`);
+    assert.equal(termRes.sessionsCount >= 1, true, `Terminal init failed: ${JSON.stringify(termRes)}`);
+    assert.equal(termRes.hasEchoToken, true, 'PTY session should echo ORCA_TERM_E2E_OK');
+    assert.ok(termRes.draftValue.includes('ORCA_TERM_E2E_OK'), 'Send to composer should populate #draft');
+
+    // 2. Git Workbench PR & CI Card
+    const prRes = await cdp.eval(`(async () => {
+      document.querySelector('.ins-tab[data-tab="changes"]')?.click();
+      for (let i = 0; i < 50; i++) {
+        const box = document.getElementById('git-pr-box');
+        const body = document.getElementById('git-pr-body');
+        const titleInput = document.getElementById('git-pr-title-input');
+        if (box && !box.classList.contains('hidden') && body && titleInput) {
+          return {
+            visible: true,
+            defaultTitle: titleInput.value,
+            bodyText: body.textContent || '',
+          };
+        }
+        await new Promise(r => setTimeout(r, 80));
+      }
+      return { visible: false };
+    })()`);
+    assert.equal(prRes.visible, true, '#git-pr-box should render for feature branch with origin remote');
+    assert.ok(prRes.defaultTitle.includes('feat/next-stage-ui'));
+
+    // 3. Automation Schedules & Project Memory view
+    const autoRes = await cdp.eval(`(async () => {
+      document.querySelector('.side-link-btn[data-view="automation"]')?.click();
+      await new Promise(r => setTimeout(r, 120));
+      document.getElementById('auto-sched-name').value = 'E2E 巡检任务';
+      document.getElementById('auto-sched-cron').value = '0 9 * * *';
+      document.getElementById('auto-sched-prompt').value = '检查测试并汇报';
+      document.getElementById('auto-sched-save-btn').click();
+      let schedHtml = '';
+      for (let i = 0; i < 40; i++) {
+        schedHtml = document.getElementById('auto-sched-list')?.textContent || '';
+        if (schedHtml.includes('E2E 巡检任务')) break;
+        await new Promise(r => setTimeout(r, 80));
+      }
+
+      document.getElementById('auto-tab-memory-btn').click();
+      await new Promise(r => setTimeout(r, 120));
+      document.getElementById('auto-mem-title').value = '严禁绕过测试';
+      document.getElementById('auto-mem-content').value = '每次提交前运行 node --test。';
+      document.getElementById('auto-mem-save-btn').click();
+      let memText = '';
+      for (let i = 0; i < 40; i++) {
+        memText = document.getElementById('auto-mem-list')?.textContent || '';
+        if (memText.includes('严禁绕过测试')) break;
+        await new Promise(r => setTimeout(r, 80));
+      }
+      return {
+        schedHasItem: schedHtml.includes('E2E 巡检任务'),
+        filesText: document.getElementById('auto-mem-files')?.textContent || '',
+        memHasItem: memText.includes('严禁绕过测试'),
+        previewText: document.getElementById('auto-mem-preview-pre')?.textContent || '',
+      };
+    })()`);
+    assert.equal(autoRes.schedHasItem, true);
+    assert.ok(autoRes.filesText.includes('AGENTS.md'));
+    assert.equal(autoRes.memHasItem, true);
+    assert.ok(autoRes.previewText.includes('严禁绕过测试'));
+
+    // 4. Analytics Dashboard (D3 SVG) & Redacted Markdown Export
+    const anaRes = await cdp.eval(`(async () => {
+      document.querySelector('.side-link-btn[data-view="analytics"]')?.click();
+      let bars = 0;
+      let kpiText = '';
+      for (let i = 0; i < 40; i++) {
+        const svg = document.querySelector('#analytics-chart-host svg');
+        bars = svg ? svg.querySelectorAll('rect.analytics-bar').length : 0;
+        kpiText = document.getElementById('analytics-kpis')?.textContent || '';
+        if (svg && bars > 0 && kpiText.includes('1,500')) break;
+        await new Promise(r => setTimeout(r, 80));
+      }
+      const mdRes = await window.desktop.exportConversationMarkdown({
+        conversationId: '${convId}',
+        saveDialog: false,
+      });
+      return {
+        hasSvg: Boolean(document.querySelector('#analytics-chart-host svg')),
+        bars,
+        kpiText,
+        mdOk: Boolean(mdRes?.ok),
+        mdText: mdRes?.markdown || '',
+      };
+    })()`);
+    assert.equal(anaRes.hasSvg, true);
+    assert.ok(anaRes.bars >= 1, 'D3 SVG chart should render at least 1 bar for seeded usage');
+    assert.ok(anaRes.kpiText.includes('1,500'));
+    assert.equal(anaRes.mdOk, true);
+    assert.ok(anaRes.mdText.includes('# Next Stage E2E Conv'));
+    assert.ok(anaRes.mdText.includes('[REDACTED]'));
+    assert.ok(!anaRes.mdText.includes('sk-proj-secret1234567890abcdef123456'));
+
+    assert.deepEqual(cdp.exceptions, [], `Unexpected page exceptions: ${cdp.exceptions.join('; ')}`);
+    assert.deepEqual(cdp.consoleErrors, [], `Unexpected console errors: ${cdp.consoleErrors.join('; ')}`);
+  } finally {
+    cdp?.close();
+    try { child.kill('SIGTERM'); } catch {}
+    await new Promise(r => setTimeout(r, 400));
+    try { child.kill('SIGKILL'); } catch {}
+    await rm(userDataDir, { recursive: true, force: true });
+    await rm(projectDir, { recursive: true, force: true });
+  }
+});

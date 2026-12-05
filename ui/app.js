@@ -967,6 +967,9 @@ el('timeline-scroll').addEventListener('scroll', () => {
   if (active) workspaceScrollTopByConv.set(active, top);
 }, { passive: true });
 
+let automationPanel = null;
+let analyticsPanel = null;
+
 function switchView(target, settingsSection = null) {
   const prevView = currentView;
   const wasSettings = prevView === 'settings';
@@ -995,6 +998,8 @@ function switchView(target, settingsSection = null) {
     roles: el('view-roles'),
     team: el('view-team'),
     canvas: el('view-canvas'),
+    automation: el('view-automation'),
+    analytics: el('view-analytics'),
     pluginHost: el('view-plugin-host'),
     settings: el('view-settings'),
   };
@@ -1031,6 +1036,12 @@ function switchView(target, settingsSection = null) {
   if (target === 'canvas') {
     const canvasCtrl = ensureConversationCanvas();
     if (canvasCtrl) canvasCtrl.open(canvasFocusConvId || active);
+  }
+  if (target === 'automation') {
+    void automationPanel?.refresh?.();
+  }
+  if (target === 'analytics') {
+    void analyticsPanel?.refresh?.();
   }
   if (target === 'workspace') {
     restoreWorkspaceScroll(active);
@@ -1264,8 +1275,13 @@ function switchInspectorTab(tab) {
     b.classList.toggle('active', isCurrent);
     b.setAttribute('aria-selected', String(isCurrent));
   }
-  for (const id of ['changes', 'files', 'agents', 'events']) {
+  for (const id of ['changes', 'files', 'terminal', 'agents', 'events']) {
     el('ins-' + id).classList.toggle('hidden', id !== tab);
+  }
+  if (tab === 'terminal') {
+    void terminalPanel?.onTabShown?.();
+  } else {
+    terminalPanel?.toggleWide?.(false);
   }
   if (tab === 'files') void loadProjectTree();
 }
@@ -1328,12 +1344,19 @@ showSidebar(savedSidebarOpen !== 'false', false);
 if (el('collapse-sidebar')) el('collapse-sidebar').onclick = () => showSidebar(false);
 if (el('toggle-sidebar')) el('toggle-sidebar').onclick = () => showSidebar(document.body.classList.contains('sidebar-collapsed'));
 
+let terminalPanel = null;
+
 function showInspector(open, persist = true) {
   el('inspector').hidden = !open;
   document.body.classList.toggle('closed', !open);
   el('toggle').setAttribute('aria-expanded', String(open));
   if (persist) localStorage.setItem('super-agent.inspectorOpen', String(Boolean(open)));
   applySidebarWidth(null);
+  if (!open) {
+    terminalPanel?.toggleWide?.(false);
+  } else if (el('ins-terminal') && !el('ins-terminal').classList.contains('hidden')) {
+    void terminalPanel?.onTabShown?.();
+  }
   if (currentView === 'workspace' && chatAnchors.length) {
     requestAnimationFrame(() => scheduleChatAnchorActiveSync());
   }
@@ -1538,6 +1561,17 @@ const gitWorkbench = window.createGitWorkbench({
     if (el('ins-files') && !el('ins-files').classList.contains('hidden')) {
       await loadProjectTree();
     }
+  },
+  onFixCiInComposer: ({ pr, logText }) => {
+    switchView('workspace');
+    const ta = el('draft');
+    if (!ta) return;
+    const failedNames = (pr?.checks || []).filter(c => c.state === 'FAIL').map(c => c.name).join('、');
+    ta.value = logText
+      ? `请修复 PR #${pr.number}（${failedNames || 'CI 检查'}）中的失败检查：\n\n\`\`\`text\n${logText}\n\`\`\``
+      : `请排查并修复 PR #${pr.number} 中失败的 CI 检查（${failedNames || '请查看检查状态'}）。`;
+    ta.dispatchEvent(new Event('input'));
+    ta.focus();
   },
 });
 
@@ -2393,6 +2427,9 @@ async function refreshProject() {
   await refreshProjectChanges();
   await refreshPlugins();
   await refreshSkills();
+  if (typeof terminalPanel !== 'undefined') void terminalPanel?.refreshScripts?.();
+  if (currentView === 'automation') void automationPanel?.refresh?.();
+  if (currentView === 'analytics') void analyticsPanel?.refresh?.();
   notifyPluginViewSubscribers({ type: 'host.context_changed', context: getCurrentPluginHostContext() });
 }
 
@@ -2416,6 +2453,9 @@ async function applyProjectSwitchResult(info, { bindToCurrentDraft = true, openN
   await refreshProjectChanges();
   await refreshPlugins({ rescan: true });
   await refreshSkills();
+  if (typeof terminalPanel !== 'undefined') void terminalPanel?.refreshScripts?.();
+  if (currentView === 'automation') void automationPanel?.refresh?.();
+  if (currentView === 'analytics') void analyticsPanel?.refresh?.();
   notifyPluginViewSubscribers({ type: 'host.context_changed', context: getCurrentPluginHostContext() });
   if (!el('ins-files').classList.contains('hidden')) void loadProjectTree('');
   if (openNewChat) {
@@ -3162,35 +3202,24 @@ async function handleLocalFilesForComposer(fileList) {
   }
 }
 
+const composerMentions = window.createComposerMentions({
+  el,
+  getMentionCandidates: () => mentionCandidates,
+  getMentionIndex: () => mentionIndex,
+  clearMentionQuery: () => { mentionQuery = null; },
+  onApplyMention: item => applyMention(item),
+  getSlashCandidates: () => slashCandidates,
+  getSlashIndex: () => slashIndex,
+  clearSlashQuery: () => { slashQuery = null; },
+  onApplySlashItem: item => applySlashItem(item),
+});
+
 function closeMentionPopover() {
-  mentionQuery = null;
-  el('mention-popover').classList.add('hidden');
+  return composerMentions.closeMentionPopover();
 }
 
 function renderMentionPopover() {
-  const pop = el('mention-popover');
-  if (!mentionCandidates.length) {
-    closeMentionPopover();
-    return;
-  }
-  const kindLabelMap = { role: '职位', agent: 'Agent', file: '文件' };
-  pop.replaceChildren(...mentionCandidates.map((item, idx) => {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'mention-option' + (idx === mentionIndex ? ' selected' : '');
-    const left = document.createElement('strong');
-    left.textContent = item.label;
-    const right = document.createElement('small');
-    const tag = item.kind === 'file' && item.sub === '目录' ? '目录' : (kindLabelMap[item.kind] || '');
-    right.textContent = tag && item.sub && item.sub !== tag ? `${tag} · ${item.sub}` : (item.sub || tag);
-    btn.append(left, right);
-    btn.onmousedown = e => {
-      e.preventDefault();
-      applyMention(item);
-    };
-    return btn;
-  }));
-  pop.classList.remove('hidden');
+  return composerMentions.renderMentionPopover();
 }
 
 function buildDuoAgentOptionLabel(agent) {
@@ -3872,33 +3901,11 @@ function getSlashPool() {
 }
 
 function closeSlashPopover() {
-  slashQuery = null;
-  if (el('slash-popover')) el('slash-popover').classList.add('hidden');
+  return composerMentions.closeSlashPopover();
 }
 
 function renderSlashPopover() {
-  const pop = el('slash-popover');
-  if (!pop) return;
-  if (!slashCandidates.length) {
-    closeSlashPopover();
-    return;
-  }
-  pop.replaceChildren(...slashCandidates.map((item, idx) => {
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.className = 'mention-option' + (idx === slashIndex ? ' selected' : '');
-    const left = document.createElement('strong');
-    left.textContent = item.label;
-    const right = document.createElement('small');
-    right.textContent = item.sub;
-    btn.append(left, right);
-    btn.onmousedown = e => {
-      e.preventDefault();
-      applySlashItem(item);
-    };
-    return btn;
-  }));
-  pop.classList.remove('hidden');
+  return composerMentions.renderSlashPopover();
 }
 
 function renderDirectiveChips(draft) {
@@ -4136,116 +4143,19 @@ el('draft').addEventListener('keydown', e => {
 });
 
 // ===== Right Panel Run Details (Worktrees, Artifacts, Usage, Events) =====
+const runInspector = window.createRunInspector({
+  el,
+  desktop: window.desktop,
+  refreshActiveRun: () => refreshActiveRun(),
+  renderUnifiedDiff: (title, diffText) => renderUnifiedDiff(title, diffText),
+});
+
 function renderInspectorRunDetails(runDetail) {
-  const wtBox = el('run-worktrees-box');
-  const wsList = el('ws-list');
-  const worktrees = runDetail?.workspaces || [];
-  const diffArtifacts = (runDetail?.artifacts || []).filter(a => ['git_diff', 'integration_diff', 'merge_conflict'].includes(a.kind));
-
-  wtBox.classList.toggle('hidden', worktrees.length === 0);
-  const hasCleanable = worktrees.some(ws => ['COMPLETED', 'MERGED', 'INTEGRATED'].includes(ws.status));
-  const cleanupBtn = el('btn-cleanup-worktrees');
-  if (cleanupBtn) {
-    cleanupBtn.classList.toggle('hidden', !hasCleanable);
-    cleanupBtn.onclick = async () => {
-      if (!runDetail?.runId) return;
-      cleanupBtn.disabled = true;
-      try {
-        await window.desktop.cleanupWorktrees(runDetail.runId);
-        await refreshActiveRun();
-      } finally {
-        cleanupBtn.disabled = false;
-      }
-    };
-  }
-  if (worktrees.length) {
-    wsList.replaceChildren(...worktrees.map(ws => {
-      const item = document.createElement('div');
-      item.className = 'ws-item';
-      const head = document.createElement('strong');
-      head.textContent = `${ws.branch || 'isolated-dir'} · ${ws.status}`;
-      const meta = document.createElement('div');
-      meta.className = 'mono-block';
-      meta.textContent = `base: ${ws.baseCommit?.slice(0, 8) || '-'} → head: ${ws.headCommit?.slice(0, 8) || '-'}\n${ws.diffSummary || ''}`;
-      item.append(head, meta);
-
-      const matchingArt = diffArtifacts.find(a => a.uri === ws.rootPath || a.metadata?.branch === ws.branch);
-      if (matchingArt?.content) {
-        const viewBtn = document.createElement('button');
-        viewBtn.type = 'button';
-        viewBtn.className = 'text-btn';
-        viewBtn.style.marginTop = '4px';
-        viewBtn.textContent = '查看 Worktree Diff →';
-        viewBtn.onclick = () => renderUnifiedDiff(`${ws.branch} (${matchingArt.kind})`, matchingArt.content);
-        item.append(viewBtn);
-      }
-
-      if (ws.conflicts?.length) {
-        const conf = document.createElement('div');
-        conf.className = 'pill danger';
-        conf.style.marginTop = '5px';
-        conf.textContent = `冲突文件: ${ws.conflicts.join(', ')}`;
-        item.append(conf);
-      }
-      return item;
-    }));
-  }
-
-  // Artifacts in Events tab
-  const artList = el('artifact-list');
-  if (!runDetail?.artifacts?.length) {
-    artList.textContent = '暂无产物记录';
-  } else {
-    artList.replaceChildren(...runDetail.artifacts.map(art => {
-      const item = document.createElement('div');
-      item.className = 'ws-item';
-      const head = document.createElement('strong');
-      head.textContent = `${art.kind} · sha256:${art.sha256.slice(0, 10)}`;
-      const meta = document.createElement('div');
-      meta.className = 'muted';
-      meta.textContent = art.uri || `taskId: ${art.taskId.slice(0, 8)}`;
-      item.append(head, meta);
-      return item;
-    }));
-  }
-
-  // Usage (T12)
-  const usage = runDetail?.usage;
-  el('usage-kv').replaceChildren();
-  const rows = [
-    ['总 Tokens', usage && typeof usage.totalTokens === 'number' ? String(usage.totalTokens) : '未知'],
-    ['估算成本', usage && typeof usage.costUsd === 'number' ? `$${usage.costUsd.toFixed(4)}` : '未知'],
-    ['数据来源', usage?.entries?.length ? (usage.hasUnknown ? '部分/外部 ACP 未回报' : '官方 API 回报') : '暂无记录'],
-  ];
-  for (const [k, v] of rows) {
-    const row = document.createElement('div');
-    const dt = document.createElement('dt');
-    dt.textContent = k;
-    const dd = document.createElement('dd');
-    dd.textContent = v;
-    row.append(dt, dd);
-    el('usage-kv').append(row);
-  }
+  return runInspector.renderInspectorRunDetails(runDetail);
 }
 
 function renderEventLog() {
-  el('event-cursor').textContent = `seq ${eventCursor}`;
-  const container = el('event-log');
-  const recent = eventStream.slice(-60).reverse();
-  container.replaceChildren(...recent.map(evt => {
-    const row = document.createElement('div');
-    row.className = 'event-row';
-    const seq = document.createElement('span');
-    seq.className = 'event-seq';
-    seq.textContent = `#${evt.seq}`;
-    const type = document.createElement('span');
-    type.className = 'event-type';
-    type.textContent = evt.type;
-    const extra = document.createElement('span');
-    extra.textContent = evt.payload?.state ? ` → ${evt.payload.state}` : evt.payload?.text ? ` "${evt.payload.text.slice(0, 40)}"` : '';
-    row.append(seq, type, extra);
-    return row;
-  }));
+  return runInspector.renderEventLog({ eventCursor, eventStream });
 }
 
 async function submitApprovalDecision(ap, decision, buttons = [], rowNode = null) {
@@ -13764,6 +13674,24 @@ const commandPalette = window.createCommandPalette({
         },
       },
       {
+        id: 'cmd-terminal',
+        title: '切换嵌入式项目终端',
+        subtitle: '在右侧面板打开项目 PTY 终端与快捷脚本栏',
+        shortcut: '⌘J',
+        keywords: 'terminal pty shell npm script zhongduan',
+        run: () => {
+          switchView('workspace');
+          const insp = el('inspector');
+          const termOpen = insp && !insp.hidden && !el('ins-terminal')?.classList.contains('hidden');
+          if (termOpen) {
+            showInspector(false);
+          } else {
+            showInspector(true);
+            switchInspectorTab('terminal');
+          }
+        },
+      },
+      {
         id: 'cmd-run-tests',
         title: '运行当前项目测试',
         subtitle: '在右侧检查器展示项目测试实时输出',
@@ -13776,6 +13704,40 @@ const commandPalette = window.createCommandPalette({
         subtitle: `当前外观：${isDark ? '深色模式' : '浅色模式'}`,
         keywords: 'theme light dark appearance zhuti',
         run: () => el('theme-toggle')?.click(),
+      },
+      {
+        id: 'cmd-automation',
+        title: '打开自动化与定时任务',
+        subtitle: '配置 Cron 周期自治任务、查看上次触发结果与下一次执行',
+        keywords: 'automation cron schedule dingshi zidonghua',
+        run: () => {
+          switchView('automation');
+          automationPanel?.switchSubTab?.('schedules');
+        },
+      },
+      {
+        id: 'cmd-memory',
+        title: '打开项目记忆与规则库',
+        subtitle: '管理 AGENTS.md 与跨对话持久记忆条目',
+        keywords: 'memory rules agents jiyi guize',
+        run: () => {
+          switchView('automation');
+          automationPanel?.switchSubTab?.('memory');
+        },
+      },
+      {
+        id: 'cmd-analytics',
+        title: '打开用量与成本统计',
+        subtitle: '查看 Token 消耗趋势、估算成本、预算预警与成功率',
+        keywords: 'analytics usage cost token tongji chengben',
+        run: () => switchView('analytics'),
+      },
+      {
+        id: 'cmd-export-md',
+        title: '导出当前对话为 Markdown 报告',
+        subtitle: '自动脱敏凭证密钥，导出完整对话与 Run 执行记录',
+        keywords: 'export markdown report daochu baogao',
+        run: () => void triggerExportConversationMarkdown(),
       },
       {
         id: 'cmd-settings',
@@ -13831,6 +13793,54 @@ const commandPalette = window.createCommandPalette({
 });
 
 // ===== Native macOS Menu Bridge =====
+terminalPanel = window.createTerminalPanel({
+  el,
+  desktop: window.desktop,
+  getProjectRoot: () => projectInfo?.rootPath || '',
+  onSendToComposer: tailText => {
+    switchView('workspace');
+    const ta = el('draft');
+    if (ta) {
+      ta.value = `请帮我排查以下项目终端输出中的问题：\n\n\`\`\`text\n${tailText}\n\`\`\``;
+      ta.dispatchEvent(new Event('input'));
+      ta.focus();
+    }
+  },
+});
+
+automationPanel = window.createAutomationPanel({
+  el,
+  desktop: window.desktop,
+  getProjectRoot: () => projectInfo?.rootPath || '',
+});
+
+analyticsPanel = window.createAnalyticsPanel({
+  el,
+  desktop: window.desktop,
+  getProjectRoot: () => projectInfo?.rootPath || '',
+  onOpenConversation: convId => {
+    switchView('workspace');
+    if (convId) void navigateToConversation(convId);
+  },
+  onSettingsUpdated: saved => {
+    appSettings = saved;
+    showSaveStatus('✓ 已保存每日预算预警阈值', { duration: 1800 });
+  },
+});
+
+async function triggerExportConversationMarkdown() {
+  if (!active || typeof window.desktop.exportConversationMarkdown !== 'function') return;
+  try {
+    const res = await window.desktop.exportConversationMarkdown({ conversationId: active, saveDialog: true });
+    if (res?.ok && !res.canceled) {
+      showSaveStatus(`✓ 已导出 Markdown：${res.filePath}`, { duration: 2600 });
+    }
+  } catch (err) {
+    showSaveStatus(`导出失败：${err?.message || '未知错误'}`, { duration: 2600 });
+  }
+}
+el('topbar-export-md-btn')?.addEventListener('click', () => void triggerExportConversationMarkdown());
+
 if (typeof window.desktop.onMenuCommand === 'function') {
   window.desktop.onMenuCommand(cmd => {
     if (cmd === 'open-settings') switchView(currentView === 'settings' ? 'workspace' : 'settings');
@@ -13839,6 +13849,16 @@ if (typeof window.desktop.onMenuCommand === 'function') {
     else if (cmd === 'pick-project') void openProjectModal('local');
     else if (cmd === 'toggle-sidebar') showSidebar(document.body.classList.contains('sidebar-collapsed'));
     else if (cmd === 'toggle-inspector' && currentView !== 'settings') showInspector(el('inspector').hidden);
+    else if (cmd === 'toggle-terminal' && currentView !== 'settings') {
+      const insp = el('inspector');
+      const termOpen = insp && !insp.hidden && !el('ins-terminal')?.classList.contains('hidden');
+      if (termOpen) {
+        showInspector(false);
+      } else {
+        showInspector(true);
+        switchInspectorTab('terminal');
+      }
+    }
   });
 }
 

@@ -71,6 +71,7 @@ export const DEFAULT_APP_SETTINGS = Object.freeze({
   autoAcceptDelivery: false,
   approvalTtlMin: 30,
   cancelGraceSec: 5,
+  dailyBudgetWarnUsd: 0,
 
   // ACP Compliance & Anti-Ban Protection
   ...DEFAULT_ACP_COMPLIANCE_POLICY,
@@ -222,6 +223,11 @@ export function sanitizeAppSettings(raw = {}, base = DEFAULT_APP_SETTINGS) {
     autoAcceptDelivery: Boolean(merged.autoAcceptDelivery),
     approvalTtlMin: clampInt(merged.approvalTtlMin, 5, 120, base.approvalTtlMin),
     cancelGraceSec: clampInt(merged.cancelGraceSec, 2, 30, base.cancelGraceSec),
+    dailyBudgetWarnUsd: (() => {
+      const n = Number(merged.dailyBudgetWarnUsd);
+      if (!Number.isFinite(n) || n <= 0) return 0;
+      return Math.min(10000, Math.round(n * 100) / 100);
+    })(),
     ...sanitizeAcpCompliancePolicy(merged, base),
   };
 }

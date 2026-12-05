@@ -301,6 +301,7 @@ export async function handleUserTurn({
   agents = null,
   historyMessages = [],
   skillContexts = [],
+  projectMemoryPrompt = '',
   goalMode = false,
   acpCommand = null,
   projectRoot = null,
@@ -329,6 +330,7 @@ export async function handleUserTurn({
       resolvedMentions,
       historyMessages,
       skillContexts,
+      projectMemoryPrompt,
       goalMode,
       acpCommand,
       projectRoot,
@@ -353,6 +355,7 @@ export async function handleUserTurn({
       resolvedMentions,
       historyMessages,
       skillContexts,
+      projectMemoryPrompt,
       goalMode,
       model,
       timeoutMs,
@@ -398,6 +401,9 @@ export async function handleUserTurn({
   const skillsPrompt = skillContexts.length
     ? `\n【本次启用的技能 Skills】\n${skillContexts.map(s => `### ${s.name}\n${s.instructions.slice(0, 1500)}`).join('\n\n')}`
     : '';
+  const memoryPrompt = typeof projectMemoryPrompt === 'string' && projectMemoryPrompt.trim()
+    ? `\n${projectMemoryPrompt.trim().slice(0, 4800)}`
+    : '';
   const goalPrompt = goalMode
     ? '\n【/goal 持续自治目标模式】请将目标拆解为完整、可闭环验证的子任务并准备由监督循环持续推进直到达成。'
     : '';
@@ -418,7 +424,7 @@ export async function handleUserTurn({
         : '请先自然判断用户意图：\n' +
           '- 日常对话、概念解答、方案讨论、头脑风暴、建议咨询或闲聊：直接用自然清晰的中文回答，绝对不要强行调用 create_plan。\n' +
           '- 明确需要工程落地、代码改造、深度审查、多步骤执行或明确要求安排手下去干活：先调用 list_agents，再调用 create_plan 委派给合适的手下（独立任务不互相依赖以便并行）。') +
-      mentionPrompt + goalPrompt + skillsPrompt,
+      mentionPrompt + goalPrompt + skillsPrompt + memoryPrompt,
   });
 
   const controller = new AgentController({
@@ -489,10 +495,14 @@ export function buildEvidenceDigest(store, runId) {
   ).join('\n');
 
   const pendingApprovals = run.approvals.filter(a => a.decision === 'pending');
+  const memPrompt = run.projectRoot && typeof store.getEffectiveProjectMemoryPrompt === 'function'
+    ? store.getEffectiveProjectMemoryPrompt(run.projectRoot)
+    : '';
 
   return [
     `Run ${run.runId} | status=${run.status} | repairRounds=${run.repairRounds}/${store.policy.maxRepairRounds} | projectRoot=${run.projectRoot || 'none'}`,
     `目标: ${run.goal}`,
+    memPrompt ? `\n${memPrompt.slice(0, 2400)}` : '',
     `\n【任务状态】\n${taskLines || '(无)'}`,
     testLines ? `\n【真实测试证据】\n${testLines}` : '',
     diffLines ? `\n【Git Diff 与冲突证据】\n${diffLines}` : '',

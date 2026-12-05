@@ -82,6 +82,7 @@ async function runHandleUserTurn(reqId, payload) {
     resolvedMentions = [],
     historyMessages = [],
     skillContexts = [],
+    projectMemoryPrompt = '',
     goalMode = false,
     model,
     timeoutMs = 120000,
@@ -123,6 +124,9 @@ async function runHandleUserTurn(reqId, payload) {
   const skillsPrompt = skillContexts.length
     ? `\n【本次启用的技能 Skills】\n${skillContexts.map(s => `### ${s.name}\n${s.instructions.slice(0, 1500)}`).join('\n\n')}`
     : '';
+  const memoryPrompt = typeof projectMemoryPrompt === 'string' && projectMemoryPrompt.trim()
+    ? `\n${projectMemoryPrompt.trim().slice(0, 4800)}`
+    : '';
   const goalPrompt = goalMode
     ? '\n【/goal 持续自治目标模式】请将目标拆解为完整、可闭环验证的子任务并准备由监督循环持续推进直到达成。'
     : '';
@@ -143,7 +147,7 @@ async function runHandleUserTurn(reqId, payload) {
         : '请先自然判断用户意图：\n' +
           '- 日常对话、概念解答、方案讨论、头脑风暴、建议咨询或闲聊：直接用自然清晰的中文回答，绝对不要强行调用 create_plan。\n' +
           '- 明确需要工程落地、代码改造、深度审查、多步骤执行或明确要求安排手下去干活：先调用 list_agents，再调用 create_plan 委派给合适的手下（独立任务不互相依赖以便并行）。') +
-      mentionPrompt + goalPrompt + skillsPrompt,
+      mentionPrompt + goalPrompt + skillsPrompt + memoryPrompt,
   });
 
   const controller = new AgentController({
@@ -202,6 +206,7 @@ async function runFollowUp(reqId, payload) {
     roles = [],
     resolvedMentions = [],
     skillContexts = [],
+    projectMemoryPrompt = '',
     goalMode = false,
     model,
     timeoutMs = 120000,
@@ -254,6 +259,9 @@ async function runFollowUp(reqId, payload) {
   const skillsHint = skillContexts.length
     ? `\n【启用技能 Skills】\n${skillContexts.map(s => `### ${s.name}\n${s.instructions.slice(0, 1200)}`).join('\n\n')}`
     : '';
+  const memoryHint = typeof projectMemoryPrompt === 'string' && projectMemoryPrompt.trim()
+    ? `\n${projectMemoryPrompt.trim().slice(0, 3600)}`
+    : '';
   const goalHint = goalMode ? '\n【/goal 持续目标模式】请补充完整可验收的子任务以便持续自治闭环完成目标。' : '';
 
   const supervisor = new Agent({
@@ -266,7 +274,7 @@ async function runFollowUp(reqId, payload) {
       '2. 需要新增工作或调整方案：调用 add_tasks 追加不重名的新子任务（可用 dependsOn 依赖已有 planKey）。\n' +
       '3. 需要给手下已有任务传话/补充指令：调用 send_task_instruction。\n' +
       '4. 需要独立验收审查：调用 request_review。\n' +
-      '最后用自然简洁的中文向用户汇报。' + mentionHint + goalHint + skillsHint,
+      '最后用自然简洁的中文向用户汇报。' + mentionHint + goalHint + skillsHint + memoryHint,
   });
 
   const controller = new AgentController({

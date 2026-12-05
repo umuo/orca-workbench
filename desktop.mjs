@@ -42,6 +42,12 @@ import {
   cloneRemoteRepository,
 } from './runtime/workspace.mjs';
 import { createNotificationCoordinator } from './runtime/notifications.mjs';
+import { createTerminalManager } from './runtime/terminal.mjs';
+import { registerTerminalIpc } from './runtime/ipc/terminal-ipc.mjs';
+import { registerGitPrIpc } from './runtime/ipc/git-pr-ipc.mjs';
+import { createTaskScheduler } from './runtime/scheduler.mjs';
+import { registerAutomationIpc } from './runtime/ipc/automation-ipc.mjs';
+import { registerAnalyticsIpc } from './runtime/ipc/analytics-ipc.mjs';
 import { runWorkspaceTests } from './runtime/test-runner.mjs';
 import { extractMentionsFromText, resolveMentions, ROLE_CAPABILITIES, ROLE_IMPORT_MAX_BYTES, parseRoleExport } from './runtime/roles.mjs';
 import { discoverSkills, loadSkillBody } from './runtime/skills.mjs';
@@ -221,6 +227,11 @@ function installNativeMenu() {
           label: '切换右侧检查器',
           accelerator: 'CmdOrCtrl+I',
           click: () => sendMenuCommand('toggle-inspector'),
+        },
+        {
+          label: '切换嵌入式终端',
+          accelerator: 'CmdOrCtrl+J',
+          click: () => sendMenuCommand('toggle-terminal'),
         },
         { type: 'separator' },
         { role: 'reload', label: '重新加载' },
@@ -531,6 +542,52 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     });
 
     const pendingDirectApprovals = new Map();
+    const terminalManager = createTerminalManager({
+      onData: payload => {
+        if (mainWin && !mainWin.isDestroyed()) {
+          mainWin.webContents.send('terminal:data', payload);
+        }
+      },
+      onExit: payload => {
+        if (mainWin && !mainWin.isDestroyed()) {
+          mainWin.webContents.send('terminal:exit', payload);
+        }
+      },
+    });
+    const emitAutomationUpdated = (detail = {}) => {
+      if (mainWin && !mainWin.isDestroyed()) {
+        mainWin.webContents.send('automation:updated', detail);
+      }
+    };
+    const taskScheduler = createTaskScheduler({
+      store,
+      logger,
+      disabled: isE2E,
+      onUpdated: detail => emitAutomationUpdated(detail),
+      onTriggerTask: async task => {
+        const allAgents = await listAgents();
+        const team = allAgents.filter(a => a.canExecute).map(a => a.id);
+        if (!team.length) {
+          throw new Error('没有可用的本地执行 Agent（请先在团队面板检查配置）');
+        }
+        const targetRoot = task.projectRoot || activeProjectRoot || '';
+        const conversation = `conv_${randomUUID()}`;
+        const goalText = task.roleId ? `@${task.roleId} ${task.prompt}` : task.prompt;
+        const outcome = await executeAllocateTurn({
+          goal: goalText,
+          team,
+          request: `sched_${task.id}_${Date.now()}`,
+          conversation,
+          mentions: [],
+          executionMode: 'auto',
+          extra: {
+            autopilotMode: Boolean(task.autopilotMode),
+            projectRoot: targetRoot,
+          },
+        });
+        return { runId: outcome?.runId || null, conversationId: conversation };
+      },
+    });
     const notificationCoordinator = createNotificationCoordinator({
       isWindowFocused: () => Boolean(mainWin && !mainWin.isDestroyed() && mainWin.isFocused() && !mainWin.isMinimized()),
       isNotificationSupported: () => Notification.isSupported(),
@@ -1498,6 +1555,31 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     }
 
     handle('notifications:state', () => notificationCoordinator.getState());
+    registerTerminalIpc({
+      handle,
+      terminalManager,
+      getActiveProjectRoot: () => activeProjectRoot,
+    });
+    registerGitPrIpc({
+      handle,
+      getActiveProjectRoot: () => activeProjectRoot,
+      openExternal: url => shell.openExternal(url),
+    });
+    registerAutomationIpc({
+      handle,
+      store,
+      scheduler: taskScheduler,
+      getActiveProjectRoot: () => activeProjectRoot,
+      emitAutomationUpdated,
+    });
+    registerAnalyticsIpc({
+      handle,
+      store,
+      appSettings: { get: () => currentSettings },
+      getActiveProjectRoot: () => activeProjectRoot,
+      dialog,
+      getMainWindow: () => mainWin,
+    });
     handle('search:workspace', ({ query = '', projectRoot = null, limit = 30 } = {}) => {
       const scopeRoot = projectRoot === undefined ? activeProjectRoot : projectRoot;
       return store.searchWorkspaceContent(query, { projectRoot: scopeRoot, limit });
@@ -2186,6 +2268,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       const directWorkLogEvents = [];
       const turnStartedAtMs = Date.now();
       try {
+        const followUpProjectRoot = resolveConversationProjectRoot(run.conversationId, run.projectRoot);
         const result = await followUpWithSession({
           run,
           messages: run.conversationId ? store.listMessages(run.conversationId) : [],
@@ -2194,8 +2277,9 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
           roles,
           resolvedMentions,
           skillContexts: directives.skillContexts,
+          projectMemoryPrompt: store.getEffectiveProjectMemoryPrompt(followUpProjectRoot || ''),
           goalMode: directives.goalMode,
-          projectRoot: resolveConversationProjectRoot(run.conversationId, run.projectRoot),
+          projectRoot: followUpProjectRoot,
           runtimeMode,
           interactionMode,
           sessionGrants: sessionPermissionGrants,
@@ -2302,7 +2386,10 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       const historyMessages = store.listMessages(conversation);
       const { runtimeMode, interactionMode, autopilotMode } = resolveEffectiveConversationModes(conversation, extra);
       const { contextText, cleanAttachments, cleanFileRefs } = await buildTurnAttachmentAndFileContext(extra);
-      const turnProjectRoot = resolveConversationProjectRoot(conversation);
+      const turnProjectRoot = resolveConversationProjectRoot(
+        conversation,
+        typeof extra?.projectRoot === 'string' && extra.projectRoot.trim() ? extra.projectRoot.trim() : null,
+      );
       store.upsertConversation({
         id: conversation,
         title: goal.trim().slice(0, 120) || '新对话',
@@ -2394,6 +2481,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
           agents: allAgents,
           historyMessages,
           skillContexts: directives.skillContexts,
+          projectMemoryPrompt: store.getEffectiveProjectMemoryPrompt(turnProjectRoot || ''),
           goalMode: directives.goalMode,
           acpCommand: directives.acpCommand,
           projectRoot: turnProjectRoot,
@@ -2684,6 +2772,8 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       shutdownMastraWorker();
       pluginRegistry.shutdownAll();
       notificationCoordinator.dispose();
+      taskScheduler.dispose();
+      terminalManager.disposeAll();
       turnQueue.destroy();
       logger.info('app', 'Orca shutting down cleanly');
       try { store.db.close(); } catch {}

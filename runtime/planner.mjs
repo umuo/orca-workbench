@@ -395,6 +395,7 @@ export async function followUpWithSession({
   roles = [],
   resolvedMentions = [],
   skillContexts = [],
+  projectMemoryPrompt = '',
   goalMode = false,
   projectRoot = null,
   runtimeMode = null,
@@ -421,6 +422,7 @@ export async function followUpWithSession({
       roles,
       resolvedMentions,
       skillContexts,
+      projectMemoryPrompt,
       goalMode,
       projectRoot,
       runtimeMode,
@@ -485,6 +487,7 @@ export async function followUpWithSession({
       roles,
       resolvedMentions,
       skillContexts,
+      projectMemoryPrompt,
       goalMode,
       model,
       timeoutMs,
@@ -540,6 +543,9 @@ export async function followUpWithSession({
     const skillsHint = skillContexts.length
       ? `\n【启用技能 Skills】\n${skillContexts.map(s => `### ${s.name}\n${s.instructions.slice(0, 1200)}`).join('\n\n')}`
       : '';
+    const memoryHint = typeof projectMemoryPrompt === 'string' && projectMemoryPrompt.trim()
+      ? `\n${projectMemoryPrompt.trim().slice(0, 3600)}`
+      : '';
     const goalHint = goalMode ? '\n【/goal 持续目标模式】请补充完整可验收的子任务以便持续自治闭环完成目标。' : '';
 
     const supervisor = new Agent({
@@ -552,7 +558,7 @@ export async function followUpWithSession({
         '2. 需要新增工作或调整方案：调用 add_tasks 追加不重名的新子任务（可用 dependsOn 依赖已有 planKey）。\n' +
         '3. 需要给手下已有任务传话/补充指令：调用 send_task_instruction。\n' +
         '4. 需要独立验收审查：调用 request_review。\n' +
-        '最后用自然简洁的中文向用户汇报。' + mentionHint + goalHint + skillsHint,
+        '最后用自然简洁的中文向用户汇报。' + mentionHint + goalHint + skillsHint + memoryHint,
     });
 
     const controller = new AgentController({

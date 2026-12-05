@@ -6,6 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Orca</title>
   <link rel="stylesheet" href="../node_modules/tom-select/dist/css/tom-select.min.css">
+  <link rel="stylesheet" href="../node_modules/@xterm/xterm/css/xterm.css">
   <link rel="stylesheet" href="./style.css">
   <script src="../node_modules/@highlightjs/cdn-assets/highlight.min.js" defer></script>
   <script src="../node_modules/fuse.js/dist/fuse.min.js" defer></script>
@@ -18,12 +19,19 @@
   <script src="./conversation-canvas.js" defer></script>
   <script src="../node_modules/tom-select/dist/js/tom-select.complete.min.js" defer></script>
   <script src="../node_modules/diff2html/bundles/js/diff2html.min.js" defer></script>
+  <script src="../node_modules/@xterm/xterm/lib/xterm.js" defer></script>
+  <script src="../node_modules/@xterm/addon-fit/lib/addon-fit.js" defer></script>
   <script src="./git-workbench.js" defer></script>
+  <script src="./terminal-panel.js" defer></script>
   <script src="./project-files.js" defer></script>
   <script src="./roles-panel.js" defer></script>
   <script src="./settings-panel.js" defer></script>
   <script src="./command-palette.js" defer></script>
   <script src="./task-templates.js" defer></script>
+  <script src="./automation-panel.js" defer></script>
+  <script src="./analytics-panel.js" defer></script>
+  <script src="./run-inspector.js" defer></script>
+  <script src="./composer-mentions.js" defer></script>
   <script src="./app.js" defer></script>
 </head>
 <body data-view="workspace">
@@ -60,6 +68,14 @@
         <button class="side-link-btn nav-row" data-view="canvas" title="会话分支图谱（脑图）">
           <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="3.5" cy="8" r="1.6"/><circle cx="12.5" cy="4.2" r="1.6"/><circle cx="12.5" cy="11.8" r="1.6"/><path d="M5.1 8H8a2 2 0 0 0 2-2V4.2h.9M5.1 8H8a2 2 0 0 1 2 2v1.8h.9"/></svg>
           <span class="nav-label">会话图谱</span>
+        </button>
+        <button class="side-link-btn nav-row" data-view="automation" title="定时自动化与项目记忆">
+          <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8.5" r="5.3"/><path d="M8 5.5v3l2.1 1.4M6 1.8h4"/></svg>
+          <span class="nav-label">自动化</span>
+        </button>
+        <button class="side-link-btn nav-row" data-view="analytics" title="用量与成本统计">
+          <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 13.5h11"/><rect x="3.5" y="7.8" width="2.2" height="5.7" rx="0.5"/><rect x="6.9" y="4.5" width="2.2" height="9" rx="0.5"/><rect x="10.3" y="2.6" width="2.2" height="10.9" rx="0.5"/></svg>
+          <span class="nav-label">用量统计</span>
         </button>
       </div>
     </nav>
@@ -126,6 +142,9 @@
         </button>
         <button id="open-canvas-btn" type="button" class="icon-btn" title="会话分支画布（脑图）" aria-label="切换会话分支画布" aria-pressed="false">
           <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="3.5" cy="8" r="1.6"/><circle cx="12.5" cy="4.2" r="1.6"/><circle cx="12.5" cy="11.8" r="1.6"/><path d="M5.1 8H8a2 2 0 0 0 2-2V4.2h.9M5.1 8H8a2 2 0 0 1 2 2v1.8h.9"/></svg>
+        </button>
+        <button id="topbar-export-md-btn" type="button" class="icon-btn" title="导出当前对话为 Markdown（已自动脱敏密钥）" aria-label="导出当前对话为 Markdown">
+          <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 2.5h6l3 3v8H3.5z"/><path d="M9.5 2.5v3h3M8 7.2v4.2M6 9.8l2 2 2-2"/></svg>
         </button>
         <button id="theme-toggle" class="icon-btn" title="切换浅色/深色主题" aria-label="切换主题">
           <svg class="ico ico-moon" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.2 9.6A5.5 5.5 0 1 1 6.4 2.8a4.4 4.4 0 0 0 6.8 6.8z"/></svg>
@@ -675,6 +694,159 @@
       </div>
     </section>
 
+    <!-- View 4: Automation Schedules & Project Memory -->
+    <section id="view-automation" class="view-pane automation-pane hidden" aria-label="自动化与项目记忆">
+      <div class="view-container">
+        <div class="view-header">
+          <div>
+            <h2>自动化与项目记忆</h2>
+            <p class="subtitle">用自然定时计划让 Orca 定期主动巡检项目，并沉淀跨对话自动注入的工程规则与避坑记忆。</p>
+          </div>
+          <div class="auto-subtabs" role="tablist">
+            <button id="auto-tab-schedules-btn" type="button" class="text-btn active">定时任务</button>
+            <button id="auto-tab-memory-btn" type="button" class="text-btn">项目记忆与规则</button>
+          </div>
+        </div>
+        <div id="auto-status-msg" class="auto-status-msg hidden"></div>
+
+        <!-- Tab 1: Cron Schedules -->
+        <div id="auto-pane-schedules" class="auto-tab-pane">
+          <div class="auto-form-card">
+            <div class="auto-presets-row">
+              <span class="auto-label-muted">快捷模板：</span>
+              <div id="auto-sched-presets" class="auto-presets-list"></div>
+            </div>
+            <div class="auto-form-grid">
+              <label class="tpl-var-field">
+                <span>任务名称</span>
+                <input id="auto-sched-name" type="text" placeholder="例如：每日代码与测试巡检">
+              </label>
+              <label class="tpl-var-field">
+                <span>Cron 表达式（分 时 日 月 周）</span>
+                <input id="auto-sched-cron" type="text" value="0 9 * * *" placeholder="0 9 * * *">
+              </label>
+            </div>
+            <div id="auto-sched-cron-preview" class="auto-cron-preview"></div>
+            <label class="tpl-var-field">
+              <span>触发时执行指令</span>
+              <textarea id="auto-sched-prompt" rows="3" placeholder="例如：运行项目测试套件并汇总今日待处理事项。"></textarea>
+            </label>
+            <div class="auto-form-foot">
+              <label class="tpl-check-row">
+                <input id="auto-sched-autopilot" type="checkbox" checked>
+                <span>无人值守运行（自动放行常规工具与本地交付，绝不 git push）</span>
+              </label>
+              <div class="btn-row">
+                <button id="auto-sched-cancel-btn" type="button" class="btn-secondary small hidden">取消编辑</button>
+                <button id="auto-sched-save-btn" type="button" class="btn-primary small">创建定时任务</button>
+              </div>
+            </div>
+          </div>
+          <div id="auto-sched-list" class="auto-card-list"></div>
+        </div>
+
+        <!-- Tab 2: Project Memory & Rules -->
+        <div id="auto-pane-memory" class="auto-tab-pane hidden">
+          <div class="auto-files-banner">
+            <span class="auto-label-muted">仓库自动发现规则文件：</span>
+            <div id="auto-mem-files" class="auto-files-list"></div>
+          </div>
+          <div class="auto-form-card">
+            <div class="auto-form-grid">
+              <label class="tpl-var-field">
+                <span>分类</span>
+                <select id="auto-mem-category" class="setting-control"></select>
+              </label>
+              <label class="tpl-var-field">
+                <span>规则/记忆标题</span>
+                <input id="auto-mem-title" type="text" placeholder="例如：严禁手写通用框架 / 构建前先跑测试">
+              </label>
+            </div>
+            <label class="tpl-var-field">
+              <span>规则详细内容（将自动脱敏并注入主控和所有子任务上下文）</span>
+              <textarea id="auto-mem-content" rows="3" placeholder="例如：渲染进程严格禁止 innerHTML，统一使用 createElement 与 textContent。"></textarea>
+            </label>
+            <div class="auto-form-foot">
+              <label class="tpl-check-row">
+                <input id="auto-mem-pinned" type="checkbox">
+                <span>置顶优先注入（长度受限时最先保留）</span>
+              </label>
+              <div class="btn-row">
+                <button id="auto-mem-cancel-btn" type="button" class="btn-secondary small hidden">取消编辑</button>
+                <button id="auto-mem-save-btn" type="button" class="btn-primary small">保存项目记忆</button>
+              </div>
+            </div>
+          </div>
+          <div id="auto-mem-list" class="auto-card-list"></div>
+          <details class="auto-mem-preview">
+            <summary>查看当前项目实际生效的 Prompt 注入内容预览</summary>
+            <pre id="auto-mem-preview-pre" class="auto-mem-preview-pre"></pre>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <!-- View 5: Usage, Cost & Efficiency Analytics -->
+    <section id="view-analytics" class="view-pane analytics-pane hidden" aria-label="用量与成本统计">
+      <div class="view-container">
+        <div class="view-header">
+          <div>
+            <h2>用量与成本统计</h2>
+            <p class="subtitle">聚合多日 Token 消耗、估算成本、Agent 分布与任务交付通过率。</p>
+          </div>
+          <div class="analytics-toolbar">
+            <div class="auto-subtabs" role="group" aria-label="统计范围">
+              <button type="button" class="text-btn analytics-scope-btn active" data-scope="project">当前项目</button>
+              <button type="button" class="text-btn analytics-scope-btn" data-scope="all">全部项目</button>
+            </div>
+            <div class="auto-subtabs" role="group" aria-label="时间范围">
+              <button type="button" class="text-btn analytics-range-btn" data-days="7">7 天</button>
+              <button type="button" class="text-btn analytics-range-btn active" data-days="14">14 天</button>
+              <button type="button" class="text-btn analytics-range-btn" data-days="30">30 天</button>
+            </div>
+            <button id="analytics-refresh-btn" type="button" class="btn-secondary small">↻ 刷新</button>
+          </div>
+        </div>
+
+        <div class="analytics-budget-bar">
+          <label class="analytics-budget-label" for="analytics-budget-input">
+            <span>每日预算预警阈值 (USD，0 为不提醒)：$</span>
+            <input id="analytics-budget-input" type="number" min="0" max="10000" step="0.5" placeholder="例如 5">
+          </label>
+          <button id="analytics-budget-save-btn" type="button" class="btn-secondary small">保存阈值</button>
+        </div>
+        <div id="analytics-budget-alert" class="analytics-budget-alert hidden" role="alert"></div>
+
+        <div id="analytics-kpis" class="analytics-kpi-grid"></div>
+
+        <div class="analytics-chart-card">
+          <div class="analytics-card-title">每日 Token 消耗趋势</div>
+          <div id="analytics-chart-host" class="analytics-chart-host"></div>
+        </div>
+
+        <div class="analytics-bottom-grid">
+          <div class="analytics-table-card">
+            <div class="analytics-card-title">按 Agent 用量分布</div>
+            <table class="analytics-table">
+              <thead>
+                <tr>
+                  <th>Agent</th>
+                  <th>Tokens</th>
+                  <th>估算成本</th>
+                  <th>条数</th>
+                </tr>
+              </thead>
+              <tbody id="analytics-agents-body"></tbody>
+            </table>
+          </div>
+          <div class="analytics-table-card">
+            <div class="analytics-card-title">高消耗 Run 排行（点击跳转会话）</div>
+            <div id="analytics-runs-list" class="analytics-runs-list"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
     <!-- Generic Host Pane for Workspace View Plugins -->
     <section id="view-plugin-host" class="view-pane plugin-view-host hidden" aria-label="插件工作区视图"></section>
 
@@ -771,6 +943,7 @@
           <div class="setting-group">
             <div class="setting-group-label">快捷键</div>
             <div class="setting-row compact-row"><div class="setting-info"><strong>命令面板与全局搜索</strong></div><kbd class="keycap">⌘ K</kbd></div>
+            <div class="setting-row compact-row"><div class="setting-info"><strong>切换嵌入式项目终端</strong></div><kbd class="keycap">⌘ J</kbd></div>
             <div class="setting-row compact-row"><div class="setting-info"><strong>新建对话线程</strong></div><kbd class="keycap">⌘ N</kbd></div>
             <div class="setting-row compact-row"><div class="setting-info"><strong>提交并发送</strong></div><kbd class="keycap">⌘ ↵</kbd></div>
             <div class="setting-row compact-row"><div class="setting-info"><strong>折叠 / 展开左侧栏</strong></div><kbd class="keycap">⌘ B</kbd></div>
@@ -1326,6 +1499,7 @@
     <header class="inspector-tabs" role="tablist">
       <button class="ins-tab active" data-tab="changes" role="tab" aria-selected="true">文件变更</button>
       <button class="ins-tab" data-tab="files" role="tab" aria-selected="false">文件</button>
+      <button class="ins-tab" data-tab="terminal" role="tab" aria-selected="false">终端</button>
       <button class="ins-tab" data-tab="agents" role="tab" aria-selected="false">团队</button>
       <button class="ins-tab" data-tab="events" role="tab" aria-selected="false">事件</button>
     </header>
@@ -1392,6 +1566,15 @@
           <div id="git-action-status" class="git-action-status hidden"></div>
         </div>
 
+        <!-- PR & CI Delivery Card -->
+        <div id="git-pr-box" class="git-pr-box hidden">
+          <div class="diff-section-title">
+            <span>PR 与 CI 交付</span>
+            <button id="git-pr-refresh-btn" type="button" class="text-btn" title="刷新 PR 与 CI 检查状态">↻ 检查 PR</button>
+          </div>
+          <div id="git-pr-body" class="git-pr-body"></div>
+        </div>
+
         <!-- Unified / Split Diff Preview -->
         <div id="diff-viewer-box" class="diff-viewer-box hidden">
           <div class="diff-viewer-head">
@@ -1428,6 +1611,22 @@
           </div>
           <pre id="file-viewer-body" class="file-viewer-body"></pre>
         </div>
+      </div>
+
+      <!-- Tab 1.8: Embedded Project Terminal & Quick Scripts (P0) -->
+      <div id="ins-terminal" class="ins-pane terminal-pane hidden">
+        <div class="term-toolbar">
+          <div id="term-tabs" class="term-tabs" role="tablist" aria-label="终端会话"></div>
+          <div class="btn-row term-actions">
+            <button id="term-new-btn" type="button" class="text-btn" title="新建终端会话">+ 新建</button>
+            <button id="term-clear-btn" type="button" class="text-btn" title="清屏">清屏</button>
+            <button id="term-widen-btn" type="button" class="text-btn" title="加宽或还原检查器面板">加宽</button>
+            <button id="term-send-chat-btn" type="button" class="text-btn accent" title="提取终端尾部输出发送到主对话，交给 Agent 排查">发报错给主 Agent</button>
+          </div>
+        </div>
+        <div id="term-scripts-bar" class="term-scripts-bar hidden" aria-label="项目快捷脚本"></div>
+        <div id="term-viewport" class="term-viewport"></div>
+        <div id="term-status-bar" class="term-status-bar">点击「+ 新建」或快捷脚本启动交互终端 (⌘J)</div>
       </div>
 
       <!-- Tab 2: Quick Team & Model Status -->

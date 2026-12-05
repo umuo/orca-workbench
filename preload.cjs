@@ -179,6 +179,56 @@ contextBridge.exposeInMainWorld('desktop', {
   saveTaskTemplate: template => ipcRenderer.invoke('templates:save', template),
   deleteTaskTemplate: templateId => ipcRenderer.invoke('templates:delete', templateId),
 
+  // PR & CI Delivery Workbench (Phase 2)
+  getPrStatus: () => ipcRenderer.invoke('git:pr_status'),
+  createPullRequest: payload => ipcRenderer.invoke('git:pr_create', payload),
+  getPrFailedCiLogs: payload => ipcRenderer.invoke('git:pr_failed_logs', payload),
+  openExternalUrl: url => ipcRenderer.invoke('git:open_external_url', url),
+
+  // Project Memory & Rules + Scheduled Tasks (P1.2 / P1.3)
+  listProjectMemory: opts => ipcRenderer.invoke('memory:list', opts),
+  saveProjectMemory: entry => ipcRenderer.invoke('memory:save', entry),
+  deleteProjectMemory: id => ipcRenderer.invoke('memory:delete', id),
+  toggleProjectMemory: payload => ipcRenderer.invoke('memory:toggle', payload),
+  listScheduledTasks: opts => ipcRenderer.invoke('scheduler:list', opts),
+  validateCronExpr: expr => ipcRenderer.invoke('scheduler:validate_cron', expr),
+  saveScheduledTask: task => ipcRenderer.invoke('scheduler:save', task),
+  deleteScheduledTask: id => ipcRenderer.invoke('scheduler:delete', id),
+  toggleScheduledTask: payload => ipcRenderer.invoke('scheduler:toggle', payload),
+  runScheduledTaskNow: id => ipcRenderer.invoke('scheduler:run_now', id),
+  onAutomationUpdated: callback => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('automation:updated', listener);
+    return () => ipcRenderer.removeListener('automation:updated', listener);
+  },
+
+  // Usage Analytics & Secret-Redacted Markdown Export (Phase 3)
+  getUsageAnalytics: opts => ipcRenderer.invoke('analytics:summary', opts),
+  exportConversationMarkdown: opts => ipcRenderer.invoke('export:conversation_markdown', opts),
+
+  // Embedded Project Terminal & Scripts (P0)
+  listTerminals: () => ipcRenderer.invoke('terminal:list'),
+  listProjectScripts: () => ipcRenderer.invoke('terminal:scripts'),
+  createTerminal: opts => ipcRenderer.invoke('terminal:create', opts),
+  writeTerminal: payload => ipcRenderer.invoke('terminal:write', payload),
+  resizeTerminal: payload => ipcRenderer.invoke('terminal:resize', payload),
+  killTerminal: sessionId => ipcRenderer.invoke('terminal:kill', sessionId),
+  getTerminalScrollback: sessionId => ipcRenderer.invoke('terminal:scrollback', sessionId),
+  getTerminalTail: payload => ipcRenderer.invoke('terminal:tail', payload),
+  onTerminalData: callback => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('terminal:data', listener);
+    return () => ipcRenderer.removeListener('terminal:data', listener);
+  },
+  onTerminalExit: callback => {
+    if (typeof callback !== 'function') return () => {};
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('terminal:exit', listener);
+    return () => ipcRenderer.removeListener('terminal:exit', listener);
+  },
+
   // Notifications & Real-time event stream push from main process
   getNotificationState: () => ipcRenderer.invoke('notifications:state'),
   onNotificationNavigate: callback => {
