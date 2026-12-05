@@ -437,11 +437,21 @@ function syncComposerModeControls(draft = currentDraft()) {
   const permBtn = el('composer-perm-btn');
   const permLabel = el('composer-perm-label');
   const permIcon = el('composer-perm-icon');
+  const isPlan = interactionMode === 'plan';
+  const isAutopilotActive = effectiveAutopilot && !isPlan;
   if (permBtn) {
     permBtn.dataset.mode = runtimeMode;
-    permBtn.title = `权限模式：${cfg.label}（${cfg.desc}）`;
+    permBtn.classList.toggle('is-plan', isPlan);
+    permBtn.classList.toggle('is-autopilot', isAutopilotActive);
+    permBtn.title = isPlan
+      ? '执行模式：Plan 仅规划（只分析不修改文件，按 Shift+Tab 切换）'
+      : (isAutopilotActive
+        ? '执行模式：无人值守 ⚡（全流程免审批，绝不 push；按 Shift+Tab 切换）'
+        : `执行模式：${cfg.label}（${cfg.desc}；按 Shift+Tab 切换）`);
   }
-  if (permLabel) permLabel.textContent = cfg.label;
+  if (permLabel) {
+    permLabel.textContent = isPlan ? 'Plan 仅规划' : (isAutopilotActive ? '无人值守 ⚡' : cfg.label);
+  }
   if (permIcon) permIcon.replaceChildren(createRuntimeModeSvg(runtimeMode));
 
   const group = el('composer-perm-radiogroup');
@@ -969,6 +979,7 @@ el('timeline-scroll').addEventListener('scroll', () => {
 
 let automationPanel = null;
 let analyticsPanel = null;
+let layoutShell = null;
 
 function switchView(target, settingsSection = null) {
   const prevView = currentView;
@@ -1009,11 +1020,7 @@ function switchView(target, settingsSection = null) {
     const show = isPluginTarget ? key === 'pluginHost' : key === target;
     pane.classList.toggle('hidden', !show);
   }
-  const openCanvasBtn = el('open-canvas-btn');
-  if (openCanvasBtn) {
-    openCanvasBtn.classList.toggle('active', target === 'canvas');
-    openCanvasBtn.setAttribute('aria-pressed', String(target === 'canvas'));
-  }
+  layoutShell?.syncTopbarViewSwitch?.(target);
 
   if (target === 'settings') {
     if (!wasSettings) prevInspectorOpen = !el('inspector').hidden;
@@ -1596,6 +1603,21 @@ const projectFileBrowser = window.createProjectFileBrowser({
   copyToClipboard: (txt, btn) => copyToClipboard(txt, btn),
   showSaveStatus: (msg, opts) => showSaveStatus(msg, opts),
   getProjectRoot: () => projectInfo?.rootPath || '',
+  onQuoteFileRange: ({ path: relPath, startLine, endLine }) => {
+    switchView('workspace');
+    const ta = el('draft');
+    if (!ta) return;
+    const rangeRef = `@${relPath}#L${startLine}${endLine > startLine ? `-L${endLine}` : ''} `;
+    const startPos = ta.selectionStart ?? ta.value.length;
+    const endPos = ta.selectionEnd ?? ta.value.length;
+    const prefix = startPos > 0 && !/\s$/.test(ta.value.slice(0, startPos)) ? ' ' : '';
+    ta.value = ta.value.slice(0, startPos) + prefix + rangeRef + ta.value.slice(endPos);
+    const caret = startPos + prefix.length + rangeRef.length;
+    ta.focus();
+    ta.setSelectionRange(caret, caret);
+    ta.dispatchEvent(new Event('input'));
+    showSaveStatus(`已引用 ${relPath}#L${startLine}${endLine > startLine ? `-L${endLine}` : ''}`, { duration: 1500 });
+  },
 });
 
 function renderTreeBreadcrumb(relDir) {
@@ -2430,6 +2452,7 @@ async function refreshProject() {
   if (typeof terminalPanel !== 'undefined') void terminalPanel?.refreshScripts?.();
   if (currentView === 'automation') void automationPanel?.refresh?.();
   if (currentView === 'analytics') void analyticsPanel?.refresh?.();
+  void layoutShell?.refreshSidebarUsagePill?.();
   notifyPluginViewSubscribers({ type: 'host.context_changed', context: getCurrentPluginHostContext() });
 }
 
@@ -2456,6 +2479,7 @@ async function applyProjectSwitchResult(info, { bindToCurrentDraft = true, openN
   if (typeof terminalPanel !== 'undefined') void terminalPanel?.refreshScripts?.();
   if (currentView === 'automation') void automationPanel?.refresh?.();
   if (currentView === 'analytics') void analyticsPanel?.refresh?.();
+  void layoutShell?.refreshSidebarUsagePill?.();
   notifyPluginViewSubscribers({ type: 'host.context_changed', context: getCurrentPluginHostContext() });
   if (!el('ins-files').classList.contains('hidden')) void loadProjectTree('');
   if (openNewChat) {
@@ -12809,6 +12833,7 @@ async function refreshActiveRun() {
       });
     }
     persistDrafts();
+    void layoutShell?.refreshSidebarUsagePill?.();
     return detail;
   } catch {
     return null;
@@ -13598,6 +13623,7 @@ const taskTemplatesModal = window.createTaskTemplatesModal({
   },
 });
 el('composer-templates-btn')?.addEventListener('click', () => {
+  closeComposerPopover('composer-plus-popover', 'composer-plus-btn');
   taskTemplatesModal.open({ tab: 'templates' });
 });
 
@@ -13740,6 +13766,14 @@ const commandPalette = window.createCommandPalette({
         run: () => void triggerExportConversationMarkdown(),
       },
       {
+        id: 'cmd-shortcuts',
+        title: '查看快捷键速查表',
+        subtitle: '浏览 Shift+Tab、⌘K、⌘J、⌘I 等全局快捷键',
+        shortcut: '⌘/',
+        keywords: 'shortcuts keyboard help kuaijiejian',
+        run: () => layoutShell?.openShortcutsModal?.(),
+      },
+      {
         id: 'cmd-settings',
         title: '打开应用设置',
         subtitle: '桌面通知、Dock 角标、模型配置、安全策略与插件管理',
@@ -13824,8 +13858,45 @@ analyticsPanel = window.createAnalyticsPanel({
   },
   onSettingsUpdated: saved => {
     appSettings = saved;
+    void layoutShell?.refreshSidebarUsagePill?.();
     showSaveStatus('✓ 已保存每日预算预警阈值', { duration: 1800 });
   },
+});
+
+layoutShell = window.createLayoutShell({
+  el,
+  desktop: window.desktop,
+  getProjectRoot: () => projectInfo?.rootPath || '',
+  getCurrentView: () => currentView,
+  switchView: (target, sec) => switchView(target, sec),
+  getCurrentDraft: () => currentDraft(),
+  setActiveConversationModes: patch => setActiveConversationModes(patch),
+  getEffectiveAutopilotMode: d => getEffectiveAutopilotMode(d),
+  getEffectiveInteractionMode: d => getEffectiveInteractionMode(d),
+  getEffectiveRuntimeMode: d => getEffectiveRuntimeMode(d),
+  showSaveStatus: (msg, opts) => showSaveStatus(msg, opts),
+  openInspectorTerminal: () => {
+    switchView('workspace');
+    const insp = el('inspector');
+    const termOpen = insp && !insp.hidden && !el('ins-terminal')?.classList.contains('hidden');
+    if (termOpen) {
+      showInspector(false);
+    } else {
+      showInspector(true);
+      switchInspectorTab('terminal');
+    }
+  },
+  cancelWideTerminal: () => terminalPanel?.toggleWide?.(false),
+  refreshDraftsList: () => displayDrafts({ skipAnimation: true }),
+});
+
+document.addEventListener('orca:send-to-terminal', async e => {
+  const command = e?.detail?.command || '';
+  if (!command) return;
+  showInspector(true);
+  switchInspectorTab('terminal');
+  await terminalPanel?.prefillCommand?.(command);
+  showSaveStatus('已填入项目终端，确认后按回车执行', { duration: 2000 });
 });
 
 async function triggerExportConversationMarkdown() {
@@ -13901,4 +13972,5 @@ window.desktop.history().then(records => {
   if (cur?.id) void refreshQueueState(cur.id);
   notifyPluginViewSubscribers({ type: 'host.context_changed', context: getCurrentPluginHostContext() });
   scheduleTaskBoardSidebarBadgeSync();
+  void layoutShell?.refreshSidebarUsagePill?.();
 }).catch(() => {});

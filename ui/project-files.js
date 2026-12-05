@@ -9,9 +9,36 @@
     copyToClipboard,
     showSaveStatus,
     getProjectRoot,
+    onQuoteFileRange,
   }) {
     let currentTreeDir = '';
     let lastViewedFileContent = '';
+    let currentViewedPath = '';
+    let selectedStartLine = null;
+    let selectedEndLine = null;
+
+    function syncLineSelectionUi() {
+      const bodyEl = el('file-viewer-body');
+      const quoteBtn = el('file-viewer-quote-btn');
+      const hasRange = Number.isInteger(selectedStartLine) && selectedStartLine > 0;
+      const start = hasRange ? Math.min(selectedStartLine, selectedEndLine || selectedStartLine) : null;
+      const end = hasRange ? Math.max(selectedStartLine, selectedEndLine || selectedStartLine) : null;
+
+      if (bodyEl) {
+        for (const row of bodyEl.querySelectorAll('.fv-line')) {
+          const ln = Number(row.dataset.line);
+          row.classList.toggle('is-selected', hasRange && ln >= start && ln <= end);
+        }
+      }
+      if (quoteBtn) {
+        if (hasRange && currentViewedPath && typeof onQuoteFileRange === 'function') {
+          quoteBtn.textContent = end > start ? `引用 L${start}-L${end}` : `引用 L${start}`;
+          quoteBtn.classList.remove('hidden');
+        } else {
+          quoteBtn.classList.add('hidden');
+        }
+      }
+    }
 
     function renderTreeBreadcrumb(relDir) {
       const wrap = el('file-tree-breadcrumb');
@@ -95,20 +122,26 @@
     async function openProjectFile(relPath, { startLine = null, endLine = null } = {}) {
       try {
         const res = await desktop.projectReadFile(relPath);
+        currentViewedPath = res.path || relPath;
+        selectedStartLine = Number.isInteger(startLine) && startLine > 0 ? startLine : null;
+        selectedEndLine = Number.isInteger(endLine) && endLine > 0 ? endLine : selectedStartLine;
         const lineTag = Number.isInteger(startLine)
           ? `#L${startLine}${Number.isInteger(endLine) && endLine !== startLine ? `-L${endLine}` : ''}`
           : '';
-        el('file-viewer-path').textContent = `${res.path || relPath}${lineTag}`;
+        el('file-viewer-path').textContent = `${currentViewedPath}${lineTag}`;
         const bodyEl = el('file-viewer-body');
         if (res.binary) {
           lastViewedFileContent = '';
+          selectedStartLine = null;
+          selectedEndLine = null;
           bodyEl.textContent = `二进制文件（${res.sizeBytes} 字节），暂不支持文本预览。`;
         } else {
           lastViewedFileContent = res.content || '';
           const displayText = lastViewedFileContent + (res.truncated ? '\n\n…（文件超过 200 KB，已截断显示）' : '');
           if (typeof root.renderHighlightedCodeLinesInto === 'function') {
-            const firstHl = root.renderHighlightedCodeLinesInto(bodyEl, displayText, res.path || relPath, { startLine, endLine });
+            const firstHl = root.renderHighlightedCodeLinesInto(bodyEl, displayText, currentViewedPath, { startLine, endLine });
             el('file-viewer-box').classList.remove('hidden');
+            syncLineSelectionUi();
             if (firstHl) {
               requestAnimationFrame(() => firstHl.scrollIntoView({ block: 'center', behavior: 'smooth' }));
             }
@@ -116,6 +149,7 @@
           }
           bodyEl.textContent = displayText;
         }
+        syncLineSelectionUi();
         el('file-viewer-box').classList.remove('hidden');
       } catch (err) {
         const msg = String(err?.message || '未知错误');
@@ -210,10 +244,37 @@
       if (refreshBtn) refreshBtn.onclick = () => void loadProjectTree(currentTreeDir);
       const copyBtn = el('file-viewer-copy');
       if (copyBtn) copyBtn.onclick = () => copyToClipboard(lastViewedFileContent, copyBtn);
+      const quoteBtn = el('file-viewer-quote-btn');
+      if (quoteBtn) {
+        quoteBtn.onclick = () => {
+          if (!currentViewedPath || !Number.isInteger(selectedStartLine)) return;
+          const start = Math.min(selectedStartLine, selectedEndLine || selectedStartLine);
+          const end = Math.max(selectedStartLine, selectedEndLine || selectedStartLine);
+          onQuoteFileRange?.({ path: currentViewedPath, startLine: start, endLine: end });
+        };
+      }
+      el('file-viewer-body')?.addEventListener('click', e => {
+        const lnEl = e.target?.closest?.('.fv-ln');
+        const rowEl = lnEl?.closest?.('.fv-line');
+        if (!rowEl) return;
+        const clickedLine = Number(rowEl.dataset.line);
+        if (!Number.isInteger(clickedLine) || clickedLine <= 0) return;
+        if (e.shiftKey && Number.isInteger(selectedStartLine) && selectedStartLine > 0) {
+          selectedEndLine = clickedLine;
+        } else {
+          selectedStartLine = clickedLine;
+          selectedEndLine = clickedLine;
+        }
+        syncLineSelectionUi();
+      });
       const closeBtn = el('file-viewer-close');
       if (closeBtn) {
         closeBtn.onclick = () => {
           lastViewedFileContent = '';
+          currentViewedPath = '';
+          selectedStartLine = null;
+          selectedEndLine = null;
+          syncLineSelectionUi();
           el('file-viewer-box')?.classList.add('hidden');
         };
       }
@@ -254,6 +315,10 @@
       clearFileViewer: () => {
         currentTreeDir = '';
         lastViewedFileContent = '';
+        currentViewedPath = '';
+        selectedStartLine = null;
+        selectedEndLine = null;
+        syncLineSelectionUi();
         el('file-viewer-box')?.classList.add('hidden');
       },
     };

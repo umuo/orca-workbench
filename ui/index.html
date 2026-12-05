@@ -7,7 +7,10 @@
   <title>Orca</title>
   <link rel="stylesheet" href="../node_modules/tom-select/dist/css/tom-select.min.css">
   <link rel="stylesheet" href="../node_modules/@xterm/xterm/css/xterm.css">
+  <link rel="stylesheet" href="./styles/tokens.css">
   <link rel="stylesheet" href="./style.css">
+  <link rel="stylesheet" href="./styles/terminal-pr.css">
+  <link rel="stylesheet" href="./styles/automation-analytics.css">
   <script src="../node_modules/@highlightjs/cdn-assets/highlight.min.js" defer></script>
   <script src="../node_modules/fuse.js/dist/fuse.min.js" defer></script>
   <script src="./markdown.js" defer></script>
@@ -32,6 +35,7 @@
   <script src="./analytics-panel.js" defer></script>
   <script src="./run-inspector.js" defer></script>
   <script src="./composer-mentions.js" defer></script>
+  <script src="./layout-shell.js" defer></script>
   <script src="./app.js" defer></script>
 </head>
 <body data-view="workspace">
@@ -51,31 +55,11 @@
         <span class="nav-label">新建对话</span>
         <kbd>⌘N</kbd>
       </button>
-      <label class="nav-row nav-search" for="search-threads">
-        <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7.2" cy="7.2" r="4.4"/><path d="m10.5 10.5 3 3"/></svg>
-        <input id="search-threads" class="search-input" type="search" placeholder="搜索对话" aria-label="搜索对话线程">
-      </label>
       <div id="sidebar-plugin-views" class="sidebar-plugin-views hidden" aria-label="插件视图入口"></div>
       <div class="sidebar-quick-links">
-        <button class="side-link-btn nav-row" data-view="roles" title="职位配置">
-          <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.4"/><path d="M10.4 8v.9a1.8 1.8 0 0 0 3.6 0V8a6 6 0 1 0-2.4 4.8"/></svg>
-          <span class="nav-label">职位</span>
-        </button>
-        <button class="side-link-btn nav-row" data-view="team" title="本地执行团队">
-          <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="6" cy="5.6" r="2.4"/><path d="M1.9 13.4a4.1 4.1 0 0 1 8.2 0"/><path d="M10.6 3.3a2.4 2.4 0 0 1 0 4.6M12.1 9.7a4.1 4.1 0 0 1 2 3.7"/></svg>
-          <span class="nav-label">团队</span>
-        </button>
-        <button class="side-link-btn nav-row" data-view="canvas" title="会话分支图谱（脑图）">
-          <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="3.5" cy="8" r="1.6"/><circle cx="12.5" cy="4.2" r="1.6"/><circle cx="12.5" cy="11.8" r="1.6"/><path d="M5.1 8H8a2 2 0 0 0 2-2V4.2h.9M5.1 8H8a2 2 0 0 1 2 2v1.8h.9"/></svg>
-          <span class="nav-label">会话图谱</span>
-        </button>
         <button class="side-link-btn nav-row" data-view="automation" title="定时自动化与项目记忆">
           <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8.5" r="5.3"/><path d="M8 5.5v3l2.1 1.4M6 1.8h4"/></svg>
           <span class="nav-label">自动化</span>
-        </button>
-        <button class="side-link-btn nav-row" data-view="analytics" title="用量与成本统计">
-          <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 13.5h11"/><rect x="3.5" y="7.8" width="2.2" height="5.7" rx="0.5"/><rect x="6.9" y="4.5" width="2.2" height="9" rx="0.5"/><rect x="10.3" y="2.6" width="2.2" height="10.9" rx="0.5"/></svg>
-          <span class="nav-label">用量统计</span>
         </button>
       </div>
     </nav>
@@ -85,10 +69,17 @@
         <span class="sidebar-projects-title">项目</span>
         <div class="sidebar-projects-actions">
           <span id="thread-count" class="count-badge">0</span>
+          <button id="toggle-thread-filter-btn" class="workspace-add-btn" type="button" title="筛选当前列表对话" aria-label="筛选对话" aria-expanded="false">
+            <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7.2" cy="7.2" r="4.2"/><path d="m10.5 10.5 3 3"/></svg>
+          </button>
           <button id="add-project-btn" class="workspace-add-btn" type="button" title="添加项目：打开本地目录 / 新建项目 / 拉取远程仓库" aria-label="添加项目">
             <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 5a1.5 1.5 0 0 1 1.5-1.5h2.7l1.5 1.6h4.8A1.5 1.5 0 0 1 14 6.6v4.9A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5z"/><path d="M8 7v3.6M6.2 8.8h3.6"/></svg>
           </button>
         </div>
+      </div>
+      <div id="sidebar-filter-row" class="sidebar-filter-row hidden">
+        <input id="search-threads" class="search-input" type="search" placeholder="筛选项目或对话…" aria-label="搜索对话线程">
+        <button id="close-thread-filter-btn" class="sidebar-filter-close" type="button" title="关闭筛选 (Esc)" aria-label="关闭筛选">×</button>
       </div>
       <div id="sidebar-error" class="sidebar-error hidden" role="alert" aria-live="assertive">
         <span id="sidebar-error-text" class="sidebar-error-text"></span>
@@ -98,6 +89,23 @@
     </div>
 
     <div class="sidebar-bottom">
+      <div class="sidebar-util-row" aria-label="团队与职位配置">
+        <button class="side-link-btn sidebar-util-chip" data-view="roles" title="职位配置">
+          <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.4"/><path d="M10.4 8v.9a1.8 1.8 0 0 0 3.6 0V8a6 6 0 1 0-2.4 4.8"/></svg>
+          <span class="nav-label">职位</span>
+        </button>
+        <button class="side-link-btn sidebar-util-chip" data-view="team" title="本地执行团队">
+          <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="6" cy="5.6" r="2.4"/><path d="M1.9 13.4a4.1 4.1 0 0 1 8.2 0"/><path d="M10.6 3.3a2.4 2.4 0 0 1 0 4.6M12.1 9.7a4.1 4.1 0 0 1 2 3.7"/></svg>
+          <span class="nav-label">团队</span>
+        </button>
+      </div>
+      <button id="sidebar-usage-pill" class="side-link-btn sidebar-usage-pill" data-view="analytics" title="查看用量与成本统计">
+        <span class="sidebar-usage-top">
+          <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 13.5h11"/><rect x="3.5" y="7.8" width="2.2" height="5.7" rx="0.5"/><rect x="6.9" y="4.5" width="2.2" height="9" rx="0.5"/><rect x="10.3" y="2.6" width="2.2" height="10.9" rx="0.5"/></svg>
+          <span id="sidebar-usage-label" class="sidebar-usage-text">今日 $0.00 · 0 tok</span>
+        </span>
+        <span id="sidebar-usage-bar" class="sidebar-usage-bar hidden"><i id="sidebar-usage-fill"></i></span>
+      </button>
       <button id="open-settings" class="sidebar-settings-btn nav-row">
         <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M12.66 6.49 L14.19 6.82 L14.19 9.18 L12.66 9.51 L12.37 10.22 L13.21 11.54 L11.54 13.21 L10.22 12.37 L9.51 12.66 L9.18 14.19 L6.82 14.19 L6.49 12.66 L5.78 12.37 L4.46 13.21 L2.79 11.54 L3.63 10.22 L3.34 9.51 L1.81 9.18 L1.81 6.82 L3.34 6.49 L3.63 5.78 L2.79 4.46 L4.46 2.79 L5.78 3.63 L6.49 3.34 L6.82 1.81 L9.18 1.81 L9.51 3.34 L10.22 3.63 L11.54 2.79 L13.21 4.46 L12.37 5.78Z"/><circle cx="8" cy="8" r="2"/></svg>
         <span class="nav-label">设置</span>
@@ -135,26 +143,44 @@
         <span id="run-status-pill" class="pill hidden"></span>
       </div>
       <div class="topbar-actions">
+        <div id="topbar-view-switch" class="topbar-view-switch" role="group" aria-label="工作区视图切换">
+          <button id="topbar-view-chat-btn" type="button" class="topbar-seg-btn active" title="对话主视图">对话</button>
+          <button id="open-canvas-btn" type="button" class="topbar-seg-btn" title="会话分支图谱（脑图）" aria-label="切换会话分支画布" aria-pressed="false">图谱</button>
+        </div>
         <button id="cmd-palette-trigger" type="button" class="cmd-palette-trigger" title="打开命令面板与全局搜索 (⌘K)" aria-label="打开命令面板与全局搜索">
           <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="m10.4 10.4 3.2 3.2"/></svg>
           <span>搜索 / 命令</span>
           <kbd class="topbar-kbd">⌘K</kbd>
         </button>
-        <button id="open-canvas-btn" type="button" class="icon-btn" title="会话分支画布（脑图）" aria-label="切换会话分支画布" aria-pressed="false">
-          <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="3.5" cy="8" r="1.6"/><circle cx="12.5" cy="4.2" r="1.6"/><circle cx="12.5" cy="11.8" r="1.6"/><path d="M5.1 8H8a2 2 0 0 0 2-2V4.2h.9M5.1 8H8a2 2 0 0 1 2 2v1.8h.9"/></svg>
+        <button id="topbar-terminal-btn" type="button" class="icon-btn" title="切换嵌入式项目终端 (⌘J)" aria-label="切换嵌入式项目终端">
+          <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.8" y="2.8" width="12.4" height="10.4" rx="2"/><path d="m4.8 6.3 2 1.7-2 1.7M8.6 10h2.6"/></svg>
         </button>
-        <button id="topbar-export-md-btn" type="button" class="icon-btn" title="导出当前对话为 Markdown（已自动脱敏密钥）" aria-label="导出当前对话为 Markdown">
-          <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 2.5h6l3 3v8H3.5z"/><path d="M9.5 2.5v3h3M8 7.2v4.2M6 9.8l2 2 2-2"/></svg>
-        </button>
-        <button id="theme-toggle" class="icon-btn" title="切换浅色/深色主题" aria-label="切换主题">
-          <svg class="ico ico-moon" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.2 9.6A5.5 5.5 0 1 1 6.4 2.8a4.4 4.4 0 0 0 6.8 6.8z"/></svg>
-          <svg class="ico ico-sun" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.7"/><path d="M8 1.6v1.6M8 12.8v1.6M1.6 8h1.6M12.8 8h1.6M3.5 3.5l1.1 1.1M11.4 11.4l1.1 1.1M3.5 12.5l1.1-1.1M11.4 4.6l1.1-1.1"/></svg>
-        </button>
-        <button id="toggle" class="icon-btn inspector-toggle" aria-controls="inspector" aria-expanded="false" title="检查器：文件变更 / 文件 / 团队 / 事件 (⌘I)" aria-label="切换检查器">
+        <button id="toggle" class="icon-btn inspector-toggle" aria-controls="inspector" aria-expanded="false" title="检查器：文件变更 / 文件 / 终端 / 团队 / 事件 (⌘I)" aria-label="切换检查器">
           <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="2.5"/><path d="M9.8 2.5v11"/></svg>
           <span class="sr-only">检查器</span>
           <span id="topbar-diff-count" class="mini-badge hidden">0</span>
         </button>
+        <div id="topbar-more-wrap" class="topbar-more-wrap">
+          <button id="topbar-more-btn" type="button" class="icon-btn" title="更多视图与工具" aria-label="更多视图与工具" aria-expanded="false" aria-haspopup="menu">
+            <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="3.5" cy="8" r="1.1"/><circle cx="8" cy="8" r="1.1"/><circle cx="12.5" cy="8" r="1.1"/></svg>
+          </button>
+          <div id="topbar-more-menu" class="composer-popover topbar-more-menu hidden" role="menu" aria-label="会话工具菜单">
+            <button id="topbar-export-md-btn" type="button" class="composer-popover-item" role="menuitem" title="导出当前对话为 Markdown（已自动脱敏密钥）">
+              <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 2.5h6l3 3v8H3.5z"/><path d="M9.5 2.5v3h3M8 7.2v4.2M6 9.8l2 2 2-2"/></svg>
+              <span>导出对话为 Markdown</span>
+            </button>
+            <button id="theme-toggle" type="button" class="composer-popover-item" role="menuitem" title="切换浅色/深色主题" aria-label="切换主题">
+              <svg class="ico ico-moon" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.2 9.6A5.5 5.5 0 1 1 6.4 2.8a4.4 4.4 0 0 0 6.8 6.8z"/></svg>
+              <svg class="ico ico-sun" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.7"/><path d="M8 1.6v1.6M8 12.8v1.6M1.6 8h1.6M12.8 8h1.6M3.5 3.5l1.1 1.1M11.4 11.4l1.1 1.1M3.5 12.5l1.1-1.1M11.4 4.6l1.1-1.1"/></svg>
+              <span>切换浅色 / 深色主题</span>
+            </button>
+            <button id="topbar-shortcuts-btn" type="button" class="composer-popover-item" role="menuitem" title="查看快捷键速查表 (⌘/)">
+              <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3.5" width="12" height="9" rx="1.6"/><path d="M4.5 6.5h1M7 6.5h2M10.5 6.5h1M5.5 9.5h5"/></svg>
+              <span>快捷键速查</span>
+              <kbd>⌘/</kbd>
+            </button>
+          </div>
+        </div>
       </div>
     </header>
 
@@ -330,13 +356,27 @@
                 <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M10.5 2.5 5.5 13.5"/></svg>
                 <span>插入 /技能与命令</span>
               </button>
+              <button type="button" id="composer-templates-btn" class="composer-popover-item" role="menuitem" title="打开可复用任务模板与批量派发队列">
+                <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="3" y="2.5" width="9.5" height="10.5" rx="1.6"/><path d="M5.5 6h4.5M5.5 8.8h4.5M2 5.5v7.2A1.8 1.8 0 0 0 3.8 14.5h6.7"/></svg>
+                <span>任务模板与批量派发</span>
+              </button>
             </div>
 
-            <!-- 4-Segment Permissions Mode Popover (T3 Code ComposerPermissionsSection style) -->
-            <div id="composer-perm-popover" class="composer-popover composer-perm-popover hidden" role="dialog" aria-label="权限模式">
+            <!-- Unified Execution Autonomy Popover (Plan + Permissions + Autopilot) -->
+            <div id="composer-perm-popover" class="composer-popover composer-perm-popover hidden" role="dialog" aria-label="执行与权限模式">
               <div class="perm-pop-head">
-                <span class="perm-pop-title">权限模式</span>
+                <span class="perm-pop-title">执行与权限模式</span>
                 <button type="button" id="composer-perm-reset" class="perm-reset-btn hidden">恢复默认</button>
+              </div>
+              <div class="perm-quick-modes">
+                <button type="button" id="composer-plan-btn" class="perm-quick-btn composer-plan-chip" aria-pressed="false" title="切换 Plan 仅规划模式（只分析制定方案，不修改文件）">
+                  <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="2.5" width="11" height="11" rx="2"/><path d="M5.2 6h5.6M5.2 8.8h5.6M5.2 11.4h3.6"/></svg>
+                  <span>Plan 仅规划</span>
+                </button>
+                <button type="button" id="composer-autopilot-btn" class="perm-quick-btn composer-autopilot-chip" aria-pressed="false" title="无人值守（免审批托管）：自动放行工具权限、本地合并无冲突分支并自动验收交付">
+                  <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M9.2 1.8 4 8.8h3.7L6.8 14.2 12 7.2H8.3l.9-5.4Z"/></svg>
+                  <span>无人值守</span>
+                </button>
               </div>
               <div id="composer-perm-radiogroup" class="perm-segmented" role="radiogroup" aria-label="权限档位">
                 <button type="button" class="perm-seg-btn" role="radio" data-mode="approval-required" aria-checked="false" aria-label="监督">
@@ -356,6 +396,7 @@
                 <strong id="perm-preview-title" class="perm-preview-title">自动改文件</strong>
                 <span id="perm-preview-desc" class="perm-preview-desc">工作区内读写与编辑自动放行，执行命令前询问。</span>
               </div>
+              <div class="perm-hint-foot">提示：在输入框按 Shift+Tab 可循环切换模式</div>
             </div>
 
             <!-- Work Mode Selector Popover -->
@@ -467,17 +508,9 @@
                 <button type="button" id="composer-plus-btn" class="meta-pill icon-pill composer-plus-btn" aria-expanded="false" aria-controls="composer-plus-popover" title="添加附件、@引用或 /技能" aria-label="添加附件、@引用或 /技能">
                   <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>
                 </button>
-                <button type="button" id="composer-perm-btn" class="meta-pill composer-perm-chip" aria-expanded="false" aria-controls="composer-perm-popover" title="切换当前会话权限模式">
+                <button type="button" id="composer-perm-btn" class="meta-pill composer-perm-chip" aria-expanded="false" aria-controls="composer-perm-popover" title="切换执行与权限模式 (Shift+Tab)">
                   <span id="composer-perm-icon" class="perm-chip-ico" aria-hidden="true"></span>
                   <span id="composer-perm-label">自动改文件</span>
-                </button>
-                <button type="button" id="composer-plan-btn" class="meta-pill composer-plan-chip" aria-pressed="false" title="切换 Plan 仅规划模式（只分析制定方案，不修改文件）">
-                  <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="2.5" width="11" height="11" rx="2"/><path d="M5.2 6h5.6M5.2 8.8h5.6M5.2 11.4h3.6"/></svg>
-                  <span>Plan</span>
-                </button>
-                <button type="button" id="composer-autopilot-btn" class="meta-pill composer-autopilot-chip" aria-pressed="false" title="无人值守（免审批托管）：自动放行工具权限、本地合并无冲突分支并自动验收交付">
-                  <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M9.2 1.8 4 8.8h3.7L6.8 14.2 12 7.2H8.3l.9-5.4Z"/></svg>
-                  <span>无人值守</span>
                 </button>
                 <button type="button" id="composer-settings-btn" class="meta-pill composer-mode-btn" aria-expanded="false" aria-controls="composer-settings-popover" title="切换工作模式（单 Agent / 多 Agent 编排 / 双 Agent 协作）" aria-label="工作模式">
                   <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="3" width="4.5" height="4.5" rx="1.2"/><rect x="9" y="3" width="4.5" height="4.5" rx="1.2"/><rect x="2.5" y="8.5" width="11" height="4.5" rx="1.2"/></svg>
@@ -485,10 +518,6 @@
                 </button>
                 <button type="button" id="composer-duo-chip" class="meta-pill composer-duo-chip hidden" aria-expanded="false" aria-controls="duo-config-popover" title="点击修改双 Agent 协作角色、预设与验收标准">
                   <span id="composer-duo-chip-label">双 Agent · 未配置</span>
-                </button>
-                <button type="button" id="composer-templates-btn" class="meta-pill composer-templates-btn" title="打开可复用任务模板与批量派发队列" aria-label="任务模板与批量派发">
-                  <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="3" y="2.5" width="9.5" height="10.5" rx="1.6"/><path d="M5.5 6h4.5M5.5 8.8h4.5M2 5.5v7.2A1.8 1.8 0 0 0 3.8 14.5h6.7"/></svg>
-                  <span>模板 / 批量</span>
                 </button>
                 <span id="saved" class="saved-hint" role="status" aria-live="polite"></span>
               </div>
@@ -1496,6 +1525,17 @@
 
   <!-- RIGHT PANEL: File Changes & Diff Viewer by Default (Codex Desktop style) -->
   <aside id="inspector" class="inspector">
+    <div
+      id="inspector-resizer"
+      class="inspector-resizer"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="拖拽调整右侧面板宽度（双击恢复默认）"
+      aria-valuemin="300"
+      aria-valuemax="760"
+      aria-valuenow="380"
+      tabindex="0"
+    ></div>
     <header class="inspector-tabs" role="tablist">
       <button class="ins-tab active" data-tab="changes" role="tab" aria-selected="true">文件变更</button>
       <button class="ins-tab" data-tab="files" role="tab" aria-selected="false">文件</button>
@@ -1605,6 +1645,7 @@
           <div class="diff-viewer-head">
             <strong id="file-viewer-path"></strong>
             <div class="btn-row">
+              <button id="file-viewer-quote-btn" type="button" class="text-btn accent hidden" title="将选中行引用插入输入框">引用代码</button>
               <button id="file-viewer-copy" type="button" class="text-btn">复制</button>
               <button id="file-viewer-close" type="button" class="text-btn">收起</button>
             </div>
@@ -1983,6 +2024,28 @@
             <button id="batch-start-btn" type="button" class="btn-primary small" disabled>开始批量派发 (0)</button>
           </div>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Keyboard Shortcuts Quick Reference Modal (⌘/) -->
+  <div id="shortcuts-modal-backdrop" class="cmd-palette-backdrop hidden" role="dialog" aria-modal="true" aria-label="快捷键速查表">
+    <div class="cmd-palette-dialog shortcuts-modal">
+      <div class="tpl-modal-head">
+        <strong>快捷键速查</strong>
+        <button id="shortcuts-modal-close" type="button" class="text-btn">关闭</button>
+      </div>
+      <div class="shortcuts-grid">
+        <div class="shortcut-row"><span>新建对话</span><kbd>⌘ N</kbd></div>
+        <div class="shortcut-row"><span>命令面板与全局搜索</span><kbd>⌘ K</kbd></div>
+        <div class="shortcut-row"><span>切换执行模式</span><kbd>Shift + Tab</kbd></div>
+        <div class="shortcut-row"><span>发送消息 / 排队</span><kbd>⌘ ↵</kbd></div>
+        <div class="shortcut-row"><span>展开 / 折叠左侧栏</span><kbd>⌘ B</kbd></div>
+        <div class="shortcut-row"><span>切换右侧检查器</span><kbd>⌘ I</kbd></div>
+        <div class="shortcut-row"><span>切换嵌入式项目终端</span><kbd>⌘ J</kbd></div>
+        <div class="shortcut-row"><span>打开应用设置</span><kbd>⌘ ,</kbd></div>
+        <div class="shortcut-row"><span>快捷键速查表</span><kbd>⌘ /</kbd></div>
+        <div class="shortcut-row"><span>关闭弹层 / 清空筛选</span><kbd>Esc</kbd></div>
       </div>
     </div>
   </div>

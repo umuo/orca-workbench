@@ -209,6 +209,8 @@
     }
   }
 
+  const SHELL_CODE_LANGS = new Set(['sh', 'bash', 'zsh', 'shell', 'console']);
+
   function buildCodeBlock(lang, codeText, { plainOnly = false } = {}) {
     const wrap = document.createElement('div');
     wrap.className = 'md-code-block';
@@ -217,13 +219,31 @@
     head.className = 'md-code-head';
     const badge = document.createElement('span');
     badge.className = 'md-code-lang';
+    const normLang = String(lang || '').trim().toLowerCase();
     badge.textContent = lang || 'text';
+    const actions = document.createElement('div');
+    actions.className = 'md-code-actions';
+    if (!plainOnly && SHELL_CODE_LANGS.has(normLang) && String(codeText || '').trim()) {
+      const runBtn = document.createElement('button');
+      runBtn.type = 'button';
+      runBtn.className = 'text-btn md-run-term-btn';
+      runBtn.title = '填入项目终端（不会自动回车执行）';
+      runBtn.textContent = '填入终端';
+      runBtn.onclick = () => {
+        wrap.dispatchEvent(new CustomEvent('orca:send-to-terminal', {
+          bubbles: true,
+          detail: { command: String(codeText || '').trim() },
+        }));
+      };
+      actions.append(runBtn);
+    }
     const copyBtn = document.createElement('button');
     copyBtn.type = 'button';
     copyBtn.className = 'text-btn md-copy-btn';
     copyBtn.textContent = '复制';
     copyBtn.onclick = () => copyText(codeText, copyBtn);
-    head.append(badge, copyBtn);
+    actions.append(copyBtn);
+    head.append(badge, actions);
 
     const pre = document.createElement('pre');
     const code = document.createElement('code');

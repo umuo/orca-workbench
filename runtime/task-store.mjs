@@ -10,12 +10,9 @@ import {
   INTERACTION_MODES,
   normalizeApprovalDecision,
 } from './permission-policy.mjs';
-import { BUILTIN_TASK_TEMPLATES, sanitizeTaskTemplate } from './task-templates.mjs';
-import {
-  composeProjectMemoryPrompt,
-  discoverProjectInstructionFiles,
-  sanitizeMemoryEntry,
-} from './project-memory.mjs';
+import { createAutomationRepo } from './store/automation-repo.mjs';
+import { createAnalyticsRepo } from './store/analytics-repo.mjs';
+import { createSearchRepo } from './store/search-repo.mjs';
 
 const NORMALIZE_ROOT_CACHE_TTL_MS = 10000;
 const NORMALIZE_ROOT_CACHE_MAX = 256;
@@ -74,12 +71,19 @@ export function assertTransition(fromState, toState) {
 }
 
 export class TaskStore {
+  #automationRepo;
+  #analyticsRepo;
+  #searchRepo;
+
   constructor(file, options = {}) {
     this.db = new DatabaseSync(file);
     this.policy = { ...DEFAULT_POLICY, ...(options.policy ?? {}) };
     this.listeners = new Set();
     this.activeTestsByRun = new Map();
     this.#initSchema();
+    this.#automationRepo = createAutomationRepo({ db: this.db, normalizeProjectRootPath });
+    this.#analyticsRepo = createAnalyticsRepo({ db: this.db, normalizeProjectRootPath });
+    this.#searchRepo = createSearchRepo({ db: this.db, normalizeProjectRootPath });
     this.#seedDefaultRoles();
     this.#reconcileOnBoot();
   }
@@ -5496,771 +5500,70 @@ export class TaskStore {
    * Cross-conversation full-text search across conversations, messages, tasks, and artifacts (Stage 3).
    * Empty query returns pending approvals/deliveries plus recent active conversations for instant navigation.
    */
-  searchWorkspaceContent(query, { projectRoot = null, limit = 30 } = {}) {
-    const rawQuery = String(query ?? '').trim().slice(0, 200);
-    const cappedLimit = Math.min(60, Math.max(5, Number(limit || 30) || 30));
-    const normActiveRoot = normalizeProjectRootPath(projectRoot);
-    const tokens = rawQuery
-      ? rawQuery.split(/\s+/).map(s => s.trim()).filter(Boolean).slice(0, 6)
-      : [];
-
-    const buildSnippet = (rawText, maxLen = 120) => {
-      const clean = redactSecrets(String(rawText ?? '').replace(/\s+/g, ' ').trim());
-      if (!clean) return '';
-      if (!tokens.length || clean.length <= maxLen) return clean.slice(0, maxLen);
-      const lower = clean.toLowerCase();
-      let firstIdx = -1;
-      for (const tok of tokens) {
-        const idx = lower.indexOf(tok.toLowerCase());
-        if (idx >= 0 && (firstIdx < 0 || idx < firstIdx)) firstIdx = idx;
-      }
-      if (firstIdx < 0) return clean.slice(0, maxLen);
-      const start = Math.max(0, firstIdx - 28);
-      const end = Math.min(clean.length, start + maxLen);
-      return `${start > 0 ? '…' : ''}${clean.slice(start, end)}${end < clean.length ? '…' : ''}`;
-    };
-
-    const escapeLike = s => String(s).replace(/[\\%_]/g, '\\$&');
-    const buildLikeAll = colExpr => ({
-      sql: tokens.map(() => `LOWER(COALESCE(${colExpr}, '')) LIKE LOWER(?) ESCAPE '\\'`).join(' AND '),
-      params: tokens.map(t => `%${escapeLike(t)}%`),
-    });
-
-    const isSameProject = rowRoot => {
-      if (!normActiveRoot || !rowRoot) return false;
-      return normalizeProjectRootPath(rowRoot) === normActiveRoot;
-    };
-
-    if (!tokens.length) {
-      const items = [];
-      const approvals = this.db.prepare(`
-        SELECT a.id, a.run_id, a.task_id, a.title, a.description, a.created,
-               r.conversation AS conversation_id, COALESCE(c.project_root, r.project_root) AS project_root
-        FROM sa_approvals a
-        LEFT JOIN sa_runs r ON r.id = a.run_id
-        LEFT JOIN sa_conversations c ON c.id = r.conversation
-        WHERE a.decision = 'pending'
-          AND COALESCE(c.archived, 0) = 0
-        ORDER BY a.created DESC
-        LIMIT 8
-      `).all();
-      for (const ap of approvals) {
-        items.push({
-          kind: 'approval',
-          id: ap.id,
-          approvalId: ap.id,
-          runId: ap.run_id || null,
-          taskId: ap.task_id || null,
-          conversationId: ap.conversation_id || null,
-          title: ap.title || '待人工审批',
-          snippet: buildSnippet(ap.description || '点击直达审批卡片'),
-          projectRoot: ap.project_root || null,
-          timestamp: ap.created || '',
-        });
-      }
-
-      const deliveries = this.db.prepare(`
-        SELECT d.id, d.run_id, d.title, d.summary, d.updated,
-               COALESCE(NULLIF(TRIM(d.conversation_id), ''), r.conversation) AS conversation_id,
-               COALESCE(c.project_root, r.project_root) AS project_root
-        FROM sa_deliveries d
-        LEFT JOIN sa_runs r ON r.id = d.run_id
-        LEFT JOIN sa_conversations c ON c.id = COALESCE(NULLIF(TRIM(d.conversation_id), ''), r.conversation)
-        WHERE d.acceptance_status = 'pending'
-          AND COALESCE(c.archived, 0) = 0
-          AND NOT EXISTS (SELECT 1 FROM sa_approvals a WHERE a.run_id = d.run_id AND a.decision = 'pending')
-        ORDER BY d.updated DESC
-        LIMIT 8
-      `).all();
-      for (const d of deliveries) {
-        items.push({
-          kind: 'delivery',
-          id: d.id,
-          deliveryId: d.id,
-          runId: d.run_id || null,
-          conversationId: d.conversation_id || null,
-          title: d.title || '待确认交付',
-          snippet: buildSnippet(d.summary || '点击前往交付验收面板'),
-          projectRoot: d.project_root || null,
-          timestamp: d.updated || '',
-        });
-      }
-
-      const convs = this.db.prepare(`
-        SELECT id, title, project_root, latest_run_id, created, updated
-        FROM sa_conversations
-        WHERE archived = 0
-        ORDER BY COALESCE(updated, created) DESC
-        LIMIT 12
-      `).all();
-      for (const c of convs) {
-        items.push({
-          kind: 'conversation',
-          id: c.id,
-          conversationId: c.id,
-          runId: c.latest_run_id || null,
-          title: c.title || '未命名会话',
-          snippet: c.project_root || '最近会话',
-          projectRoot: c.project_root || null,
-          timestamp: c.updated || c.created || '',
-        });
-      }
-
-      items.sort((a, b) => {
-        const aProj = isSameProject(a.projectRoot) ? 1 : 0;
-        const bProj = isSameProject(b.projectRoot) ? 1 : 0;
-        if (aProj !== bProj) return bProj - aProj;
-        return String(b.timestamp || '').localeCompare(String(a.timestamp || ''));
-      });
-      return items.slice(0, cappedLimit);
-    }
-
-    const perSource = Math.min(20, Math.max(8, Math.ceil(cappedLimit * 0.7)));
-    const results = [];
-
-    const convLike = buildLikeAll("(COALESCE(title, '') || ' ' || COALESCE(project_root, ''))");
-    const convRows = this.db.prepare(`
-      SELECT id, title, project_root, latest_run_id, created, updated
-      FROM sa_conversations
-      WHERE archived = 0 AND (${convLike.sql})
-      ORDER BY COALESCE(updated, created) DESC
-      LIMIT ?
-    `).all(...convLike.params, perSource);
-    for (const c of convRows) {
-      results.push({
-        kind: 'conversation',
-        id: c.id,
-        conversationId: c.id,
-        runId: c.latest_run_id || null,
-        title: c.title || '未命名会话',
-        snippet: buildSnippet(c.project_root || c.title || ''),
-        projectRoot: c.project_root || null,
-        timestamp: c.updated || c.created || '',
-      });
-    }
-
-    const msgLike = buildLikeAll('m.content');
-    const msgRows = this.db.prepare(`
-      SELECT m.id, m.conversation_id, m.run_id, m.role, m.content, m.created,
-             c.title AS conv_title, c.project_root
-      FROM sa_messages m
-      JOIN sa_conversations c ON c.id = m.conversation_id
-      WHERE COALESCE(c.archived, 0) = 0 AND (${msgLike.sql})
-      ORDER BY m.created DESC
-      LIMIT ?
-    `).all(...msgLike.params, perSource);
-    for (const m of msgRows) {
-      const roleLabel = m.role === 'user' ? '提问' : '回复';
-      results.push({
-        kind: 'message',
-        id: m.id,
-        messageId: m.id,
-        conversationId: m.conversation_id,
-        runId: m.run_id || null,
-        role: m.role,
-        title: `${m.conv_title || '会话消息'} · ${roleLabel}`,
-        snippet: buildSnippet(m.content),
-        projectRoot: m.project_root || null,
-        timestamp: m.created || '',
-      });
-    }
-
-    const taskLike = buildLikeAll("(COALESCE(t.plan_key, '') || ' ' || COALESCE(t.spec, '') || ' ' || COALESCE(t.result, ''))");
-    const taskRows = this.db.prepare(`
-      SELECT t.id, t.run, t.plan_key, t.spec, t.state, t.result, t.updated, t.created,
-             r.conversation AS conversation_id, COALESCE(c.project_root, r.project_root) AS project_root
-      FROM sa_tasks t
-      JOIN sa_runs r ON r.id = t.run
-      LEFT JOIN sa_conversations c ON c.id = r.conversation
-      WHERE COALESCE(c.archived, 0) = 0 AND (${taskLike.sql})
-      ORDER BY COALESCE(t.updated, t.created) DESC
-      LIMIT ?
-    `).all(...taskLike.params, perSource);
-    for (const t of taskRows) {
-      let specObj = {};
-      let resultObj = {};
-      try { specObj = JSON.parse(t.spec || '{}') || {}; } catch {}
-      try { if (t.result) resultObj = JSON.parse(t.result) || {}; } catch {}
-      const objText = String(specObj.objective || specObj.title || t.plan_key || '子任务');
-      const resText = String(resultObj.summary || resultObj.output || resultObj.error || objText);
-      const tokenMatchesResult = tokens.some(tok => resText.toLowerCase().includes(tok.toLowerCase()));
-      results.push({
-        kind: 'task',
-        id: t.id,
-        taskId: t.id,
-        runId: t.run,
-        conversationId: t.conversation_id || null,
-        state: t.state,
-        title: `[${t.plan_key || t.state}] ${objText.slice(0, 64)}`,
-        snippet: buildSnippet(tokenMatchesResult ? resText : objText),
-        projectRoot: t.project_root || null,
-        timestamp: t.updated || t.created || '',
-      });
-    }
-
-    const artLike = buildLikeAll("(COALESCE(a.uri, '') || ' ' || COALESCE(a.kind, '') || ' ' || COALESCE(a.content, ''))");
-    const artRows = this.db.prepare(`
-      SELECT a.id, a.run_id, a.task_id, a.kind, a.uri, a.content, a.created,
-             r.conversation AS conversation_id, COALESCE(c.project_root, r.project_root) AS project_root
-      FROM sa_artifacts a
-      JOIN sa_runs r ON r.id = a.run_id
-      LEFT JOIN sa_conversations c ON c.id = r.conversation
-      WHERE COALESCE(c.archived, 0) = 0 AND (${artLike.sql})
-      ORDER BY a.created DESC
-      LIMIT ?
-    `).all(...artLike.params, perSource);
-    for (const a of artRows) {
-      results.push({
-        kind: 'artifact',
-        id: a.id,
-        artifactId: a.id,
-        artifactKind: a.kind,
-        runId: a.run_id,
-        taskId: a.task_id,
-        conversationId: a.conversation_id || null,
-        title: `${a.kind}${a.uri ? ` · ${a.uri}` : ''}`,
-        snippet: buildSnippet(a.content || a.uri || a.kind),
-        projectRoot: a.project_root || null,
-        timestamp: a.created || '',
-      });
-    }
-
-    const kindWeight = { conversation: 4, task: 3, message: 2, artifact: 1 };
-    results.sort((a, b) => {
-      const aProj = isSameProject(a.projectRoot) ? 1 : 0;
-      const bProj = isSameProject(b.projectRoot) ? 1 : 0;
-      if (aProj !== bProj) return bProj - aProj;
-      const kwDiff = (kindWeight[b.kind] || 0) - (kindWeight[a.kind] || 0);
-      if (kwDiff !== 0) return kwDiff;
-      return String(b.timestamp || '').localeCompare(String(a.timestamp || ''));
-    });
-
-    return results.slice(0, cappedLimit);
+  searchWorkspaceContent(query, options = {}) {
+    return this.#searchRepo.searchWorkspaceContent(query, options);
   }
 
   /**
    * Reusable Task Templates CRUD (Stage 4). Built-in templates come after custom templates.
    */
   listTaskTemplates() {
-    const rows = this.db.prepare(`
-      SELECT id, name, description, prompt, role_id, autopilot_mode, tags_json, created, updated
-      FROM sa_task_templates
-      ORDER BY updated DESC, created DESC
-    `).all();
-    const custom = rows.map(row => {
-      let tags = [];
-      try {
-        const parsed = JSON.parse(row.tags_json || '[]');
-        if (Array.isArray(parsed)) tags = parsed;
-      } catch {}
-      return {
-        id: row.id,
-        name: row.name,
-        description: row.description || '',
-        prompt: row.prompt,
-        roleId: row.role_id || '',
-        autopilotMode: Boolean(row.autopilot_mode),
-        tags,
-        builtin: false,
-        created: row.created,
-        updated: row.updated,
-      };
-    });
-    const builtins = BUILTIN_TASK_TEMPLATES.map(t => ({ ...t, tags: [...t.tags] }));
-    return [...custom, ...builtins];
+    return this.#automationRepo.listTaskTemplates();
   }
 
   saveTaskTemplate(raw) {
-    const clean = sanitizeTaskTemplate(raw);
-    if (clean.id && BUILTIN_TASK_TEMPLATES.some(b => b.id === clean.id)) {
-      throw new Error('内置模板不可直接覆盖，请另存为新模板');
-    }
-    const nowIso = new Date().toISOString();
-    const id = clean.id || `tpl-${randomUUID().slice(0, 8)}`;
-    const existing = clean.id
-      ? this.db.prepare('SELECT id, created FROM sa_task_templates WHERE id=?').get(id)
-      : null;
-    const created = existing?.created || nowIso;
-
-    this.db.prepare(`
-      INSERT INTO sa_task_templates(id, name, description, prompt, role_id, autopilot_mode, tags_json, created, updated)
-      VALUES(?,?,?,?,?,?,?,?,?)
-      ON CONFLICT(id) DO UPDATE SET
-        name = excluded.name,
-        description = excluded.description,
-        prompt = excluded.prompt,
-        role_id = excluded.role_id,
-        autopilot_mode = excluded.autopilot_mode,
-        tags_json = excluded.tags_json,
-        updated = excluded.updated
-    `).run(
-      id,
-      clean.name,
-      clean.description,
-      clean.prompt,
-      clean.roleId || null,
-      clean.autopilotMode ? 1 : 0,
-      JSON.stringify(clean.tags),
-      created,
-      nowIso,
-    );
-
-    return {
-      id,
-      name: clean.name,
-      description: clean.description,
-      prompt: clean.prompt,
-      roleId: clean.roleId,
-      autopilotMode: clean.autopilotMode,
-      tags: clean.tags,
-      builtin: false,
-      created,
-      updated: nowIso,
-    };
+    return this.#automationRepo.saveTaskTemplate(raw);
   }
 
   deleteTaskTemplate(templateId) {
-    const id = String(templateId ?? '').trim();
-    if (!id) throw new Error('无效的模板 ID');
-    if (BUILTIN_TASK_TEMPLATES.some(b => b.id === id)) {
-      throw new Error('内置模板不可删除');
-    }
-    const res = this.db.prepare('DELETE FROM sa_task_templates WHERE id=?').run(id);
-    return { ok: true, deleted: res.changes > 0 };
+    return this.#automationRepo.deleteTaskTemplate(templateId);
   }
 
   // ===== Project Rules & Persistent Memory (P1.2) =====
   listProjectMemory(projectRoot = '') {
-    const normRoot = projectRoot ? (normalizeProjectRootPath(projectRoot) || projectRoot.trim()) : '';
-    const rows = normRoot
-      ? this.db.prepare(`
-          SELECT id, project_root, category, title, content, enabled, pinned, created, updated
-          FROM sa_project_memory
-          WHERE project_root = ? OR project_root = ''
-          ORDER BY pinned DESC, updated DESC, created DESC
-        `).all(normRoot)
-      : this.db.prepare(`
-          SELECT id, project_root, category, title, content, enabled, pinned, created, updated
-          FROM sa_project_memory
-          ORDER BY pinned DESC, updated DESC, created DESC
-        `).all();
-    return rows.map(r => ({
-      id: r.id,
-      projectRoot: r.project_root,
-      category: r.category,
-      title: r.title,
-      content: r.content,
-      enabled: Boolean(r.enabled),
-      pinned: Boolean(r.pinned),
-      created: r.created,
-      updated: r.updated,
-    }));
+    return this.#automationRepo.listProjectMemory(projectRoot);
   }
 
   saveProjectMemory(raw) {
-    const clean = sanitizeMemoryEntry(raw);
-    const normRoot = clean.projectRoot
-      ? (normalizeProjectRootPath(clean.projectRoot) || clean.projectRoot)
-      : '';
-    const nowIso = new Date().toISOString();
-    const id = clean.id || `mem-${randomUUID().slice(0, 8)}`;
-    const existing = clean.id
-      ? this.db.prepare('SELECT id, created FROM sa_project_memory WHERE id=?').get(id)
-      : null;
-    const created = existing?.created || nowIso;
-
-    this.db.prepare(`
-      INSERT INTO sa_project_memory(id, project_root, category, title, content, enabled, pinned, created, updated)
-      VALUES(?,?,?,?,?,?,?,?,?)
-      ON CONFLICT(id) DO UPDATE SET
-        project_root = excluded.project_root,
-        category = excluded.category,
-        title = excluded.title,
-        content = excluded.content,
-        enabled = excluded.enabled,
-        pinned = excluded.pinned,
-        updated = excluded.updated
-    `).run(
-      id,
-      normRoot,
-      clean.category,
-      clean.title,
-      clean.content,
-      clean.enabled ? 1 : 0,
-      clean.pinned ? 1 : 0,
-      created,
-      nowIso,
-    );
-
-    return {
-      id,
-      projectRoot: normRoot,
-      category: clean.category,
-      title: clean.title,
-      content: clean.content,
-      enabled: clean.enabled,
-      pinned: clean.pinned,
-      created,
-      updated: nowIso,
-    };
+    return this.#automationRepo.saveProjectMemory(raw);
   }
 
   deleteProjectMemory(memoryId) {
-    const id = String(memoryId ?? '').trim();
-    if (!id) throw new Error('无效的记忆 ID');
-    const res = this.db.prepare('DELETE FROM sa_project_memory WHERE id=?').run(id);
-    return { ok: true, deleted: res.changes > 0 };
+    return this.#automationRepo.deleteProjectMemory(memoryId);
   }
 
   toggleProjectMemory(memoryId, enabled) {
-    const id = String(memoryId ?? '').trim();
-    if (!id) throw new Error('无效的记忆 ID');
-    const nowIso = new Date().toISOString();
-    const res = this.db.prepare('UPDATE sa_project_memory SET enabled=?, updated=? WHERE id=?')
-      .run(enabled ? 1 : 0, nowIso, id);
-    if (!res.changes) throw new Error('记忆条目不存在');
-    return { ok: true, id, enabled: Boolean(enabled) };
+    return this.#automationRepo.toggleProjectMemory(memoryId, enabled);
   }
 
   getEffectiveProjectMemoryPrompt(projectRoot = '') {
-    const normRoot = projectRoot ? (normalizeProjectRootPath(projectRoot) || projectRoot.trim()) : '';
-    const entries = this.listProjectMemory(normRoot).filter(e => e.enabled);
-    const discoveredFiles = normRoot ? discoverProjectInstructionFiles(normRoot) : [];
-    return composeProjectMemoryPrompt({ entries, discoveredFiles });
+    return this.#automationRepo.getEffectiveProjectMemoryPrompt(projectRoot);
   }
 
   // ===== Scheduled Autonomous Tasks CRUD (P1.3) =====
-  #formatScheduledTaskRow(row) {
-    if (!row) return null;
-    return {
-      id: row.id,
-      name: row.name,
-      projectRoot: row.project_root || '',
-      cronExpr: row.cron_expr,
-      prompt: row.prompt,
-      roleId: row.role_id || '',
-      autopilotMode: Boolean(row.autopilot_mode),
-      enabled: Boolean(row.enabled),
-      lastRunAt: row.last_run_at || null,
-      lastRunStatus: row.last_run_status || null,
-      lastRunId: row.last_run_id || null,
-      lastError: row.last_error || null,
-      nextRunAt: row.next_run_at || null,
-      created: row.created,
-      updated: row.updated,
-    };
-  }
-
-  listScheduledTasks({ projectRoot = undefined } = {}) {
-    if (typeof projectRoot === 'string' && projectRoot.trim()) {
-      const normRoot = normalizeProjectRootPath(projectRoot) || projectRoot.trim();
-      const rows = this.db.prepare(`
-        SELECT * FROM sa_scheduled_tasks
-        WHERE project_root = ? OR project_root = ''
-        ORDER BY updated DESC, created DESC
-      `).all(normRoot);
-      return rows.map(r => this.#formatScheduledTaskRow(r));
-    }
-    const rows = this.db.prepare(`
-      SELECT * FROM sa_scheduled_tasks
-      ORDER BY updated DESC, created DESC
-    `).all();
-    return rows.map(r => this.#formatScheduledTaskRow(r));
+  listScheduledTasks(options = {}) {
+    return this.#automationRepo.listScheduledTasks(options);
   }
 
   getScheduledTask(taskId) {
-    const id = String(taskId ?? '').trim();
-    if (!id) return null;
-    const row = this.db.prepare('SELECT * FROM sa_scheduled_tasks WHERE id=?').get(id);
-    return this.#formatScheduledTaskRow(row);
+    return this.#automationRepo.getScheduledTask(taskId);
   }
 
   saveScheduledTask(raw = {}) {
-    if (!raw || typeof raw !== 'object') throw new Error('无效的定时任务数据');
-    const name = typeof raw.name === 'string' ? raw.name.trim().replace(/[\r\n\t\x00-\x1f]+/g, ' ').slice(0, 120) : '';
-    if (!name) throw new Error('定时任务名称不能为空');
-    const cronExpr = typeof raw.cronExpr === 'string' ? raw.cronExpr.trim().slice(0, 120) : '';
-    if (!cronExpr) throw new Error('Cron 表达式不能为空');
-    const prompt = typeof raw.prompt === 'string' ? raw.prompt.trim().slice(0, 8000) : '';
-    if (!prompt) throw new Error('执行指令不能为空');
-
-    const rawRoot = typeof raw.projectRoot === 'string' ? raw.projectRoot.trim() : '';
-    const normRoot = rawRoot ? (normalizeProjectRootPath(rawRoot) || rawRoot) : '';
-    const roleId = typeof raw.roleId === 'string' && raw.roleId.trim() ? raw.roleId.trim().slice(0, 80) : null;
-    const nowIso = new Date().toISOString();
-    const id = typeof raw.id === 'string' && raw.id.trim()
-      ? raw.id.trim().slice(0, 80)
-      : `sched-${randomUUID().slice(0, 8)}`;
-    const existing = this.db.prepare('SELECT * FROM sa_scheduled_tasks WHERE id=?').get(id);
-    const created = existing?.created || nowIso;
-
-    this.db.prepare(`
-      INSERT INTO sa_scheduled_tasks(
-        id, name, project_root, cron_expr, prompt, role_id, autopilot_mode, enabled,
-        last_run_at, last_run_status, last_run_id, last_error, next_run_at, created, updated
-      )
-      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-      ON CONFLICT(id) DO UPDATE SET
-        name = excluded.name,
-        project_root = excluded.project_root,
-        cron_expr = excluded.cron_expr,
-        prompt = excluded.prompt,
-        role_id = excluded.role_id,
-        autopilot_mode = excluded.autopilot_mode,
-        enabled = excluded.enabled,
-        next_run_at = COALESCE(excluded.next_run_at, sa_scheduled_tasks.next_run_at),
-        updated = excluded.updated
-    `).run(
-      id,
-      name,
-      normRoot,
-      cronExpr,
-      prompt,
-      roleId,
-      raw.autopilotMode === false ? 0 : 1,
-      raw.enabled === false ? 0 : 1,
-      existing?.last_run_at || null,
-      existing?.last_run_status || null,
-      existing?.last_run_id || null,
-      existing?.last_error || null,
-      raw.nextRunAt ?? existing?.next_run_at ?? null,
-      created,
-      nowIso,
-    );
-
-    return this.getScheduledTask(id);
+    return this.#automationRepo.saveScheduledTask(raw);
   }
 
-  recordScheduledTaskRun(taskId, {
-    lastRunAt = null,
-    lastRunStatus = null,
-    lastRunId = null,
-    lastError = null,
-    nextRunAt = null,
-  } = {}) {
-    const id = String(taskId ?? '').trim();
-    if (!id) return null;
-    const nowIso = new Date().toISOString();
-    this.db.prepare(`
-      UPDATE sa_scheduled_tasks
-      SET last_run_at = ?,
-          last_run_status = ?,
-          last_run_id = ?,
-          last_error = ?,
-          next_run_at = COALESCE(?, next_run_at),
-          updated = ?
-      WHERE id = ?
-    `).run(lastRunAt, lastRunStatus, lastRunId, lastError, nextRunAt, nowIso, id);
-    return this.getScheduledTask(id);
+  recordScheduledTaskRun(taskId, updates = {}) {
+    return this.#automationRepo.recordScheduledTaskRun(taskId, updates);
   }
 
   deleteScheduledTask(taskId) {
-    const id = String(taskId ?? '').trim();
-    if (!id) throw new Error('无效的定时任务 ID');
-    const res = this.db.prepare('DELETE FROM sa_scheduled_tasks WHERE id=?').run(id);
-    return { ok: true, deleted: res.changes > 0 };
+    return this.#automationRepo.deleteScheduledTask(taskId);
   }
 
   // ===== Usage & Efficiency Analytics (P2) =====
-  getUsageAnalytics({ days = 14, projectRoot = null } = {}) {
-    const clampedDays = Math.max(1, Math.min(90, Math.round(Number(days) || 14)));
-    const normRoot = projectRoot ? (normalizeProjectRootPath(projectRoot) || projectRoot.trim()) : null;
-    const now = new Date();
-    const todayStr = now.toISOString().slice(0, 10);
-
-    const dateLabels = [];
-    const dailyMap = new Map();
-    for (let i = clampedDays - 1; i >= 0; i--) {
-      const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - i));
-      const isoDate = d.toISOString().slice(0, 10);
-      dateLabels.push(isoDate);
-      dailyMap.set(isoDate, {
-        date: isoDate,
-        totalTokens: 0,
-        inputTokens: 0,
-        outputTokens: 0,
-        costUsd: 0,
-        runs: 0,
-        _runIds: new Set(),
-      });
-    }
-    const cutoffDate = dateLabels[0];
-
-    const usageRows = normRoot
-      ? this.db.prepare(`
-          SELECT u.run_id, u.agent_id, u.input_tokens, u.output_tokens, u.total_tokens, u.cost_usd, u.source, u.created,
-                 r.goal AS run_goal, r.conversation AS conversation_id, r.created AS run_created
-          FROM sa_usage u
-          JOIN sa_runs r ON r.id = u.run_id
-          WHERE r.project_root = ?
-            AND substr(COALESCE(u.created, r.created), 1, 10) >= ?
-        `).all(normRoot, cutoffDate)
-      : this.db.prepare(`
-          SELECT u.run_id, u.agent_id, u.input_tokens, u.output_tokens, u.total_tokens, u.cost_usd, u.source, u.created,
-                 r.goal AS run_goal, r.conversation AS conversation_id, r.created AS run_created
-          FROM sa_usage u
-          LEFT JOIN sa_runs r ON r.id = u.run_id
-          WHERE substr(COALESCE(u.created, r.created), 1, 10) >= ?
-        `).all(cutoffDate);
-
-    let totalTokens = 0;
-    let inputTokens = 0;
-    let outputTokens = 0;
-    let totalCostUsd = 0;
-    let todayCostUsd = 0;
-    let unknownUsageEntries = 0;
-    const agentMap = new Map();
-    const runCostMap = new Map();
-
-    for (const u of usageRows) {
-      const inTok = typeof u.input_tokens === 'number' ? u.input_tokens : 0;
-      const outTok = typeof u.output_tokens === 'number' ? u.output_tokens : 0;
-      const totTok = typeof u.total_tokens === 'number' ? u.total_tokens : (inTok + outTok);
-      const cost = typeof u.cost_usd === 'number' ? u.cost_usd : 0;
-      const isUnknown = u.total_tokens == null && u.cost_usd == null;
-      if (isUnknown) unknownUsageEntries++;
-
-      totalTokens += totTok;
-      inputTokens += inTok;
-      outputTokens += outTok;
-      totalCostUsd += cost;
-
-      const dayKey = String(u.created || u.run_created || todayStr).slice(0, 10);
-      if (dayKey === todayStr) todayCostUsd += cost;
-      const bucket = dailyMap.get(dayKey);
-      if (bucket) {
-        bucket.totalTokens += totTok;
-        bucket.inputTokens += inTok;
-        bucket.outputTokens += outTok;
-        bucket.costUsd += cost;
-        if (u.run_id) bucket._runIds.add(u.run_id);
-      }
-
-      const agentKey = String(u.agent_id || '').trim() || 'unknown';
-      const ag = agentMap.get(agentKey) || { agentId: agentKey, totalTokens: 0, costUsd: 0, entriesCount: 0 };
-      ag.totalTokens += totTok;
-      ag.costUsd += cost;
-      ag.entriesCount += 1;
-      agentMap.set(agentKey, ag);
-
-      if (u.run_id) {
-        const rr = runCostMap.get(u.run_id) || {
-          runId: u.run_id,
-          conversationId: u.conversation_id || '',
-          title: u.run_goal || u.run_id,
-          totalTokens: 0,
-          costUsd: 0,
-          created: u.run_created || u.created || '',
-        };
-        rr.totalTokens += totTok;
-        rr.costUsd += cost;
-        runCostMap.set(u.run_id, rr);
-      }
-    }
-
-    const runsRows = normRoot
-      ? this.db.prepare(`
-          SELECT id, substr(created, 1, 10) AS day_key
-          FROM sa_runs
-          WHERE project_root = ? AND substr(created, 1, 10) >= ?
-        `).all(normRoot, cutoffDate)
-      : this.db.prepare(`
-          SELECT id, substr(created, 1, 10) AS day_key
-          FROM sa_runs
-          WHERE substr(created, 1, 10) >= ?
-        `).all(cutoffDate);
-    for (const rr of runsRows) {
-      const bucket = dailyMap.get(rr.day_key);
-      if (bucket) bucket._runIds.add(rr.id);
-    }
-
-    const taskStats = normRoot
-      ? this.db.prepare(`
-          SELECT
-            COUNT(*) AS total,
-            SUM(CASE WHEN t.state IN ('DONE', 'COMPLETED', 'MERGED', 'INTEGRATED') OR t.acceptance_state = 'accepted' THEN 1 ELSE 0 END) AS completed,
-            SUM(CASE WHEN t.state IN ('FAILED', 'CANCELLED') THEN 1 ELSE 0 END) AS failed
-          FROM sa_tasks t
-          JOIN sa_runs r ON r.id = t.run
-          WHERE r.project_root = ? AND substr(COALESCE(t.created, r.created), 1, 10) >= ?
-        `).get(normRoot, cutoffDate)
-      : this.db.prepare(`
-          SELECT
-            COUNT(*) AS total,
-            SUM(CASE WHEN t.state IN ('DONE', 'COMPLETED', 'MERGED', 'INTEGRATED') OR t.acceptance_state = 'accepted' THEN 1 ELSE 0 END) AS completed,
-            SUM(CASE WHEN t.state IN ('FAILED', 'CANCELLED') THEN 1 ELSE 0 END) AS failed
-          FROM sa_tasks t
-          LEFT JOIN sa_runs r ON r.id = t.run
-          WHERE substr(COALESCE(t.created, r.created), 1, 10) >= ?
-        `).get(cutoffDate);
-
-    const deliveryStats = normRoot
-      ? this.db.prepare(`
-          SELECT
-            COUNT(*) AS total,
-            SUM(CASE WHEN d.acceptance_status = 'accepted' THEN 1 ELSE 0 END) AS accepted
-          FROM sa_deliveries d
-          JOIN sa_runs r ON r.id = d.run_id
-          WHERE r.project_root = ? AND substr(d.created, 1, 10) >= ?
-        `).get(normRoot, cutoffDate)
-      : this.db.prepare(`
-          SELECT
-            COUNT(*) AS total,
-            SUM(CASE WHEN d.acceptance_status = 'accepted' THEN 1 ELSE 0 END) AS accepted
-          FROM sa_deliveries d
-          WHERE substr(d.created, 1, 10) >= ?
-        `).get(cutoffDate);
-
-    const totalTasks = Number(taskStats?.total || 0);
-    const completedTasks = Number(taskStats?.completed || 0);
-    const failedTasks = Number(taskStats?.failed || 0);
-    const totalDeliveries = Number(deliveryStats?.total || 0);
-    const acceptedDeliveries = Number(deliveryStats?.accepted || 0);
-
-    const dailySeries = dateLabels.map(d => {
-      const b = dailyMap.get(d);
-      return {
-        date: b.date,
-        totalTokens: b.totalTokens,
-        inputTokens: b.inputTokens,
-        outputTokens: b.outputTokens,
-        costUsd: Math.round(b.costUsd * 1e6) / 1e6,
-        runs: b._runIds.size,
-      };
-    });
-
-    const byAgent = Array.from(agentMap.values())
-      .map(a => ({ ...a, costUsd: Math.round(a.costUsd * 1e6) / 1e6 }))
-      .sort((a, b) => b.totalTokens - a.totalTokens || b.costUsd - a.costUsd);
-
-    const topRuns = Array.from(runCostMap.values())
-      .map(r => ({ ...r, costUsd: Math.round(r.costUsd * 1e6) / 1e6 }))
-      .sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens)
-      .slice(0, 10);
-
-    return {
-      summary: {
-        days: clampedDays,
-        projectRoot: normRoot || '',
-        totalTokens,
-        inputTokens,
-        outputTokens,
-        totalCostUsd: Math.round(totalCostUsd * 1e6) / 1e6,
-        todayCostUsd: Math.round(todayCostUsd * 1e6) / 1e6,
-        runCount: runsRows.length,
-        totalTasks,
-        completedTasks,
-        failedTasks,
-        taskSuccessRate: totalTasks > 0 ? Math.round((completedTasks / totalTasks) * 1000) / 10 : null,
-        totalDeliveries,
-        acceptedDeliveries,
-        deliveryAcceptRate: totalDeliveries > 0 ? Math.round((acceptedDeliveries / totalDeliveries) * 1000) / 10 : null,
-        unknownUsageEntries,
-      },
-      dailySeries,
-      byAgent,
-      topRuns,
-    };
+  getUsageAnalytics(options = {}) {
+    return this.#analyticsRepo.getUsageAnalytics(options);
   }
 
   // Backwards-compatible alias for buildContextPackage.

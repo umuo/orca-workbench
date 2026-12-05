@@ -24,18 +24,7 @@ import {
 } from './runtime/permission-policy.mjs';
 import {
   inspectRepository,
-  getWorkingTreeChanges,
-  getWorkingTreeFileDiff,
-  stageWorkingTreeFiles,
-  unstageWorkingTreeFiles,
-  discardWorkingTreeFile,
-  commitWorkingTree,
-  switchOrCreateGitBranch,
-  pushCurrentBranchExplicit,
-  buildFallbackCommitMessage,
-  listProjectTree,
   readSafeProjectFile,
-  searchProjectFiles,
   invalidateProjectFileCache,
   cleanupCompletedWorktrees,
   createLocalProject,
@@ -48,8 +37,11 @@ import { registerGitPrIpc } from './runtime/ipc/git-pr-ipc.mjs';
 import { createTaskScheduler } from './runtime/scheduler.mjs';
 import { registerAutomationIpc } from './runtime/ipc/automation-ipc.mjs';
 import { registerAnalyticsIpc } from './runtime/ipc/analytics-ipc.mjs';
+import { registerRolesIpc } from './runtime/ipc/roles-ipc.mjs';
+import { registerProjectGitIpc } from './runtime/ipc/project-git-ipc.mjs';
+import { registerSettingsMiscIpc } from './runtime/ipc/settings-misc-ipc.mjs';
 import { runWorkspaceTests } from './runtime/test-runner.mjs';
-import { extractMentionsFromText, resolveMentions, ROLE_CAPABILITIES, ROLE_IMPORT_MAX_BYTES, parseRoleExport } from './runtime/roles.mjs';
+import { extractMentionsFromText, resolveMentions } from './runtime/roles.mjs';
 import { discoverSkills, loadSkillBody } from './runtime/skills.mjs';
 import { PluginRegistry } from './runtime/plugins/registry.mjs';
 import { logger } from './runtime/logger.mjs';
@@ -958,11 +950,6 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       pathHydrated: pathHydration.addedDirs.length > 0,
       proxyHydrated: proxyHydration.proxyHydrated,
     }));
-    handle('compliance:status', () => defaultAcpComplianceGuard.getStatus());
-    handle('compliance:reset_circuit', agentId => {
-      defaultAcpComplianceGuard.resetCircuit(typeof agentId === 'string' && agentId.trim() ? agentId.trim() : null);
-      return defaultAcpComplianceGuard.getStatus();
-    });
 
     // Agents, Custom ACP Providers & Roles
     const antigravityAuthManager = new AntigravityAuthManager();
@@ -1227,107 +1214,14 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
         throw err;
       }
     });
-    handle('diagnostics:logs', limit => logger.readRecent(limit));
-    handle('roles:list', () => store.listRoles());
-    handle('roles:save', role => store.saveRole(role));
-    handle('roles:create', role => store.createRole(role));
-    handle('roles:delete', id => store.deleteRole(id));
-    handle('roles:reset', id => store.resetRole(id));
-    handle('roles:meta', () => ({ capabilities: ROLE_CAPABILITIES }));
-
-    // ----- Role templates: export / import (file contents never round-trip through the renderer) -----
-    let pendingRoleImport = null; // { token, doc, fileName, expires }
-    const roleImportError = err => {
-      if (err?.code === 'INVALID_ROLE_IMPORT') return new Error(`导入失败：${err.reason || '职位模板格式不正确'}`);
-      if (err?.roleName) return new Error(`导入失败：职位「${err.roleName}」${formatUserError(err)}`);
-      return err;
-    };
-    handle('roles:export', async ids => {
-      const doc = store.exportRoles(Array.isArray(ids) ? ids.filter(id => typeof id === 'string') : null);
-      const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-      const defaultName = doc.roles.length === 1 ? `orca-role-${doc.roles[0].id}.json` : `orca-roles-${stamp}.json`;
-      let filePath = isE2E ? String(process.env.SUPER_AGENT_E2E_ROLE_EXPORT_PATH || '').trim() : '';
-      if (!filePath) {
-        const result = await dialog.showSaveDialog(mainWin, {
-          title: '导出职位模板',
-          defaultPath: path.join(app.getPath('downloads'), defaultName),
-          filters: [{ name: '职位模板', extensions: ['json'] }],
-        });
-        if (result.canceled || !result.filePath) return { canceled: true };
-        filePath = result.filePath;
-      }
-      await writeFile(filePath, JSON.stringify(doc, null, 2) + '\n', 'utf8');
-      return { canceled: false, filePath, count: doc.roles.length };
-    });
-    handle('roles:import-pick', async () => {
-      let filePath = isE2E ? String(process.env.SUPER_AGENT_E2E_ROLE_IMPORT_PATH || '').trim() : '';
-      if (!filePath) {
-        const result = await dialog.showOpenDialog(mainWin, {
-          title: '导入职位模板',
-          properties: ['openFile'],
-          filters: [{ name: '职位模板', extensions: ['json'] }],
-        });
-        if (result.canceled || !result.filePaths?.length) return { canceled: true };
-        filePath = result.filePaths[0];
-      }
-      if (statSync(filePath).size > ROLE_IMPORT_MAX_BYTES) throw new Error('导入失败：文件超过 1MB 上限');
-      const raw = await readFile(filePath, 'utf8');
-      let preview;
-      try {
-        // Default strategy keeps local roles with the same id (non-destructive).
-        preview = store.importRoles(raw, { overwrite: false, dryRun: true });
-      } catch (err) {
-        throw roleImportError(err);
-      }
-      // Also preview the "overwrite same id" strategy so the UI can offer it only when it would succeed.
-      let replaceable = [];
-      let overwriteError = null;
-      if (preview.skipped.length) {
-        try {
-          replaceable = store.importRoles(raw, { overwrite: true, dryRun: true }).replaced;
-        } catch (err) {
-          overwriteError = roleImportError(err).message.replace(/^导入失败：/, '');
-        }
-      }
-      const agentIds = new Set((await listAgents()).map(a => a.id));
-      const nameOf = id => preview.roles.find(r => r.id === id)?.name || id;
-      const token = randomUUID();
-      pendingRoleImport = { token, doc: parseRoleExport(raw), fileName: path.basename(filePath), expires: Date.now() + 10 * 60_000 };
-      return {
-        canceled: false,
-        token,
-        fileName: pendingRoleImport.fileName,
-        total: preview.total,
-        created: preview.created.map(nameOf),
-        revived: preview.revived.map(nameOf),
-        skipped: preview.skipped.map(nameOf),
-        replaceable: replaceable.map(nameOf),
-        overwriteError,
-        unknownAgents: preview.roles
-          .filter(r => !agentIds.has(r.profileId))
-          .map(r => ({ name: r.name, profileId: r.profileId, existing: preview.skipped.includes(r.id) })),
-      };
-    });
-    handle('roles:import-apply', (token, opts) => {
-      if (!pendingRoleImport || pendingRoleImport.token !== token || pendingRoleImport.expires < Date.now()) {
-        pendingRoleImport = null;
-        throw new Error('导入已失效，请重新选择文件。');
-      }
-      const { doc } = pendingRoleImport;
-      pendingRoleImport = null;
-      try {
-        const summary = store.importRoles(doc, { overwrite: opts?.overwrite === true });
-        return {
-          roles: store.listRoles(),
-          created: summary.created.length,
-          revived: summary.revived.length,
-          replaced: summary.replaced.length,
-          replacedIds: summary.replaced,
-          skipped: summary.skipped.length,
-        };
-      } catch (err) {
-        throw roleImportError(err);
-      }
+    registerRolesIpc({
+      handle,
+      store,
+      listAgents,
+      dialog,
+      app,
+      getMainWindow: () => mainWin,
+      isE2E,
     });
 
     // Live debounced file watcher on activeProjectRoot -> auto-refreshes right Diff panel!
@@ -1554,7 +1448,6 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       }
     }
 
-    handle('notifications:state', () => notificationCoordinator.getState());
     registerTerminalIpc({
       handle,
       terminalManager,
@@ -1580,57 +1473,18 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       dialog,
       getMainWindow: () => mainWin,
     });
-    handle('search:workspace', ({ query = '', projectRoot = null, limit = 30 } = {}) => {
-      const scopeRoot = projectRoot === undefined ? activeProjectRoot : projectRoot;
-      return store.searchWorkspaceContent(query, { projectRoot: scopeRoot, limit });
+    registerSettingsMiscIpc({
+      handle,
+      store,
+      defaultAcpComplianceGuard,
+      logger,
+      notificationCoordinator,
+      getActiveProjectRoot: () => activeProjectRoot,
     });
-    handle('templates:list', () => store.listTaskTemplates());
-    handle('templates:save', template => store.saveTaskTemplate(template));
-    handle('templates:delete', templateId => store.deleteTaskTemplate(templateId));
-    handle('project:inspect', () => inspectRepository(activeProjectRoot));
-    handle('project:changes', () => getWorkingTreeChanges(activeProjectRoot));
-    handle('project:file_diff', (filePath, opts = {}) => {
-      if (typeof filePath !== 'string' || !filePath.trim() || filePath.length > 512) {
-        throw new Error('Invalid file path');
-      }
-      return getWorkingTreeFileDiff(activeProjectRoot, filePath, opts && typeof opts === 'object' ? opts : {});
-    });
-    handle('project:stage', async paths => {
-      const res = await stageWorkingTreeFiles(activeProjectRoot, paths);
-      emitWorkspaceChanged();
-      return res;
-    });
-    handle('project:unstage', async paths => {
-      const res = await unstageWorkingTreeFiles(activeProjectRoot, paths);
-      emitWorkspaceChanged();
-      return res;
-    });
-    handle('project:discard', async filePath => {
-      if (typeof filePath !== 'string' || !filePath.trim() || filePath.length > 512) {
-        throw new Error('Invalid file path');
-      }
-      const res = await discardWorkingTreeFile(activeProjectRoot, filePath);
-      emitWorkspaceChanged();
-      return res;
-    });
-    handle('project:commit', async message => {
-      const res = await commitWorkingTree(activeProjectRoot, message);
-      emitWorkspaceChanged();
-      return res;
-    });
-    handle('project:switch_branch', async (payload = {}) => {
-      const res = await switchOrCreateGitBranch(activeProjectRoot, payload && typeof payload === 'object' ? payload : {});
-      emitWorkspaceChanged();
-      return res;
-    });
-    handle('project:push_explicit', async (payload = {}) => {
-      const res = await pushCurrentBranchExplicit(activeProjectRoot, payload && typeof payload === 'object' ? payload : {});
-      emitWorkspaceChanged();
-      return res;
-    });
-    handle('project:generate_commit_msg', async (opts = {}) => {
-      const fallback = await buildFallbackCommitMessage(activeProjectRoot, opts && typeof opts === 'object' ? opts : {});
-      return { message: fallback || 'Update project files' };
+    registerProjectGitIpc({
+      handle,
+      getActiveProjectRoot: () => activeProjectRoot,
+      emitWorkspaceChanged,
     });
     handle('workspace:run_tests', async ({ runId = null, taskId = null, command = null } = {}) => {
       let cwd = activeProjectRoot;
@@ -1932,17 +1786,6 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       const repo = await switchActiveWorkspace(clean, { conversationId: conversationId.trim(), preserveOrder: true });
       return { conversationId: conversationId.trim(), projectRoot: repo.rootPath, repo };
     });
-    handle('project:tree', relDir => {
-      const safeRel = typeof relDir === 'string' ? relDir.slice(0, 1024) : '';
-      return listProjectTree(activeProjectRoot, safeRel);
-    });
-    handle('project:read_file', relPath => {
-      if (typeof relPath !== 'string' || !relPath.trim() || relPath.length > 1024) {
-        throw new Error('Invalid file path');
-      }
-      return readSafeProjectFile(activeProjectRoot, relPath);
-    });
-    handle('project:search_files', query => searchProjectFiles(activeProjectRoot, typeof query === 'string' ? query : ''));
     handle('attachments:pick', async () => {
       const result = await dialog.showOpenDialog(mainWin, {
         title: '选择附件或图片',

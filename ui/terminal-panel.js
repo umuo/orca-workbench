@@ -384,12 +384,31 @@
     subscribeIpc();
     wireEvents();
 
+    async function prefillCommand(command) {
+      const clean = String(command || '').replace(/[\r\n]+$/g, '').trim();
+      if (!clean) return;
+      await onTabShown();
+      const rec = instances.get(activeSessionId);
+      if (rec && rec.meta.status === 'running') {
+        await desktop.writeTerminal({ sessionId: rec.meta.id, data: clean });
+        rec.term?.focus?.();
+      } else {
+        await createNewSession({ title: '命令', initialCommand: '' });
+        const nextRec = instances.get(activeSessionId);
+        if (nextRec && nextRec.meta.status === 'running') {
+          await desktop.writeTerminal({ sessionId: nextRec.meta.id, data: clean });
+          nextRec.term?.focus?.();
+        }
+      }
+    }
+
     return {
       onTabShown,
       refreshScripts,
       syncTheme,
       createNewSession,
       toggleWide,
+      prefillCommand,
       dispose: () => {
         try { resizeObserver?.disconnect?.(); } catch {}
         try { themeObserver?.disconnect?.(); } catch {}

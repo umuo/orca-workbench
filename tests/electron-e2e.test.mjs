@@ -5019,6 +5019,164 @@ test('Real Electron Workbench Next-Stage E2E: workbench next-stage features (emb
     assert.ok(anaRes.mdText.includes('[REDACTED]'));
     assert.ok(!anaRes.mdText.includes('sk-proj-secret1234567890abcdef123456'));
 
+    // 5. UX/IA Redesign & Interaction Polish (sidebar slimming, topbar convergence, unified mode Shift+Tab, file line selection/quote, shortcuts modal)
+    const uxRes = await cdp.eval(`(async () => {
+      // Return to workspace view via clicking the conversation row
+      document.querySelector('#threads .thread-item')?.click();
+      await new Promise(r => setTimeout(r, 150));
+
+      const quickViews = Array.from(document.querySelectorAll('.sidebar-quick-links .side-link-btn'))
+        .map(btn => btn.getAttribute('data-view'));
+      const utilViews = Array.from(document.querySelectorAll('.sidebar-util-row .side-link-btn'))
+        .map(btn => btn.getAttribute('data-view'));
+      const usageText = document.getElementById('sidebar-usage-label')?.textContent || '';
+
+      // Collapsible thread filter + Escape close/clear
+      document.getElementById('toggle-thread-filter-btn')?.click();
+      await new Promise(r => setTimeout(r, 60));
+      const filterRow = document.getElementById('sidebar-filter-row');
+      const filterInput = document.getElementById('search-threads');
+      const filterOpened = Boolean(filterRow && !filterRow.classList.contains('hidden'));
+      filterInput.value = 'NoSuchThreadKeywordXYZ';
+      filterInput.dispatchEvent(new Event('input', { bubbles: true }));
+      await new Promise(r => setTimeout(r, 40));
+      const filteredItemCount = document.querySelectorAll('#threads .thread-item').length;
+      filterInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      await new Promise(r => setTimeout(r, 60));
+      const filterClosedAfterEsc = Boolean(filterRow && filterRow.classList.contains('hidden')) && filterInput.value === '';
+
+      // Topbar segmented switch & overflow menu
+      const viewSwitch = document.getElementById('topbar-view-switch');
+      const switchVisibleInWorkspace = Boolean(viewSwitch && !viewSwitch.classList.contains('hidden'));
+      document.getElementById('open-canvas-btn')?.click();
+      await new Promise(r => setTimeout(r, 80));
+      const canvasBtnActive = document.getElementById('open-canvas-btn')?.classList.contains('active') || false;
+      document.getElementById('topbar-view-chat-btn')?.click();
+      await new Promise(r => setTimeout(r, 80));
+      const chatBtnActive = document.getElementById('topbar-view-chat-btn')?.classList.contains('active') || false;
+
+      document.getElementById('topbar-more-btn')?.click();
+      await new Promise(r => setTimeout(r, 60));
+      const moreMenu = document.getElementById('topbar-more-menu');
+      const moreMenuVisible = Boolean(
+        moreMenu &&
+        !moreMenu.classList.contains('hidden') &&
+        moreMenu.querySelector('#theme-toggle') &&
+        moreMenu.querySelector('#topbar-export-md-btn') &&
+        moreMenu.querySelector('#topbar-shortcuts-btn')
+      );
+      document.getElementById('topbar-more-btn')?.click();
+
+      // Unified execution mode chip + Shift+Tab cycling + templates under '+' popover
+      const draftEl = document.getElementById('draft');
+      draftEl.value = '';
+      draftEl.focus();
+      const beforePermLabel = document.getElementById('composer-perm-label')?.textContent?.trim() || '';
+      draftEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }));
+      await new Promise(r => setTimeout(r, 120));
+      const afterPermLabel1 = document.getElementById('composer-perm-label')?.textContent?.trim() || '';
+      draftEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }));
+      await new Promise(r => setTimeout(r, 120));
+      const afterPermLabel2 = document.getElementById('composer-perm-label')?.textContent?.trim() || '';
+
+      document.getElementById('composer-perm-btn')?.click();
+      await new Promise(r => setTimeout(r, 60));
+      const permPop = document.getElementById('composer-perm-popover');
+      const permPopHasControls = Boolean(
+        permPop &&
+        !permPop.classList.contains('hidden') &&
+        permPop.querySelector('#composer-plan-btn') &&
+        permPop.querySelector('#composer-autopilot-btn')
+      );
+      document.getElementById('composer-plus-btn')?.click();
+      await new Promise(r => setTimeout(r, 60));
+      const plusPop = document.getElementById('composer-plus-popover');
+      const templatesInPlusPop = Boolean(plusPop && !plusPop.classList.contains('hidden') && plusPop.querySelector('#composer-templates-btn'));
+
+      // File viewer line selection + quote range
+      if (document.getElementById('inspector')?.hidden) {
+        document.getElementById('toggle')?.click();
+      }
+      document.querySelector('.ins-tab[data-tab="files"]')?.click();
+      for (let i = 0; i < 40; i++) {
+        const rows = Array.from(document.querySelectorAll('#file-tree-list .file-change-row'));
+        const agentsRow = rows.find(r => (r.textContent || '').includes('AGENTS.md'));
+        if (agentsRow) {
+          agentsRow.click();
+          break;
+        }
+        await new Promise(r => setTimeout(r, 80));
+      }
+      let hasLineSelected = false;
+      let quoteBtnVisible = false;
+      for (let i = 0; i < 40; i++) {
+        const ln = document.querySelector('#file-viewer-body .fv-ln');
+        if (ln) {
+          ln.click();
+          await new Promise(r => setTimeout(r, 60));
+          hasLineSelected = Boolean(document.querySelector('#file-viewer-body .fv-line.is-selected'));
+          const qBtn = document.getElementById('file-viewer-quote-btn');
+          quoteBtnVisible = Boolean(qBtn && !qBtn.classList.contains('hidden'));
+          if (quoteBtnVisible) qBtn.click();
+          break;
+        }
+        await new Promise(r => setTimeout(r, 80));
+      }
+      await new Promise(r => setTimeout(r, 60));
+      const quotedDraft = document.getElementById('draft')?.value || '';
+
+      // Shortcuts modal (Cmd/Ctrl+/ + Escape)
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: '/', metaKey: true, bubbles: true, cancelable: true }));
+      await new Promise(r => setTimeout(r, 60));
+      const shortcutsBackdrop = document.getElementById('shortcuts-modal-backdrop');
+      const shortcutsOpened = Boolean(shortcutsBackdrop && !shortcutsBackdrop.classList.contains('hidden'));
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      await new Promise(r => setTimeout(r, 60));
+      const shortcutsClosed = Boolean(shortcutsBackdrop && shortcutsBackdrop.classList.contains('hidden'));
+
+      return {
+        quickViews,
+        utilViews,
+        usageText,
+        filterOpened,
+        filteredItemCount,
+        filterClosedAfterEsc,
+        switchVisibleInWorkspace,
+        canvasBtnActive,
+        chatBtnActive,
+        moreMenuVisible,
+        beforePermLabel,
+        afterPermLabel1,
+        afterPermLabel2,
+        permPopHasControls,
+        templatesInPlusPop,
+        hasLineSelected,
+        quoteBtnVisible,
+        quotedDraft,
+        shortcutsOpened,
+        shortcutsClosed,
+      };
+    })()`);
+    assert.deepEqual(uxRes.quickViews, ['automation']);
+    assert.deepEqual(uxRes.utilViews, ['roles', 'team']);
+    assert.match(uxRes.usageText, /今日\s+\$[\d.]+\s+·\s+.*tok/);
+    assert.equal(uxRes.filterOpened, true);
+    assert.equal(uxRes.filteredItemCount, 0);
+    assert.equal(uxRes.filterClosedAfterEsc, true);
+    assert.equal(uxRes.switchVisibleInWorkspace, true);
+    assert.equal(uxRes.canvasBtnActive, true);
+    assert.equal(uxRes.chatBtnActive, true);
+    assert.equal(uxRes.moreMenuVisible, true);
+    assert.notEqual(uxRes.afterPermLabel1, uxRes.beforePermLabel, 'Shift+Tab should cycle execution mode');
+    assert.notEqual(uxRes.afterPermLabel2, uxRes.afterPermLabel1, 'Second Shift+Tab should advance execution mode');
+    assert.equal(uxRes.permPopHasControls, true);
+    assert.equal(uxRes.templatesInPlusPop, true);
+    assert.equal(uxRes.hasLineSelected, true);
+    assert.equal(uxRes.quoteBtnVisible, true);
+    assert.ok(uxRes.quotedDraft.includes('@AGENTS.md#L1'), `Expected @AGENTS.md#L1 in draft, got: ${uxRes.quotedDraft}`);
+    assert.equal(uxRes.shortcutsOpened, true);
+    assert.equal(uxRes.shortcutsClosed, true);
+
     assert.deepEqual(cdp.exceptions, [], `Unexpected page exceptions: ${cdp.exceptions.join('; ')}`);
     assert.deepEqual(cdp.consoleErrors, [], `Unexpected console errors: ${cdp.consoleErrors.join('; ')}`);
   } finally {
