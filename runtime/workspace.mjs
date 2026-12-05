@@ -671,6 +671,235 @@ export async function buildFallbackCommitMessage(projectRoot, { onlyStaged = fal
   return `${verb} ${preview || 'workspace changes'}${suffix}`.slice(0, 120);
 }
 
+function gitWithInput(cwd, args, stdinText) {
+  return new Promise((resolve, reject) => {
+    const child = spawn('git', args, {
+      cwd,
+      env: {
+        PATH: process.env.PATH,
+        HOME: process.env.HOME,
+        GIT_TERMINAL_PROMPT: '0',
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout?.on('data', d => { stdout += d.toString('utf8'); });
+    child.stderr?.on('data', d => { stderr += d.toString('utf8'); });
+    child.once('error', reject);
+    child.once('close', code => {
+      if (code !== 0) {
+        reject(new Error((stderr || stdout || `git ${args[0]} failed (${code})`).trim()));
+        return;
+      }
+      resolve({ stdout, stderr });
+    });
+    child.stdin.end(String(stdinText ?? ''), 'utf8');
+  });
+}
+
+const HUNK_HEADER_RE = /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/;
+
+/**
+ * Extract a valid single-hunk unified patch string from a single-file git diff.
+ */
+export function buildSingleHunkPatch(fileDiffText, hunkIndex) {
+  if (typeof fileDiffText !== 'string' || !fileDiffText.trim()) {
+    throw new Error('EMPTY_DIFF_PATCH');
+  }
+  if (!Number.isInteger(hunkIndex) || hunkIndex < 0) {
+    throw new Error('INVALID_HUNK_INDEX');
+  }
+  const lines = fileDiffText.replace(/\r\n/g, '\n').split('\n');
+  if (lines.length && lines[lines.length - 1] === '') lines.pop();
+
+  const headerLines = [];
+  const hunks = [];
+  let currentHunk = null;
+
+  for (const line of lines) {
+    if (HUNK_HEADER_RE.test(line)) {
+      if (currentHunk) hunks.push(currentHunk);
+      currentHunk = [line];
+    } else if (currentHunk) {
+      currentHunk.push(line);
+    } else {
+      headerLines.push(line);
+    }
+  }
+  if (currentHunk) hunks.push(currentHunk);
+
+  if (hunkIndex >= hunks.length) {
+    throw new Error('INVALID_HUNK_INDEX');
+  }
+  const hasFrom = headerLines.some(l => l.startsWith('--- '));
+  const hasTo = headerLines.some(l => l.startsWith('+++ '));
+  if (!hasFrom || !hasTo) {
+    throw new Error('INVALID_DIFF_HEADER');
+  }
+
+  return `${[...headerLines, ...hunks[hunkIndex]].join('\n')}\n`;
+}
+
+/**
+ * Stage, unstage, or discard a single diff hunk in a tracked working-tree file.
+ */
+export async function applyWorkingTreeHunk(projectRoot, {
+  filePath,
+  scope = 'unstaged',
+  hunkIndex,
+  action,
+} = {}) {
+  const repo = await inspectRepository(projectRoot);
+  if (!repo.isGit) throw new Error('NOT_A_GIT_REPOSITORY');
+  if (!['stage', 'unstage', 'discard'].includes(action)) {
+    throw new Error('INVALID_HUNK_ACTION');
+  }
+  const safeAbs = assertPathWithinRoot(repo.rootPath, filePath);
+  const relPath = path.relative(repo.rootPath, safeAbs);
+  if (!relPath) throw new Error('INVALID_FILE_PATH');
+
+  if (action !== 'unstage') {
+    const { stdout: untrackedOut } = await git(repo.rootPath, [
+      'ls-files', '--others', '--exclude-standard', '--', relPath,
+    ]).catch(() => ({ stdout: '' }));
+    if (untrackedOut.trim()) {
+      throw new Error('未跟踪的新文件请使用整文件暂存或删除');
+    }
+  }
+
+  const diffArgs = action === 'unstage'
+    ? ['diff', '--cached', '--no-color', '--', relPath]
+    : ['diff', '--no-color', '--', relPath];
+  const { stdout: rawDiff } = await git(repo.rootPath, diffArgs, { raw: true });
+  const singlePatch = buildSingleHunkPatch(rawDiff, hunkIndex);
+
+  const applyArgs = action === 'stage'
+    ? ['apply', '--cached', '--unidiff-zero', '-']
+    : action === 'unstage'
+      ? ['apply', '--cached', '--reverse', '--unidiff-zero', '-']
+      : ['apply', '--reverse', '--unidiff-zero', '-'];
+
+  await gitWithInput(repo.rootPath, applyArgs, singlePatch);
+  if (action === 'discard') {
+    invalidateProjectFileCache(repo.rootPath);
+  }
+
+  const nextScope = action === 'unstage' ? 'staged' : (scope === 'staged' ? 'staged' : 'unstaged');
+  const [changes, nextDiff] = await Promise.all([
+    getWorkingTreeChanges(repo.rootPath),
+    getWorkingTreeFileDiff(repo.rootPath, relPath, { scope: nextScope }),
+  ]);
+  return {
+    ok: true,
+    action,
+    filePath: relPath,
+    scope: nextScope,
+    changes,
+    diff: nextDiff.diff || '',
+  };
+}
+
+/**
+ * List all Git worktrees attached to projectRoot (main + task/manual worktrees).
+ */
+export async function listProjectWorktrees(projectRoot) {
+  const repo = await inspectRepository(projectRoot);
+  if (!repo.isGit) {
+    return { isGit: false, mainPath: null, worktrees: [] };
+  }
+  const canon = p => {
+    try { return existsSync(p) ? realpathSync(p) : path.resolve(p); } catch { return path.resolve(p); }
+  };
+  const normMain = canon(repo.rootPath);
+  const { stdout } = await git(repo.rootPath, ['worktree', 'list', '--porcelain'], { raw: true });
+  const stanzas = stdout.split(/\r?\n\r?\n/).filter(s => s.trim());
+  const parsed = [];
+
+  for (const stanza of stanzas) {
+    const entry = {
+      path: '',
+      head: null,
+      branch: null,
+      detached: false,
+      bare: false,
+      prunable: false,
+      locked: false,
+      exists: false,
+      dirtyCount: 0,
+      isMain: false,
+      isOrcaManaged: false,
+    };
+    for (const line of stanza.split(/\r?\n/)) {
+      if (line.startsWith('worktree ')) entry.path = line.slice('worktree '.length).trim();
+      else if (line.startsWith('HEAD ')) entry.head = line.slice('HEAD '.length).trim();
+      else if (line.startsWith('branch ')) {
+        entry.branch = line.slice('branch '.length).trim().replace(/^refs\/heads\//, '');
+      }
+      else if (line === 'detached') entry.detached = true;
+      else if (line === 'bare') entry.bare = true;
+      else if (line.startsWith('prunable')) entry.prunable = true;
+      else if (line.startsWith('locked')) entry.locked = true;
+    }
+    if (!entry.path) continue;
+    entry.isMain = canon(entry.path) === normMain;
+    entry.exists = existsSync(entry.path);
+    entry.isOrcaManaged = Boolean(
+      (entry.branch && entry.branch.startsWith('sa/'))
+      || entry.path.includes('super-agent-worktrees'),
+    );
+    if (!entry.isMain && entry.exists && !entry.bare) {
+      const { stdout: dirtyOut } = await git(entry.path, ['status', '--porcelain=v1'], { raw: true })
+        .catch(() => ({ stdout: '' }));
+      entry.dirtyCount = dirtyOut ? dirtyOut.split('\n').filter(Boolean).length : 0;
+    }
+    parsed.push(entry);
+  }
+
+  return {
+    isGit: true,
+    mainPath: repo.rootPath,
+    worktrees: parsed,
+  };
+}
+
+/**
+ * Explicitly remove a non-main Git worktree registered with projectRoot.
+ */
+export async function removeProjectWorktree(projectRoot, worktreePath) {
+  if (typeof worktreePath !== 'string' || !worktreePath.trim()) {
+    throw new Error('INVALID_WORKTREE_PATH');
+  }
+  const listing = await listProjectWorktrees(projectRoot);
+  if (!listing.isGit) throw new Error('NOT_A_GIT_REPOSITORY');
+
+  const canon = p => {
+    try { return existsSync(p) ? realpathSync(p) : path.resolve(p); } catch { return path.resolve(p); }
+  };
+  const targetNorm = canon(worktreePath.trim());
+  const match = listing.worktrees.find(w => canon(w.path) === targetNorm);
+  if (!match) {
+    throw new Error('未找到对应的 Git Worktree');
+  }
+  if (match.isMain) {
+    throw new Error('不可移除主工作区目录');
+  }
+
+  try {
+    await git(listing.mainPath, ['worktree', 'remove', '--force', match.path]);
+  } catch {
+    await rm(match.path, { recursive: true, force: true }).catch(() => {});
+  }
+  await git(listing.mainPath, ['worktree', 'prune']).catch(() => {});
+
+  const nextListing = await listProjectWorktrees(projectRoot);
+  return {
+    ok: true,
+    removedPath: match.path,
+    ...nextListing,
+  };
+}
+
 const IGNORED_TREE_NAMES = new Set([
   '.git',
   'node_modules',

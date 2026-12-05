@@ -68,6 +68,9 @@ contextBridge.exposeInMainWorld('desktop', {
   inspectProject: () => ipcRenderer.invoke('project:inspect'),
   projectChanges: () => ipcRenderer.invoke('project:changes'),
   projectFileDiff: (filePath, opts) => ipcRenderer.invoke('project:file_diff', filePath, opts),
+  applyProjectHunk: payload => ipcRenderer.invoke('project:apply_hunk', payload),
+  listProjectWorktrees: () => ipcRenderer.invoke('project:worktrees_list'),
+  removeProjectWorktree: worktreePath => ipcRenderer.invoke('project:worktrees_remove', worktreePath),
   stageProjectFiles: paths => ipcRenderer.invoke('project:stage', paths),
   unstageProjectFiles: paths => ipcRenderer.invoke('project:unstage', paths),
   discardProjectFile: filePath => ipcRenderer.invoke('project:discard', filePath),
@@ -121,6 +124,8 @@ contextBridge.exposeInMainWorld('desktop', {
     ipcRenderer.invoke('conversations:rollback', conversationId, messageId, inclusive),
   forkConversation: (conversationId, upToMessageId, title) =>
     ipcRenderer.invoke('conversations:fork', conversationId, upToMessageId, title),
+  compactConversation: (conversationId, opts) =>
+    ipcRenderer.invoke('conversations:compact', conversationId, opts),
   getRun: runId => ipcRenderer.invoke('runs:get', runId),
   allocate: (goal, team, request, conversation, mentions, executionMode, extra) =>
     ipcRenderer.invoke('agents:allocate', goal, team, request, conversation, mentions, executionMode, extra),

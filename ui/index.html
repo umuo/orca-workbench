@@ -9,8 +9,11 @@
   <link rel="stylesheet" href="../node_modules/@xterm/xterm/css/xterm.css">
   <link rel="stylesheet" href="./styles/tokens.css">
   <link rel="stylesheet" href="./style.css">
+  <link rel="stylesheet" href="./styles/duo-project.css">
+  <link rel="stylesheet" href="./styles/canvas-modals.css">
   <link rel="stylesheet" href="./styles/terminal-pr.css">
   <link rel="stylesheet" href="./styles/automation-analytics.css">
+  <link rel="stylesheet" href="./styles/review-context.css">
   <script src="../node_modules/@highlightjs/cdn-assets/highlight.min.js" defer></script>
   <script src="../node_modules/fuse.js/dist/fuse.min.js" defer></script>
   <script src="./markdown.js" defer></script>
@@ -36,6 +39,7 @@
   <script src="./run-inspector.js" defer></script>
   <script src="./composer-mentions.js" defer></script>
   <script src="./layout-shell.js" defer></script>
+  <script src="./chat-context.js" defer></script>
   <script src="./app.js" defer></script>
 </head>
 <body data-view="workspace">
@@ -186,6 +190,14 @@
 
     <!-- View 1: Main Conversation & Processing Workspace -->
     <section id="view-workspace" class="view-pane workspace-pane">
+      <div id="thread-find-bar" class="thread-find-bar hidden" role="search" aria-label="在当前对话中查找">
+        <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="m10.4 10.4 3.2 3.2"/></svg>
+        <input id="thread-find-input" class="thread-find-input" type="search" placeholder="在当前对话中查找消息…">
+        <span id="thread-find-count" class="thread-find-count">0 / 0</span>
+        <button id="thread-find-prev" type="button" class="icon-btn" title="上一处 (Shift+Enter)" aria-label="上一处">↑</button>
+        <button id="thread-find-next" type="button" class="icon-btn" title="下一处 (Enter)" aria-label="下一处">↓</button>
+        <button id="thread-find-close" type="button" class="icon-btn" title="关闭查找 (Esc)" aria-label="关闭查找">×</button>
+      </div>
       <!-- Scrollable Processing Stream -->
       <div id="timeline-scroll" class="timeline-scroll">
         <div class="timeline-inner">
@@ -522,6 +534,7 @@
                 <span id="saved" class="saved-hint" role="status" aria-live="polite"></span>
               </div>
               <div class="composer-actions">
+                <button type="button" id="composer-context-pill" class="composer-context-pill hidden" title="当前对话上下文估算，点击执行 /compact 压缩历史"></button>
                 <button type="button" id="composer-model-pill" class="meta-pill model-trigger-pill" aria-expanded="false" aria-controls="composer-model-popover" title="切换来源、模型（可搜索）与思考参数">
                   <span class="pill-dot"></span>
                   <span id="composer-model-trigger-label" class="model-trigger-label">读取中…</span>
@@ -1574,6 +1587,15 @@
           <div id="ws-list" class="stack-list"></div>
         </div>
 
+        <!-- Project Active Git Worktrees Manager -->
+        <div id="project-worktrees-box" class="diff-section hidden">
+          <div class="diff-section-title">
+            <span>项目活跃 Worktree</span>
+            <button id="refresh-worktrees-btn" type="button" class="text-btn" title="刷新项目 Git Worktree 列表">↻ 刷新</button>
+          </div>
+          <div id="project-worktrees-list" class="stack-list"></div>
+        </div>
+
         <!-- Changed Files List -->
         <div class="diff-section">
           <div class="diff-section-title">
@@ -1626,6 +1648,13 @@
               </div>
               <button id="diff-viewer-copy" type="button" class="text-btn" title="复制当前 Diff">复制</button>
               <button id="diff-viewer-close" type="button" class="text-btn" title="收起 Diff">收起</button>
+            </div>
+          </div>
+          <div id="diff-review-bar" class="diff-review-bar hidden" role="region" aria-label="行内审阅批注队列">
+            <span id="diff-review-count" class="diff-review-count">0 条审阅批注</span>
+            <div class="btn-row">
+              <button id="diff-send-review-btn" type="button" class="text-btn accent">全部发给 Agent 修复</button>
+              <button id="diff-clear-review-btn" type="button" class="text-btn">清空</button>
             </div>
           </div>
           <div id="diff-viewer-body" class="diff-viewer-body"></div>
@@ -2044,6 +2073,7 @@
         <div class="shortcut-row"><span>切换右侧检查器</span><kbd>⌘ I</kbd></div>
         <div class="shortcut-row"><span>切换嵌入式项目终端</span><kbd>⌘ J</kbd></div>
         <div class="shortcut-row"><span>打开应用设置</span><kbd>⌘ ,</kbd></div>
+        <div class="shortcut-row"><span>对话内查找消息</span><kbd>⌘ F</kbd></div>
         <div class="shortcut-row"><span>快捷键速查表</span><kbd>⌘ /</kbd></div>
         <div class="shortcut-row"><span>关闭弹层 / 清空筛选</span><kbd>Esc</kbd></div>
       </div>

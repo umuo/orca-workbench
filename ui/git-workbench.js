@@ -27,18 +27,282 @@
     renderHighlightedLines,
     onAfterWorkspaceMutate,
     onFixCiInComposer,
+    onSendReviewComments,
+    onOpenWorktreeTerminal,
   }) {
     let lastData = null;
     let lastPrData = null;
+    let lastWorktreesData = null;
     let prLoading = false;
     let selectedFile = null; // { path, scope }
     let lastDiffTitle = '';
     let lastDiffText = '';
+    let lastDiffMeta = { isWorkingTree: false, filePath: '', scope: null, isUntracked: false };
     let diffMode = readSavedDiffMode();
     let pendingDiscardKey = '';
+    let pendingHunkDiscardKey = '';
+    let pendingRemoveWorktreePath = '';
     let pendingPushConfirm = false;
     let branchPopoverOpen = false;
     let statusTimer = null;
+    let reviewComments = [];
+    let activeCommentEditor = null;
+
+    function syncReviewBar() {
+      const bar = el('diff-review-bar');
+      const countEl = el('diff-review-count');
+      if (!bar || !countEl) return;
+      if (!reviewComments.length) {
+        bar.classList.add('hidden');
+        countEl.textContent = '0 条审阅批注';
+        return;
+      }
+      bar.classList.remove('hidden');
+      countEl.textContent = `已记 ${reviewComments.length} 条审阅批注`;
+    }
+
+    function openInlineCommentEditor(filePath, lineNumber, side) {
+      if (!filePath || !Number.isInteger(lineNumber) || lineNumber <= 0) return;
+      activeCommentEditor = { filePath, lineNumber, side: side === 'old' ? 'old' : 'new' };
+      renderUnifiedDiff(lastDiffTitle, lastDiffText, lastDiffMeta);
+      requestAnimationFrame(() => {
+        const input = el('diff-viewer-body')?.querySelector('.diff-comment-input');
+        input?.focus();
+      });
+    }
+
+    function buildCommentEditorRow(colSpan, filePath, lineNumber, side) {
+      const tr = document.createElement('tr');
+      tr.className = 'diff-comment-editor-row';
+      const td = document.createElement('td');
+      td.colSpan = colSpan;
+      const box = document.createElement('div');
+      box.className = 'diff-comment-editor-box';
+
+      const ta = document.createElement('textarea');
+      ta.className = 'diff-comment-input';
+      ta.placeholder = `对 ${filePath}#L${lineNumber} 添加审阅意见（⌘↵ 添加，Esc 取消）…`;
+
+      const foot = document.createElement('div');
+      foot.className = 'diff-comment-editor-foot';
+      const label = document.createElement('span');
+      label.className = 'diff-comment-line-tag';
+      label.textContent = side === 'old' ? `旧文件 L${lineNumber}` : `L${lineNumber}`;
+
+      const btns = document.createElement('div');
+      btns.className = 'btn-row';
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'text-btn';
+      cancelBtn.textContent = '取消';
+      cancelBtn.onclick = () => {
+        activeCommentEditor = null;
+        renderUnifiedDiff(lastDiffTitle, lastDiffText, lastDiffMeta);
+      };
+
+      const submitBtn = document.createElement('button');
+      submitBtn.type = 'button';
+      submitBtn.className = 'text-btn accent';
+      submitBtn.textContent = '添加批注';
+
+      const doSubmit = () => {
+        const text = String(ta.value || '').trim();
+        if (!text) return;
+        reviewComments.push({
+          id: `rc-${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+          filePath,
+          lineNumber,
+          side,
+          text,
+        });
+        activeCommentEditor = null;
+        syncReviewBar();
+        renderUnifiedDiff(lastDiffTitle, lastDiffText, lastDiffMeta);
+      };
+      submitBtn.onclick = doSubmit;
+      ta.addEventListener('keydown', e => {
+        if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+          e.preventDefault();
+          doSubmit();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          cancelBtn.click();
+        }
+      });
+
+      btns.append(cancelBtn, submitBtn);
+      foot.append(label, btns);
+      box.append(ta, foot);
+      td.append(box);
+      tr.append(td);
+      return tr;
+    }
+
+    function appendCommentRowsAfter(rows, colSpan, filePath, lineNumber, side) {
+      if (!filePath || !Number.isInteger(lineNumber) || lineNumber <= 0) return;
+      const saved = reviewComments.filter(
+        c => c.filePath === filePath && Number(c.lineNumber) === lineNumber && c.side === side,
+      );
+      for (const c of saved) {
+        const tr = document.createElement('tr');
+        tr.className = 'diff-comment-saved-row';
+        const td = document.createElement('td');
+        td.colSpan = colSpan;
+        const card = document.createElement('div');
+        card.className = 'diff-comment-saved-card';
+
+        const main = document.createElement('div');
+        main.className = 'diff-comment-saved-main';
+        const badge = document.createElement('span');
+        badge.className = 'diff-comment-line-tag';
+        badge.textContent = side === 'old' ? `旧行 L${c.lineNumber}` : `L${c.lineNumber}`;
+        const body = document.createElement('span');
+        body.textContent = c.text;
+        main.append(badge, body);
+
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'text-btn danger';
+        delBtn.textContent = '删除';
+        delBtn.onclick = () => {
+          reviewComments = reviewComments.filter(item => item.id !== c.id);
+          syncReviewBar();
+          renderUnifiedDiff(lastDiffTitle, lastDiffText, lastDiffMeta);
+        };
+
+        card.append(main, delBtn);
+        td.append(card);
+        tr.append(td);
+        rows.push(tr);
+      }
+      if (
+        activeCommentEditor
+        && activeCommentEditor.filePath === filePath
+        && Number(activeCommentEditor.lineNumber) === lineNumber
+        && activeCommentEditor.side === side
+      ) {
+        rows.push(buildCommentEditorRow(colSpan, filePath, lineNumber, side));
+      }
+    }
+
+    function appendLnWithCommentBtn(td, numVal, filePath, side) {
+      const n = Number(numVal);
+      if (!Number.isInteger(n) || n <= 0) {
+        td.textContent = numVal ? String(numVal) : '';
+        return;
+      }
+      const wrap = document.createElement('div');
+      wrap.className = 'diff-ln-inner';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'diff-comment-trigger';
+      btn.textContent = '+';
+      btn.title = '添加行内审阅批注';
+      btn.setAttribute('aria-label', '添加行内审阅批注');
+      btn.onclick = e => {
+        e.stopPropagation();
+        openInlineCommentEditor(filePath, n, side);
+      };
+      const span = document.createElement('span');
+      span.textContent = String(n);
+      wrap.append(btn, span);
+      td.append(wrap);
+    }
+
+    async function runHunkAction(hunkIndex, action) {
+      if (typeof desktop.applyProjectHunk !== 'function') return;
+      const targetFile = lastDiffMeta.filePath;
+      const targetScope = lastDiffMeta.scope || 'unstaged';
+      setActionStatus('执行中…');
+      try {
+        const res = await desktop.applyProjectHunk({
+          filePath: targetFile,
+          scope: targetScope,
+          hunkIndex,
+          action,
+        });
+        pendingHunkDiscardKey = '';
+        const okMsg = action === 'stage'
+          ? '✓ 已暂存代码块'
+          : action === 'unstage'
+            ? '已取消暂存代码块'
+            : '✓ 已撤销代码块修改';
+        setActionStatus(okMsg, 'ok');
+        await refreshProjectChanges();
+        if (res?.diff && String(res.diff).trim()) {
+          renderUnifiedDiff(lastDiffTitle, res.diff, lastDiffMeta);
+        } else {
+          clearSelection();
+        }
+        if (action === 'discard' && typeof onAfterWorkspaceMutate === 'function') {
+          await onAfterWorkspaceMutate();
+        }
+      } catch (err) {
+        const msg = String(err?.message || err || '代码块操作失败').replace(/^Error:\s*/i, '');
+        setActionStatus(msg, 'err');
+      }
+    }
+
+    function buildHunkHeaderRow(colSpan, blockHeader, hunkIndex, canHunkAct) {
+      const tr = document.createElement('tr');
+      tr.className = 'diff-hunk-row';
+      const td = document.createElement('td');
+      td.colSpan = colSpan;
+      const inner = document.createElement('div');
+      inner.className = 'diff-hunk-head-inner';
+      const titleSpan = document.createElement('span');
+      titleSpan.className = 'diff-hunk-title';
+      titleSpan.textContent = blockHeader;
+      titleSpan.title = blockHeader;
+      inner.append(titleSpan);
+
+      if (canHunkAct && typeof desktop.applyProjectHunk === 'function') {
+        const actions = document.createElement('span');
+        actions.className = 'diff-hunk-actions';
+        const scope = lastDiffMeta.scope;
+        if (scope === 'unstaged') {
+          const stageBtn = document.createElement('button');
+          stageBtn.type = 'button';
+          stageBtn.className = 'diff-hunk-btn is-primary';
+          stageBtn.dataset.hunkAction = 'stage';
+          stageBtn.dataset.hunkIndex = String(hunkIndex);
+          stageBtn.textContent = '暂存此块';
+          stageBtn.onclick = () => void runHunkAction(hunkIndex, 'stage');
+
+          const discardKey = `${lastDiffMeta.filePath}:${scope}:${hunkIndex}`;
+          const isConfirming = pendingHunkDiscardKey === discardKey;
+          const discardBtn = document.createElement('button');
+          discardBtn.type = 'button';
+          discardBtn.className = `diff-hunk-btn danger${isConfirming ? ' is-confirming' : ''}`;
+          discardBtn.dataset.hunkAction = 'discard';
+          discardBtn.dataset.hunkIndex = String(hunkIndex);
+          discardBtn.textContent = isConfirming ? '确认撤销?' : '撤销此块';
+          discardBtn.onclick = () => {
+            if (!isConfirming) {
+              pendingHunkDiscardKey = discardKey;
+              renderUnifiedDiff(lastDiffTitle, lastDiffText, lastDiffMeta);
+              return;
+            }
+            void runHunkAction(hunkIndex, 'discard');
+          };
+          actions.append(stageBtn, discardBtn);
+        } else if (scope === 'staged') {
+          const unstageBtn = document.createElement('button');
+          unstageBtn.type = 'button';
+          unstageBtn.className = 'diff-hunk-btn';
+          unstageBtn.dataset.hunkAction = 'unstage';
+          unstageBtn.dataset.hunkIndex = String(hunkIndex);
+          unstageBtn.textContent = '取消暂存此块';
+          unstageBtn.onclick = () => void runHunkAction(hunkIndex, 'unstage');
+          actions.append(unstageBtn);
+        }
+        if (actions.childNodes.length) inner.append(actions);
+      }
+
+      td.append(inner);
+      tr.append(td);
+      return tr;
+    }
 
     function readSavedDiffMode() {
       try {
@@ -123,7 +387,7 @@
       };
     }
 
-    function buildUnifiedBlockRows(block, filePath) {
+    function buildUnifiedBlockRows(block, filePath, hunkIndex = 0, canHunkAct = false) {
       const oldTexts = [];
       const newTexts = [];
       const parsedLines = (block.lines || []).map(line => {
@@ -154,26 +418,27 @@
 
       const rows = [];
       if (block.header) {
-        const tr = document.createElement('tr');
-        tr.className = 'diff-hunk-row';
-        const td = document.createElement('td');
-        td.colSpan = 3;
-        td.textContent = block.header;
-        tr.append(td);
-        rows.push(tr);
+        rows.push(buildHunkHeaderRow(3, block.header, hunkIndex, canHunkAct));
       }
 
       for (const entry of parsedLines) {
         const tr = document.createElement('tr');
         tr.className = `diff-row is-${entry.type}`;
 
+        const commentSide = entry.type === 'delete' ? 'old' : 'new';
+        const commentLine = commentSide === 'old' ? entry.oldNumber : entry.newNumber;
+
         const tdOld = document.createElement('td');
         tdOld.className = 'diff-ln';
-        tdOld.textContent = entry.oldNumber ? String(entry.oldNumber) : '';
-
         const tdNew = document.createElement('td');
         tdNew.className = 'diff-ln';
-        tdNew.textContent = entry.newNumber ? String(entry.newNumber) : '';
+        if (commentSide === 'old') {
+          appendLnWithCommentBtn(tdOld, entry.oldNumber, filePath, 'old');
+          tdNew.textContent = entry.newNumber ? String(entry.newNumber) : '';
+        } else {
+          tdOld.textContent = entry.oldNumber ? String(entry.oldNumber) : '';
+          appendLnWithCommentBtn(tdNew, entry.newNumber, filePath, 'new');
+        }
 
         const tdCode = document.createElement('td');
         tdCode.className = 'diff-code';
@@ -184,6 +449,7 @@
 
         tr.append(tdOld, tdNew, tdCode);
         rows.push(tr);
+        appendCommentRowsAfter(rows, 3, filePath, Number(commentLine), commentSide);
       }
       return rows;
     }
@@ -213,7 +479,7 @@
       return paired;
     }
 
-    function buildSplitBlockRows(block, filePath) {
+    function buildSplitBlockRows(block, filePath, hunkIndex = 0, canHunkAct = false) {
       const oldTexts = [];
       const newTexts = [];
       const normalized = (block.lines || []).map(line => {
@@ -244,13 +510,7 @@
 
       const rows = [];
       if (block.header) {
-        const tr = document.createElement('tr');
-        tr.className = 'diff-hunk-row';
-        const td = document.createElement('td');
-        td.colSpan = 4;
-        td.textContent = block.header;
-        tr.append(td);
-        rows.push(tr);
+        rows.push(buildHunkHeaderRow(4, block.header, hunkIndex, canHunkAct));
       }
 
       for (const pair of pairSplitBlockLines(normalized)) {
@@ -259,7 +519,11 @@
 
         const tdOldLn = document.createElement('td');
         tdOldLn.className = 'diff-ln' + (pair.left ? ` is-${pair.left.type}` : ' is-pad');
-        tdOldLn.textContent = pair.left?.oldNumber ? String(pair.left.oldNumber) : '';
+        if (pair.left && pair.left.type === 'delete') {
+          appendLnWithCommentBtn(tdOldLn, pair.left.oldNumber, filePath, 'old');
+        } else {
+          tdOldLn.textContent = pair.left?.oldNumber ? String(pair.left.oldNumber) : '';
+        }
 
         const tdOldCode = document.createElement('td');
         tdOldCode.className = 'diff-code split-side' + (pair.left ? ` is-${pair.left.type}` : ' is-pad');
@@ -275,7 +539,11 @@
 
         const tdNewLn = document.createElement('td');
         tdNewLn.className = 'diff-ln' + (pair.right ? ` is-${pair.right.type}` : ' is-pad');
-        tdNewLn.textContent = pair.right?.newNumber ? String(pair.right.newNumber) : '';
+        if (pair.right) {
+          appendLnWithCommentBtn(tdNewLn, pair.right.newNumber, filePath, 'new');
+        } else {
+          tdNewLn.textContent = '';
+        }
 
         const tdNewCode = document.createElement('td');
         tdNewCode.className = 'diff-code split-side' + (pair.right ? ` is-${pair.right.type}` : ' is-pad');
@@ -291,6 +559,12 @@
 
         tr.append(tdOldLn, tdOldCode, tdNewLn, tdNewCode);
         rows.push(tr);
+        if (pair.left && pair.left.type === 'delete') {
+          appendCommentRowsAfter(rows, 4, filePath, Number(pair.left.oldNumber), 'old');
+        }
+        if (pair.right) {
+          appendCommentRowsAfter(rows, 4, filePath, Number(pair.right.newNumber), 'new');
+        }
       }
       return rows;
     }
@@ -319,15 +593,26 @@
       }));
     }
 
-    function renderUnifiedDiff(title, diffText) {
+    function renderUnifiedDiff(title, diffText, meta = null) {
       lastDiffTitle = title || '';
       lastDiffText = diffText || '';
+      if (meta && typeof meta === 'object') {
+        lastDiffMeta = {
+          isWorkingTree: Boolean(meta.isWorkingTree),
+          filePath: meta.filePath || '',
+          scope: meta.scope || null,
+          isUntracked: Boolean(meta.isUntracked),
+        };
+      } else {
+        lastDiffMeta = { isWorkingTree: false, filePath: '', scope: null, isUntracked: false };
+      }
       const pathEl = el('diff-viewer-path');
       const bodyEl = el('diff-viewer-body');
       const boxEl = el('diff-viewer-box');
       if (!pathEl || !bodyEl || !boxEl) return;
 
       pathEl.textContent = lastDiffTitle;
+      syncReviewBar();
       const trimmed = lastDiffText.trim();
       if (!trimmed) {
         syncDiffModeButtons(false);
@@ -347,12 +632,19 @@
         return;
       }
 
+      const canHunkAct = Boolean(
+        parsedFiles.length === 1
+        && lastDiffMeta.isWorkingTree
+        && !lastDiffMeta.isUntracked
+        && (lastDiffMeta.scope === 'unstaged' || lastDiffMeta.scope === 'staged'),
+      );
       const fileBuckets = [];
       let totalRows = 0;
       for (const file of parsedFiles) {
-        const fileName = file.newName && file.newName !== '/dev/null'
+        const fileName = (file.newName && file.newName !== '/dev/null'
           ? file.newName
-          : (file.oldName || lastDiffTitle);
+          : (file.oldName || lastDiffMeta.filePath || lastDiffTitle)).replace(/^([ab])\//, '');
+        const commentTargetPath = lastDiffMeta.filePath || fileName;
         const banner = parsedFiles.length > 1 ? document.createElement('div') : null;
         if (banner) {
           banner.className = 'diff-file-banner';
@@ -364,12 +656,12 @@
         table.append(tbody);
 
         const rows = [];
-        for (const block of file.blocks) {
+        file.blocks.forEach((block, hunkIndex) => {
           const blockRows = diffMode === 'split'
-            ? buildSplitBlockRows(block, fileName)
-            : buildUnifiedBlockRows(block, fileName);
+            ? buildSplitBlockRows(block, commentTargetPath, hunkIndex, canHunkAct)
+            : buildUnifiedBlockRows(block, commentTargetPath, hunkIndex, canHunkAct);
           for (const row of blockRows) rows.push(row);
-        }
+        });
         totalRows += rows.length;
         fileBuckets.push({ banner, table, tbody, rows, cursor: 0, mounted: false });
       }
@@ -451,6 +743,8 @@
     async function openFileDiff(filePath, rowEl, scope = null) {
       const resolvedScope = scope || rowEl?.dataset?.scope || null;
       selectedFile = { path: filePath, scope: resolvedScope };
+      pendingHunkDiscardKey = '';
+      activeCommentEditor = null;
       const listEl = el('changed-files-list');
       if (listEl) {
         for (const node of listEl.querySelectorAll('.file-change-row')) {
@@ -462,10 +756,17 @@
       try {
         const opts = resolvedScope ? { scope: resolvedScope } : undefined;
         const res = await desktop.projectFileDiff(filePath, opts);
+        const fileEntry = (lastData?.files || []).find(f => f.path === (res?.path || filePath));
+        const isUntracked = Boolean(fileEntry && (fileEntry.status === 'U' || fileEntry.status === '?'));
         const scopeLabel = resolvedScope === 'staged' ? ' [已暂存]' : '';
-        renderUnifiedDiff(`${res?.path || filePath}${scopeLabel}`, res?.diff || '');
+        renderUnifiedDiff(`${res?.path || filePath}${scopeLabel}`, res?.diff || '', {
+          isWorkingTree: true,
+          filePath: res?.path || filePath,
+          scope: resolvedScope,
+          isUntracked,
+        });
       } catch {
-        renderUnifiedDiff(filePath, '读取差异失败');
+        renderUnifiedDiff(filePath, '读取差异失败', { isWorkingTree: false });
       }
     }
 
@@ -473,6 +774,9 @@
       selectedFile = null;
       lastDiffTitle = '';
       lastDiffText = '';
+      lastDiffMeta = { isWorkingTree: false, filePath: '', scope: null, isUntracked: false };
+      pendingHunkDiscardKey = '';
+      activeCommentEditor = null;
       const box = el('diff-viewer-box');
       if (box) box.classList.add('hidden');
       const listEl = el('changed-files-list');
@@ -1183,6 +1487,119 @@
       }
     }
 
+    async function refreshProjectWorktrees() {
+      const box = el('project-worktrees-box');
+      const listEl = el('project-worktrees-list');
+      if (!box || !listEl || typeof desktop.listProjectWorktrees !== 'function') return;
+      try {
+        const res = await desktop.listProjectWorktrees();
+        lastWorktreesData = res;
+        const secondary = Array.isArray(res?.worktrees) ? res.worktrees.filter(w => !w.isMain) : [];
+        if (!res?.isGit || !secondary.length) {
+          pendingRemoveWorktreePath = '';
+          listEl.replaceChildren();
+          box.classList.add('hidden');
+          return;
+        }
+        box.classList.remove('hidden');
+        listEl.replaceChildren(...secondary.map(wt => {
+          const row = document.createElement('div');
+          row.className = 'wt-row';
+
+          const main = document.createElement('div');
+          main.className = 'wt-main';
+
+          const head = document.createElement('div');
+          head.className = 'wt-head';
+          const branchEl = document.createElement('span');
+          branchEl.className = 'wt-branch';
+          branchEl.textContent = wt.branch || (wt.head ? `HEAD ${wt.head.slice(0, 7)}` : 'detached');
+          head.append(branchEl);
+
+          if (wt.isOrcaManaged) {
+            const tag = document.createElement('span');
+            tag.className = 'wt-badge';
+            tag.textContent = 'Orca';
+            head.append(tag);
+          }
+          const stateBadge = document.createElement('span');
+          stateBadge.className = 'wt-badge ' + (wt.dirtyCount > 0 ? 'is-dirty' : (wt.exists ? 'is-clean' : ''));
+          stateBadge.textContent = !wt.exists
+            ? '目录缺失'
+            : (wt.dirtyCount > 0 ? `${wt.dirtyCount} 项未提交` : '干净');
+          head.append(stateBadge);
+
+          const pathEl = document.createElement('div');
+          pathEl.className = 'wt-path';
+          pathEl.textContent = wt.path;
+          pathEl.title = wt.path;
+
+          main.append(head, pathEl);
+
+          const actions = document.createElement('div');
+          actions.className = 'wt-actions';
+          if (wt.exists && typeof onOpenWorktreeTerminal === 'function') {
+            const termBtn = document.createElement('button');
+            termBtn.type = 'button';
+            termBtn.className = 'text-btn';
+            termBtn.textContent = '终端';
+            termBtn.title = `在 ${wt.path} 中打开终端`;
+            termBtn.onclick = () => onOpenWorktreeTerminal(wt);
+            actions.append(termBtn);
+          }
+
+          if (typeof desktop.removeProjectWorktree === 'function') {
+            const confirming = pendingRemoveWorktreePath === wt.path;
+            const rmBtn = document.createElement('button');
+            rmBtn.type = 'button';
+            rmBtn.className = 'text-btn danger';
+            rmBtn.textContent = confirming ? '确认移除?' : '移除';
+            rmBtn.title = wt.dirtyCount > 0
+              ? '该 Worktree 有未提交改动，移除将清理其工作目录'
+              : '移除该 Git Worktree 并清理引用';
+            rmBtn.onclick = async () => {
+              if (!confirming) {
+                pendingRemoveWorktreePath = wt.path;
+                renderWorktreesOnly(lastWorktreesData);
+                return;
+              }
+              pendingRemoveWorktreePath = '';
+              rmBtn.disabled = true;
+              try {
+                await desktop.removeProjectWorktree(wt.path);
+                setActionStatus(`已移除 Worktree ${wt.branch || ''}`.trim(), 'ok');
+                await refreshProjectChanges();
+              } catch (err) {
+                setActionStatus(String(err?.message || '移除 Worktree 失败').replace(/^Error:\s*/i, ''), 'err');
+              } finally {
+                rmBtn.disabled = false;
+              }
+            };
+            actions.append(rmBtn);
+          }
+
+          row.append(main, actions);
+          return row;
+        }));
+      } catch {
+        box.classList.add('hidden');
+      }
+    }
+
+    function renderWorktreesOnly(res) {
+      const box = el('project-worktrees-box');
+      const listEl = el('project-worktrees-list');
+      if (!box || !listEl || !res) return;
+      const secondary = Array.isArray(res?.worktrees) ? res.worktrees.filter(w => !w.isMain) : [];
+      if (!res?.isGit || !secondary.length) {
+        box.classList.add('hidden');
+        listEl.replaceChildren();
+        return;
+      }
+      // Re-run via cached state without duplicating DOM builders
+      void refreshProjectWorktrees();
+    }
+
     async function refreshProjectChanges() {
       try {
         const data = await desktop.projectChanges();
@@ -1217,7 +1634,13 @@
         renderFilesList(data);
         syncCommitAndPushBox(data);
         renderPrBox(lastPrData, data);
-        if (data?.isGit) void refreshPrWorkbench();
+        if (data?.isGit) {
+          void refreshPrWorkbench();
+          void refreshProjectWorktrees();
+        } else {
+          const wtBox = el('project-worktrees-box');
+          if (wtBox) wtBox.classList.add('hidden');
+        }
 
         if (selectedFile?.path && data?.isGit) {
           const exists = (data.files || []).some(f => f.path === selectedFile.path);
@@ -1234,13 +1657,33 @@
       });
       el('diff-viewer-close')?.addEventListener('click', () => clearSelection());
 
+      el('diff-send-review-btn')?.addEventListener('click', () => {
+        if (!reviewComments.length) return;
+        const snapshot = reviewComments.slice();
+        reviewComments = [];
+        activeCommentEditor = null;
+        syncReviewBar();
+        if (lastDiffText) renderUnifiedDiff(lastDiffTitle, lastDiffText, lastDiffMeta);
+        onSendReviewComments?.(snapshot);
+      });
+      el('diff-clear-review-btn')?.addEventListener('click', () => {
+        reviewComments = [];
+        activeCommentEditor = null;
+        syncReviewBar();
+        if (lastDiffText) renderUnifiedDiff(lastDiffTitle, lastDiffText, lastDiffMeta);
+      });
+      el('refresh-worktrees-btn')?.addEventListener('click', () => {
+        pendingRemoveWorktreePath = '';
+        void refreshProjectWorktrees();
+      });
+
       el('diff-mode-unified')?.addEventListener('click', () => {
         saveDiffMode('unified');
-        renderUnifiedDiff(lastDiffTitle, lastDiffText);
+        renderUnifiedDiff(lastDiffTitle, lastDiffText, lastDiffMeta);
       });
       el('diff-mode-split')?.addEventListener('click', () => {
         saveDiffMode('split');
-        renderUnifiedDiff(lastDiffTitle, lastDiffText);
+        renderUnifiedDiff(lastDiffTitle, lastDiffText, lastDiffMeta);
       });
 
       el('diff-branch-btn')?.addEventListener('click', e => {
@@ -1345,6 +1788,7 @@
 
     return {
       refreshProjectChanges,
+      refreshProjectWorktrees,
       refreshPrWorkbench,
       renderUnifiedDiff,
       openFileDiff,
@@ -1352,9 +1796,10 @@
       getDiffMode: () => diffMode,
       setDiffMode: mode => {
         saveDiffMode(mode);
-        if (lastDiffText) renderUnifiedDiff(lastDiffTitle, lastDiffText);
+        if (lastDiffText) renderUnifiedDiff(lastDiffTitle, lastDiffText, lastDiffMeta);
       },
       getLastDiffText: () => lastDiffText,
+      getLastChangesCount: () => Number(lastData?.files?.length || 0),
       closeBranchPopover: () => {
         branchPopoverOpen = false;
         renderBranchHeaderAndPopover(lastData);

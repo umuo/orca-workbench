@@ -147,7 +147,8 @@ test('Extracted IPC modules register all expected channels cleanly without dupli
     const expectedChannels = [
       'roles:list', 'roles:save', 'roles:create', 'roles:delete', 'roles:reset', 'roles:meta',
       'roles:export', 'roles:import-pick', 'roles:import-apply',
-      'project:inspect', 'project:changes', 'project:file_diff', 'project:stage', 'project:unstage',
+      'project:inspect', 'project:changes', 'project:file_diff', 'project:apply_hunk',
+      'project:worktrees_list', 'project:worktrees_remove', 'project:stage', 'project:unstage',
       'project:discard', 'project:commit', 'project:switch_branch', 'project:push_explicit',
       'project:generate_commit_msg', 'project:tree', 'project:read_file', 'project:search_files',
       'compliance:status', 'compliance:reset_circuit', 'diagnostics:logs', 'notifications:state',

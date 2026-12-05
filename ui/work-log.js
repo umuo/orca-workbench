@@ -254,9 +254,174 @@
     };
   }
 
+  function groupWorkLogEntries(entries = []) {
+    if (!Array.isArray(entries) || !entries.length) return [];
+    const grouped = [];
+    let i = 0;
+    while (i < entries.length) {
+      const cur = entries[i];
+      if (cur && cur.kind === 'read' && cur.status === 'done') {
+        let j = i + 1;
+        while (j < entries.length && entries[j] && entries[j].kind === 'read' && entries[j].status === 'done') {
+          j += 1;
+        }
+        const run = entries.slice(i, j);
+        if (run.length >= 2) {
+          const filesSet = new Set();
+          let durationMs = 0;
+          let hasDuration = false;
+          for (const item of run) {
+            for (const f of item.files || []) {
+              if (typeof f === 'string' && f.trim()) filesSet.add(f.trim());
+            }
+            if (typeof item.durationMs === 'number' && Number.isFinite(item.durationMs)) {
+              durationMs += item.durationMs;
+              hasDuration = true;
+            }
+          }
+          grouped.push({
+            id: `read-group:${cur.id || i}:${run.length}`,
+            kind: 'read_group',
+            status: 'done',
+            count: run.length,
+            items: run,
+            files: [...filesSet],
+            durationMs: hasDuration ? durationMs : null,
+            label: `探查了 ${run.length} 项上下文`,
+          });
+          i = j;
+          continue;
+        }
+      }
+      grouped.push(cur);
+      i += 1;
+    }
+    return grouped;
+  }
+
+  function renderWorkLogSingleRow(entry, badgeMap) {
+    const row = document.createElement('div');
+    row.className = `worklog-row is-${entry.status || 'done'}`;
+
+    const badge = document.createElement('span');
+    badge.className = `worklog-badge status-${entry.status || 'done'}`;
+    if (entry.kind === 'approval') {
+      badge.textContent = entry.status === 'auto_approved'
+        ? '已自动放行'
+        : entry.status === 'approved'
+          ? '已批准'
+          : '已拒绝';
+    } else if (entry.status === 'running') {
+      badge.textContent = '执行中';
+    } else if (entry.status === 'failed') {
+      badge.textContent = '失败';
+    } else {
+      badge.textContent = badgeMap[entry.kind] || '操作';
+    }
+
+    const label = document.createElement('span');
+    label.className = 'worklog-row-label';
+    label.textContent = entry.label || '操作';
+
+    row.append(badge, label);
+    if (Array.isArray(entry.files) && entry.files.length > 0) {
+      const filesEl = document.createElement('span');
+      filesEl.className = 'worklog-row-files';
+      filesEl.textContent = entry.files.slice(0, 2).join(', ');
+      row.append(filesEl);
+    }
+    const dur = formatDurationLabel(entry.durationMs);
+    if (dur) {
+      const durEl = document.createElement('span');
+      durEl.className = 'worklog-row-dur';
+      durEl.textContent = dur;
+      row.append(durEl);
+    }
+    return row;
+  }
+
+  function renderWorkLogNode(events, { isRunning = false, key = '', openStateMap = null } = {}) {
+    if (typeof document === 'undefined' || !Array.isArray(events) || !events.length) return null;
+    const rawEntries = buildWorkLogEntries(events);
+    if (!rawEntries.length) return null;
+    const summary = summarizeWorkLog(rawEntries, { isRunning });
+    const displayEntries = groupWorkLogEntries(rawEntries);
+
+    const details = document.createElement('details');
+    details.className = 'worklog-group' + (isRunning ? ' is-running' : '');
+    const stateKey = key ? String(key) : '';
+    if (stateKey && openStateMap?.has?.(stateKey)) {
+      details.open = Boolean(openStateMap.get(stateKey));
+    } else {
+      details.open = false;
+    }
+    if (stateKey && openStateMap?.set) {
+      details.addEventListener('toggle', () => {
+        openStateMap.set(stateKey, details.open);
+      });
+    }
+
+    const sumEl = document.createElement('summary');
+    sumEl.className = 'worklog-summary';
+    const indicator = document.createElement('span');
+    indicator.className = 'worklog-indicator' + (isRunning ? ' spinning' : '');
+    indicator.setAttribute('aria-hidden', 'true');
+    indicator.textContent = isRunning ? '◌' : '▸';
+    const titleEl = document.createElement('span');
+    titleEl.className = 'worklog-headline';
+    titleEl.textContent = summary.headline;
+    sumEl.append(indicator, titleEl);
+
+    const listEl = document.createElement('div');
+    listEl.className = 'worklog-list';
+    const badgeMap = {
+      command: '命令',
+      edit: '文件',
+      read: '读取',
+      other: '工具',
+    };
+
+    for (const entry of displayEntries) {
+      if (entry.kind === 'read_group') {
+        const probeDetails = document.createElement('details');
+        probeDetails.className = 'worklog-probe-group';
+        const probeSummary = document.createElement('summary');
+        probeSummary.className = 'worklog-probe-summary';
+        const probeBadge = document.createElement('span');
+        probeBadge.className = 'worklog-badge status-done';
+        probeBadge.textContent = `只读 ×${entry.count}`;
+        const probeText = document.createElement('span');
+        probeText.className = 'worklog-row-label';
+        probeText.textContent = entry.label;
+        probeSummary.append(probeBadge, probeText);
+        const probeDur = formatDurationLabel(entry.durationMs);
+        if (probeDur) {
+          const dEl = document.createElement('span');
+          dEl.className = 'worklog-row-dur';
+          dEl.textContent = probeDur;
+          probeSummary.append(dEl);
+        }
+        const probeItems = document.createElement('div');
+        probeItems.className = 'worklog-probe-items';
+        for (const sub of entry.items) {
+          probeItems.append(renderWorkLogSingleRow(sub, badgeMap));
+        }
+        probeDetails.append(probeSummary, probeItems);
+        listEl.append(probeDetails);
+        continue;
+      }
+      listEl.append(renderWorkLogSingleRow(entry, badgeMap));
+    }
+
+    details.append(sumEl, listEl);
+    return details;
+  }
+
   root.OrcaWorkLog = Object.freeze({
     buildWorkLogEntries,
     summarizeWorkLog,
+    groupWorkLogEntries,
+    renderWorkLogNode,
     formatDurationLabel,
   });
 })(globalThis);

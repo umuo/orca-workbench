@@ -321,6 +321,7 @@
       wideMode = typeof force === 'boolean' ? force : !wideMode;
       const inspector = el('inspector');
       if (inspector) inspector.classList.toggle('is-wide-terminal', wideMode);
+      document.body?.classList?.toggle('inspector-wide-terminal', wideMode);
       const widenBtn = el('term-widen-btn');
       if (widenBtn) widenBtn.textContent = wideMode ? '还原宽度' : '加宽';
       scheduleFit();

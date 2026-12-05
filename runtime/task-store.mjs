@@ -13,6 +13,7 @@ import {
 import { createAutomationRepo } from './store/automation-repo.mjs';
 import { createAnalyticsRepo } from './store/analytics-repo.mjs';
 import { createSearchRepo } from './store/search-repo.mjs';
+import { createConversationRepo } from './store/conversation-repo.mjs';
 
 const NORMALIZE_ROOT_CACHE_TTL_MS = 10000;
 const NORMALIZE_ROOT_CACHE_MAX = 256;
@@ -74,6 +75,7 @@ export class TaskStore {
   #automationRepo;
   #analyticsRepo;
   #searchRepo;
+  #conversationRepo;
 
   constructor(file, options = {}) {
     this.db = new DatabaseSync(file);
@@ -84,6 +86,14 @@ export class TaskStore {
     this.#automationRepo = createAutomationRepo({ db: this.db, normalizeProjectRootPath });
     this.#analyticsRepo = createAnalyticsRepo({ db: this.db, normalizeProjectRootPath });
     this.#searchRepo = createSearchRepo({ db: this.db, normalizeProjectRootPath });
+    this.#conversationRepo = createConversationRepo({
+      db: this.db,
+      normalizeProjectRootPath,
+      transaction: fn => this.transaction(fn),
+      activeTestsByRun: this.activeTestsByRun,
+      emit: evt => this.#emit(evt),
+      recordTaskEvent: (taskId, attemptId, type, payload, opts) => this.event(taskId, attemptId, type, payload, opts),
+    });
     this.#seedDefaultRoles();
     this.#reconcileOnBoot();
   }
@@ -1265,459 +1275,71 @@ export class TaskStore {
     return this.transaction(() => this.#insertRunWithPlan(goal, plan, request, meta).tasks);
   }
 
-  upsertConversation({ id, title, projectRoot = null, latestRunId = null, overwriteTitle = false }) {
-    if (!id || typeof id !== 'string') throw new Error('INVALID_CONVERSATION_ID');
-    const nowIso = new Date().toISOString();
-    const cleanTitle = redactSecrets(String(title || '新对话').trim().replace(/\s+/g, ' ').slice(0, 120)) || '新对话';
-    const existing = this.db.prepare('SELECT * FROM sa_conversations WHERE id=?').get(id);
-    if (!existing) {
-      this.db.prepare(`
-        INSERT INTO sa_conversations(id, title, project_root, latest_run_id, archived, manual_title, created, updated)
-        VALUES(?,?,?,?,0,0,?,?)
-      `).run(id, cleanTitle, projectRoot, latestRunId, nowIso, nowIso);
-    } else {
-      const keepManual = existing.manual_title === 1 && !overwriteTitle;
-      const nextTitle = keepManual ? existing.title : (overwriteTitle ? cleanTitle : existing.title);
-      this.db.prepare(`
-        UPDATE sa_conversations
-        SET title=?, project_root=?, latest_run_id=?, updated=?
-        WHERE id=?
-      `).run(
-        nextTitle,
-        projectRoot ?? existing.project_root,
-        latestRunId ?? existing.latest_run_id,
-        nowIso,
-        id,
-      );
-    }
-    return this.db.prepare('SELECT * FROM sa_conversations WHERE id=?').get(id);
+  upsertConversation(payload) {
+    return this.#conversationRepo.upsertConversation(payload);
   }
 
   getConversationModes(id) {
-    if (!id || typeof id !== 'string') {
-      return { runtimeMode: null, interactionMode: null, autopilotMode: null };
-    }
-    const row = this.db.prepare('SELECT runtime_mode, interaction_mode, autopilot_mode FROM sa_conversations WHERE id=?').get(id);
-    return {
-      runtimeMode: row?.runtime_mode && RUNTIME_MODES.includes(row.runtime_mode) ? row.runtime_mode : null,
-      interactionMode: row?.interaction_mode && INTERACTION_MODES.includes(row.interaction_mode) ? row.interaction_mode : null,
-      autopilotMode: row?.autopilot_mode === 1 ? true : (row?.autopilot_mode === 0 ? false : null),
-    };
+    return this.#conversationRepo.getConversationModes(id);
   }
 
-  setConversationModes(id, { runtimeMode, interactionMode, autopilotMode } = {}) {
-    if (!id || typeof id !== 'string') throw new Error('INVALID_CONVERSATION_ID');
-    const nowIso = new Date().toISOString();
-    let existing = this.db.prepare('SELECT * FROM sa_conversations WHERE id=?').get(id);
-    if (!existing) {
-      this.db.prepare(`
-        INSERT INTO sa_conversations(id, title, project_root, latest_run_id, archived, manual_title, created, updated)
-        VALUES(?,?,NULL,NULL,0,0,?,?)
-      `).run(id, '新对话', nowIso, nowIso);
-      existing = this.db.prepare('SELECT * FROM sa_conversations WHERE id=?').get(id);
-    }
-
-    let nextRuntime = existing?.runtime_mode ?? null;
-    if (runtimeMode !== undefined) {
-      if (runtimeMode === null || runtimeMode === '') {
-        nextRuntime = null;
-      } else if (typeof runtimeMode === 'string' && RUNTIME_MODES.includes(runtimeMode.trim())) {
-        nextRuntime = runtimeMode.trim();
-      } else {
-        throw new Error(`INVALID_RUNTIME_MODE: ${String(runtimeMode)}`);
-      }
-    }
-
-    let nextInteraction = existing?.interaction_mode ?? null;
-    if (interactionMode !== undefined) {
-      if (interactionMode === null || interactionMode === '') {
-        nextInteraction = null;
-      } else if (typeof interactionMode === 'string' && INTERACTION_MODES.includes(interactionMode.trim())) {
-        nextInteraction = interactionMode.trim();
-      } else {
-        throw new Error(`INVALID_INTERACTION_MODE: ${String(interactionMode)}`);
-      }
-    }
-
-    let nextAutopilotDb = existing?.autopilot_mode ?? null;
-    if (autopilotMode !== undefined) {
-      if (autopilotMode === null || autopilotMode === '') {
-        nextAutopilotDb = null;
-      } else if (typeof autopilotMode === 'boolean') {
-        nextAutopilotDb = autopilotMode ? 1 : 0;
-      } else {
-        throw new Error(`INVALID_AUTOPILOT_MODE: ${String(autopilotMode)}`);
-      }
-    }
-    const nextAutopilot = nextAutopilotDb === 1 ? true : (nextAutopilotDb === 0 ? false : null);
-
-    this.db.prepare('UPDATE sa_conversations SET runtime_mode=?, interaction_mode=?, autopilot_mode=?, updated=? WHERE id=?')
-      .run(nextRuntime, nextInteraction, nextAutopilotDb, nowIso, id);
-
-    this.#emit({
-      schemaVersion: 1,
-      eventId: randomUUID(),
-      type: 'conversation.updated',
-      conversationId: id,
-      timestamp: nowIso,
-      payload: { runtimeMode: nextRuntime, interactionMode: nextInteraction, autopilotMode: nextAutopilot },
-    });
-    return { conversationId: id, runtimeMode: nextRuntime, interactionMode: nextInteraction, autopilotMode: nextAutopilot };
+  setConversationModes(id, modes = {}) {
+    return this.#conversationRepo.setConversationModes(id, modes);
   }
 
   getConversationProjectRoot(id) {
-    if (!id || typeof id !== 'string') return null;
-    const row = this.db.prepare('SELECT project_root FROM sa_conversations WHERE id=?').get(id);
-    return typeof row?.project_root === 'string' && row.project_root.trim() ? row.project_root.trim() : null;
+    return this.#conversationRepo.getConversationProjectRoot(id);
   }
 
   setConversationProjectRoot(id, projectRoot) {
-    if (!id || typeof id !== 'string') throw new Error('INVALID_CONVERSATION_ID');
-    const cleanRoot = typeof projectRoot === 'string' && projectRoot.trim()
-      ? path.resolve(projectRoot.trim())
-      : null;
-    const nowIso = new Date().toISOString();
-    const existing = this.db.prepare('SELECT id FROM sa_conversations WHERE id=?').get(id);
-    if (!existing) {
-      this.db.prepare(`
-        INSERT INTO sa_conversations(id, title, project_root, latest_run_id, archived, manual_title, created, updated)
-        VALUES(?,?,?,NULL,0,0,?,?)
-      `).run(id, '新对话', cleanRoot, nowIso, nowIso);
-    } else {
-      this.db.prepare('UPDATE sa_conversations SET project_root=?, updated=? WHERE id=?')
-        .run(cleanRoot, nowIso, id);
-    }
-    this.#emit({
-      schemaVersion: 1,
-      eventId: randomUUID(),
-      type: 'conversation.updated',
-      conversationId: id,
-      timestamp: nowIso,
-      payload: { projectRoot: cleanRoot },
-    });
-    return { conversationId: id, projectRoot: cleanRoot };
+    return this.#conversationRepo.setConversationProjectRoot(id, projectRoot);
   }
 
   listConversationIdsByProjectRoot(projectRoots = []) {
-    const variants = [...new Set(
-      (Array.isArray(projectRoots) ? projectRoots : [projectRoots])
-        .filter(p => typeof p === 'string' && p.trim())
-        .map(p => p.trim()),
-    )];
-    if (!variants.length) return [];
-    const placeholders = variants.map(() => '?').join(',');
-    const rows = this.db.prepare(`
-      SELECT DISTINCT id FROM (
-        SELECT id FROM sa_conversations WHERE archived = 0 AND project_root IN (${placeholders})
-        UNION
-        SELECT c.id FROM sa_conversations c
-        JOIN sa_runs r ON r.id = c.latest_run_id
-        WHERE c.archived = 0 AND c.project_root IS NULL AND r.project_root IN (${placeholders})
-      )
-    `).all(...variants, ...variants);
-    return rows.map(r => r.id).filter(Boolean);
+    return this.#conversationRepo.listConversationIdsByProjectRoot(projectRoots);
   }
 
   relocateProjectRoot(oldRoots, newRoot) {
-    if (typeof newRoot !== 'string' || !newRoot.trim()) throw new Error('INVALID_PROJECT_ROOT');
-    const cleanNew = normalizeProjectRootPath(newRoot.trim());
-    const variants = [...new Set(
-      (Array.isArray(oldRoots) ? oldRoots : [oldRoots])
-        .filter(p => typeof p === 'string' && p.trim())
-        .flatMap(p => [p.trim(), normalizeProjectRootPath(p.trim())])
-        .filter(Boolean),
-    )];
-    if (!variants.length) return { updatedConversations: 0, updatedRuns: 0, projectRoot: cleanNew };
-    const placeholders = variants.map(() => '?').join(',');
-    const nowIso = new Date().toISOString();
-    return this.transaction(() => {
-      const convRes = this.db.prepare(`
-        UPDATE sa_conversations SET project_root=?, updated=? WHERE project_root IN (${placeholders})
-      `).run(cleanNew, nowIso, ...variants);
-      const runRes = this.db.prepare(`
-        UPDATE sa_runs SET project_root=? WHERE project_root IN (${placeholders})
-      `).run(cleanNew, ...variants);
-      return {
-        updatedConversations: Number(convRes?.changes || 0),
-        updatedRuns: Number(runRes?.changes || 0),
-        projectRoot: cleanNew,
-      };
-    });
+    return this.#conversationRepo.relocateProjectRoot(oldRoots, newRoot);
   }
 
   renameConversation(id, title) {
-    if (!id || typeof id !== 'string') throw new Error('INVALID_CONVERSATION_ID');
-    const clean = redactSecrets(String(title ?? '').trim().replace(/\s+/g, ' ').slice(0, 120));
-    if (!clean) throw new Error('INVALID_CONVERSATION_TITLE');
-    const nowIso = new Date().toISOString();
-    const existing = this.db.prepare('SELECT id FROM sa_conversations WHERE id=?').get(id);
-    if (!existing) {
-      this.db.prepare(`
-        INSERT INTO sa_conversations(id, title, project_root, latest_run_id, archived, manual_title, created, updated)
-        VALUES(?,?,NULL,NULL,0,1,?,?)
-      `).run(id, clean, nowIso, nowIso);
-    } else {
-      this.db.prepare('UPDATE sa_conversations SET title=?, manual_title=1, updated=? WHERE id=?').run(clean, nowIso, id);
-    }
-    this.#emit({
-      schemaVersion: 1,
-      eventId: randomUUID(),
-      type: 'conversation.updated',
-      conversationId: id,
-      timestamp: nowIso,
-      payload: { title: clean, manualTitle: true },
-    });
-    return { id, title: clean, manualTitle: true, updated: nowIso };
+    return this.#conversationRepo.renameConversation(id, title);
   }
 
   listConversationRunIds(id) {
-    if (!id || typeof id !== 'string') return [];
-    const runRows = this.db.prepare(`
-      SELECT DISTINCT id FROM (
-        SELECT id FROM sa_runs WHERE conversation=?
-        UNION
-        SELECT run AS id FROM sa_requests WHERE conversation=? AND run IS NOT NULL
-        UNION
-        SELECT latest_run_id AS id FROM sa_conversations WHERE id=? AND latest_run_id IS NOT NULL
-      )
-    `).all(id, id, id);
-    return runRows.map(r => r.id).filter(Boolean);
+    return this.#conversationRepo.listConversationRunIds(id);
   }
 
   deleteConversation(id) {
-    if (!id || typeof id !== 'string') throw new Error('INVALID_CONVERSATION_ID');
-    const result = this.transaction(() => {
-      const runIds = this.listConversationRunIds(id);
-
-      this.db.prepare('DELETE FROM sa_messages WHERE conversation_id=?').run(id);
-      this.db.prepare('DELETE FROM sa_requests WHERE conversation=?').run(id);
-
-      for (const runId of runIds) {
-        this.activeTestsByRun.delete(runId);
-        this.db.prepare('DELETE FROM sa_legacy_followup_audit WHERE run_id=? OR original_parent_run_id=?').run(runId, runId);
-        this.db.prepare('DELETE FROM sa_handoffs WHERE run_id=? OR work_id=?').run(runId, runId);
-        this.db.prepare('DELETE FROM sa_workflow_sessions WHERE work_id=? OR current_run_id=?').run(runId, runId);
-        this.db.prepare('DELETE FROM sa_messages WHERE run_id=?').run(runId);
-        this.db.prepare('DELETE FROM sa_requests WHERE run=?').run(runId);
-        this.db.prepare('DELETE FROM sa_events WHERE run_id=? OR task IN (SELECT id FROM sa_tasks WHERE run=?)').run(runId, runId);
-        this.db.prepare('DELETE FROM sa_deliveries WHERE run_id=?').run(runId);
-        this.db.prepare('DELETE FROM sa_artifacts WHERE run_id=?').run(runId);
-        this.db.prepare('DELETE FROM sa_approvals WHERE run_id=?').run(runId);
-        this.db.prepare('DELETE FROM sa_usage WHERE run_id=?').run(runId);
-        this.db.prepare('DELETE FROM sa_workspaces WHERE run_id=?').run(runId);
-        this.db.prepare('DELETE FROM sa_attempts WHERE task IN (SELECT id FROM sa_tasks WHERE run=?)').run(runId);
-        this.db.prepare('DELETE FROM sa_task_dependencies WHERE task_id IN (SELECT id FROM sa_tasks WHERE run=?) OR depends_on_task_id IN (SELECT id FROM sa_tasks WHERE run=?)').run(runId, runId);
-        this.db.prepare('DELETE FROM sa_tasks WHERE run=?').run(runId);
-        this.db.prepare('DELETE FROM sa_runs WHERE id=?').run(runId);
-      }
-
-      this.db.prepare('DELETE FROM sa_legacy_followup_audit WHERE conversation_id=?').run(id);
-      this.db.prepare('DELETE FROM sa_handoffs WHERE conversation_id=?').run(id);
-      this.db.prepare('DELETE FROM sa_workflow_sessions WHERE conversation_id=?').run(id);
-      this.db.prepare('DELETE FROM sa_deliveries WHERE conversation_id=?').run(id);
-      this.db.prepare('DELETE FROM sa_queued_messages WHERE conversation_id=?').run(id);
-      this.db.prepare('DELETE FROM sa_conversation_queue_state WHERE conversation_id=?').run(id);
-      this.db.prepare('DELETE FROM sa_steers WHERE conversation_id=?').run(id);
-      this.db.prepare('UPDATE sa_conversations SET parent_conversation_id=NULL, fork_from_message_id=NULL WHERE parent_conversation_id=?').run(id);
-      this.db.prepare('DELETE FROM sa_conversations WHERE id=?').run(id);
-      return { deleted: true, id, deletedRunIds: runIds };
-    });
-    this.#emit({
-      schemaVersion: 1,
-      eventId: randomUUID(),
-      type: 'conversation.deleted',
-      conversationId: id,
-      timestamp: new Date().toISOString(),
-      payload: { deletedRunIds: result.deletedRunIds },
-    });
-    return result;
+    return this.#conversationRepo.deleteConversation(id);
   }
 
-  addMessage({ conversationId, runId = null, role, content, mentions = [], metadata = {} }, options = {}) {
-    if (!conversationId || typeof conversationId !== 'string') throw new Error('INVALID_CONVERSATION_ID');
-    if (!['user', 'assistant', 'system'].includes(role)) throw new Error('INVALID_MESSAGE_ROLE');
-    const eventBuffer = Array.isArray(options?.eventBuffer) ? options.eventBuffer : null;
-    const id = randomUUID();
-    const safeContent = redactSecrets(String(content ?? ''));
-    const safeMentions = redactSecrets(Array.isArray(mentions) ? mentions : []);
-    const safeMeta = redactSecrets(metadata ?? {});
-    const created = new Date().toISOString();
-    this.db.prepare(`
-      INSERT INTO sa_messages(id,conversation_id,run_id,role,content,mentions_json,metadata_json,created)
-      VALUES(?,?,?,?,?,?,?,?)
-    `).run(id, conversationId, runId, role, safeContent, JSON.stringify(safeMentions), JSON.stringify(safeMeta), created);
-
-    // Ensure conversation thread exists and bump its updated timestamp.
-    const existingConv = this.db.prepare('SELECT id FROM sa_conversations WHERE id=?').get(conversationId);
-    if (!existingConv) {
-      const initialTitle = role === 'user' ? safeContent.slice(0, 120) : '新对话';
-      this.upsertConversation({ id: conversationId, title: initialTitle, latestRunId: runId });
-    } else {
-      this.db.prepare('UPDATE sa_conversations SET latest_run_id=COALESCE(?, latest_run_id), updated=? WHERE id=?')
-        .run(runId, created, conversationId);
-    }
-
-    const record = { id, conversationId, runId, role, content: safeContent, mentions: safeMentions, metadata: safeMeta, created };
-    if (runId) {
-      const firstTask = this.db.prepare('SELECT id FROM sa_tasks WHERE run=? ORDER BY rowid LIMIT 1').get(runId);
-      if (firstTask) {
-        this.event(firstTask.id, null, 'conversation.message', {
-          messageId: id, role, content: safeContent.slice(0, 600),
-        }, { runId, eventBuffer });
-      }
-    } else {
-      const msgEvt = {
-        schemaVersion: 1,
-        eventId: randomUUID(),
-        conversationId,
-        runId: null,
-        type: 'conversation.message',
-        timestamp: created,
-        payload: { messageId: id, role, content: safeContent.slice(0, 600) },
-      };
-      if (eventBuffer) eventBuffer.push(msgEvt);
-      else this.#emit(msgEvt);
-    }
-    return record;
+  addMessage(payload, options = {}) {
+    return this.#conversationRepo.addMessage(payload, options);
   }
 
   listMessages(conversationId) {
-    if (!conversationId) return [];
-    return this.db.prepare('SELECT * FROM sa_messages WHERE conversation_id=? ORDER BY rowid ASC').all(conversationId).map(r => ({
-      id: r.id,
-      conversationId: r.conversation_id,
-      runId: r.run_id,
-      role: r.role,
-      content: r.content,
-      mentions: JSON.parse(r.mentions_json || '[]'),
-      metadata: JSON.parse(r.metadata_json || '{}'),
-      created: r.created,
-    }));
+    return this.#conversationRepo.listMessages(conversationId);
   }
 
   /**
    * Roll back conversation messages to (or before) a specific messageId.
    * When inclusive=true, the target message itself is also removed (and returned so the UI can load it for re-editing).
    */
-  rollbackMessages(conversationId, messageId, { inclusive = true } = {}) {
-    if (!conversationId || typeof conversationId !== 'string') throw new Error('INVALID_CONVERSATION_ID');
-    if (!messageId || typeof messageId !== 'string') throw new Error('INVALID_MESSAGE_ID');
-    return this.transaction(() => {
-      const target = this.db
-        .prepare('SELECT rowid, * FROM sa_messages WHERE id=? AND conversation_id=?')
-        .get(messageId, conversationId);
-      if (!target) throw new Error('Message not found');
-
-      const rolledBackMessage = {
-        id: target.id,
-        conversationId: target.conversation_id,
-        runId: target.run_id,
-        role: target.role,
-        content: target.content,
-        mentions: JSON.parse(target.mentions_json || '[]'),
-        metadata: JSON.parse(target.metadata_json || '{}'),
-        created: target.created,
-      };
-
-      const op = inclusive ? '>=' : '>';
-      const info = this.db
-        .prepare(`DELETE FROM sa_messages WHERE conversation_id=? AND rowid ${op} ?`)
-        .run(conversationId, target.rowid);
-
-      const remaining = this.listMessages(conversationId);
-      const latestRunId = [...remaining].reverse().find(m => m.runId)?.runId ?? null;
-      const nowIso = new Date().toISOString();
-      this.db
-        .prepare('UPDATE sa_conversations SET latest_run_id=?, updated=? WHERE id=?')
-        .run(latestRunId, nowIso, conversationId);
-
-      return {
-        conversationId,
-        removedCount: Number(info.changes || 0),
-        rolledBackMessage,
-        latestRunId,
-        messages: remaining,
-      };
-    });
+  rollbackMessages(conversationId, messageId, opts = {}) {
+    return this.#conversationRepo.rollbackMessages(conversationId, messageId, opts);
   }
 
   /**
    * Fork a conversation into a brand-new thread containing all messages up to (and including) upToMessageId.
    */
   forkConversation(conversationId, upToMessageId = null, customTitle = null) {
-    if (!conversationId || typeof conversationId !== 'string') throw new Error('INVALID_CONVERSATION_ID');
-    return this.transaction(() => {
-      const sourceConv = this.db.prepare('SELECT * FROM sa_conversations WHERE id=?').get(conversationId);
-      let rows;
-      if (upToMessageId) {
-        const target = this.db
-          .prepare('SELECT rowid FROM sa_messages WHERE id=? AND conversation_id=?')
-          .get(upToMessageId, conversationId);
-        if (!target) throw new Error('Message not found');
-        rows = this.db
-          .prepare('SELECT * FROM sa_messages WHERE conversation_id=? AND rowid <= ? ORDER BY rowid ASC')
-          .all(conversationId, target.rowid);
-      } else {
-        rows = this.db
-          .prepare('SELECT * FROM sa_messages WHERE conversation_id=? ORDER BY rowid ASC')
-          .all(conversationId);
-      }
+    return this.#conversationRepo.forkConversation(conversationId, upToMessageId, customTitle);
+  }
 
-      const newConvId = randomUUID();
-      const nowIso = new Date().toISOString();
-      const baseTitle = (customTitle || sourceConv?.title || rows.find(r => r.role === 'user')?.content || '新对话')
-        .trim()
-        .replace(/\s+/g, ' ')
-        .slice(0, 100);
-      const forkedTitle = customTitle
-        ? baseTitle
-        : (baseTitle.endsWith('（分叉）') ? baseTitle : `${baseTitle}（分叉）`);
-      const effectiveForkMsgId = upToMessageId || (rows.length ? rows[rows.length - 1].id : null);
-
-      this.db.prepare(`
-        INSERT INTO sa_conversations(id, title, project_root, latest_run_id, archived, parent_conversation_id, fork_from_message_id, created, updated)
-        VALUES(?,?,?,NULL,0,?,?,?,?)
-      `).run(newConvId, forkedTitle, sourceConv?.project_root ?? null, conversationId, effectiveForkMsgId, nowIso, nowIso);
-
-      const insertMsg = this.db.prepare(`
-        INSERT INTO sa_messages(id,conversation_id,run_id,role,content,mentions_json,metadata_json,created)
-        VALUES(?,?,?,?,?,?,?,?)
-      `);
-      for (const r of rows) {
-        const meta = JSON.parse(r.metadata_json || '{}');
-        meta.forkedFrom = { conversationId, messageId: r.id };
-        meta.originMessageId = meta.originMessageId || r.id;
-        insertMsg.run(
-          randomUUID(),
-          newConvId,
-          null,
-          r.role,
-          r.content,
-          r.mentions_json || '[]',
-          JSON.stringify(meta),
-          r.created || nowIso,
-        );
-      }
-
-      return {
-        id: newConvId,
-        title: forkedTitle,
-        body: forkedTitle,
-        projectRoot: sourceConv?.project_root ?? null,
-        runId: null,
-        plan: [],
-        messages: this.listMessages(newConvId),
-        approvals: [],
-        workspaces: [],
-        usage: null,
-        state: 'DIRECT',
-        parentConversationId: conversationId,
-        forkFromMessageId: effectiveForkMsgId,
-        forkedFrom: { conversationId, messageId: upToMessageId },
-        created: nowIso,
-        updated: nowIso,
-      };
-    });
+  compactConversation(conversationId, opts = {}) {
+    return this.#conversationRepo.compactConversation(conversationId, opts);
   }
 
   appendTasksToRun(runId, specs) {

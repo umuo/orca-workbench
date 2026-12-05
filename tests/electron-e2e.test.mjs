@@ -4804,6 +4804,7 @@ lines.on('line', async line => {
 test('Real Electron Workbench Next-Stage E2E: workbench next-stage features (embedded terminal, PR card, automation/memory, analytics D3, and markdown export)', { timeout: 90000 }, async () => {
   const userDataDir = await mkdtemp(path.join(tmpdir(), 'orca-next-e2e-ud-'));
   const projectDir = await mkdtemp(path.join(tmpdir(), 'orca-next-e2e-proj-'));
+  const wtDir = await mkdtemp(path.join(tmpdir(), 'orca-next-e2e-wt-'));
 
   const git = args => execFileSync('git', args, { cwd: projectDir, encoding: 'utf8' });
   git(['init', '-b', 'main']);
@@ -4818,10 +4819,15 @@ test('Real Electron Workbench Next-Stage E2E: workbench next-stage features (emb
   git(['commit', '-m', 'init']);
   git(['remote', 'add', 'origin', 'git@github.com:acme/orca-e2e-demo.git']);
   git(['checkout', '-b', 'feat/next-stage-ui']);
-  await writeFile(path.join(projectDir, 'feature.js'), 'export const demo = 1;\n', 'utf8');
+  const baseFeatureLines = Array.from({ length: 22 }, (_, i) => `export const f${i + 1} = ${i + 1};`);
+  await writeFile(path.join(projectDir, 'feature.js'), baseFeatureLines.join('\n') + '\n', 'utf8');
   git(['add', '.']);
   git(['commit', '-m', 'feat branch commit']);
-  await writeFile(path.join(projectDir, 'feature.js'), 'export const demo = 2;\n// uncommitted change\n', 'utf8');
+  const modFeatureLines = [...baseFeatureLines];
+  modFeatureLines[0] = 'export const f1 = 100; // hunk1';
+  modFeatureLines[21] = 'export const f22 = 220; // hunk2';
+  await writeFile(path.join(projectDir, 'feature.js'), modFeatureLines.join('\n') + '\n', 'utf8');
+  git(['worktree', 'add', '-b', 'sa/e2e-wt', path.join(wtDir, 'e2e-wt')]);
 
   const seedStore = new TaskStore(path.join(userDataDir, 'super-agent.sqlite'));
   const convId = 'conv-e2e-next-1';
@@ -4830,6 +4836,16 @@ test('Real Electron Workbench Next-Stage E2E: workbench next-stage features (emb
     conversationId: convId,
     role: 'user',
     content: 'Please test secret redaction sk-proj-secret1234567890abcdef123456',
+  });
+  seedStore.addMessage({
+    conversationId: convId,
+    role: 'assistant',
+    content: 'First check completed on `AGENTS.md`.',
+  });
+  seedStore.addMessage({
+    conversationId: convId,
+    role: 'user',
+    content: 'Now verify next-stage features.',
   });
   seedStore.addMessage({
     conversationId: convId,
@@ -5177,6 +5193,143 @@ test('Real Electron Workbench Next-Stage E2E: workbench next-stage features (emb
     assert.equal(uxRes.shortcutsOpened, true);
     assert.equal(uxRes.shortcutsClosed, true);
 
+    // 6. Diff Hunk Stage, Inline Review Comments, Active Worktrees, In-Thread Cmd+F & /compact
+    const reviewCtxRes = await cdp.eval(`(async () => {
+      // Ensure we are on the seeded conversation in workspace view
+      const convBtn = Array.from(document.querySelectorAll('#threads .thread-item'))
+        .find(el => (el.textContent || '').includes('Next Stage E2E Conv')) || document.querySelector('#threads .thread-item');
+      convBtn?.click();
+      await new Promise(r => setTimeout(r, 200));
+
+      if (document.getElementById('inspector')?.hidden) {
+        document.getElementById('toggle')?.click();
+      }
+      document.querySelector('.ins-tab[data-tab="changes"]')?.click();
+
+      // Wait for #project-worktrees-box & secondary worktree sa/e2e-wt
+      let wtText = '';
+      for (let i = 0; i < 40; i++) {
+        const box = document.getElementById('project-worktrees-box');
+        wtText = document.getElementById('project-worktrees-list')?.textContent || '';
+        if (box && !box.classList.contains('hidden') && wtText.includes('sa/e2e-wt')) break;
+        await new Promise(r => setTimeout(r, 80));
+      }
+
+      // Click feature.js unstaged row
+      let hunkButtonsBefore = 0;
+      for (let i = 0; i < 40; i++) {
+        const row = Array.from(document.querySelectorAll('#changed-files-list .file-change-row[data-scope="unstaged"]'))
+          .find(el => (el.dataset.path || '').includes('feature.js'));
+        if (row) {
+          row.click();
+          break;
+        }
+        await new Promise(r => setTimeout(r, 80));
+      }
+      for (let i = 0; i < 40; i++) {
+        const btns = document.querySelectorAll('#diff-viewer-body [data-hunk-action="stage"]');
+        if (btns.length >= 2) {
+          hunkButtonsBefore = btns.length;
+          btns[0].click();
+          break;
+        }
+        await new Promise(r => setTimeout(r, 80));
+      }
+
+      // Wait until staged file row appears while unstaged diff shrinks to 1 hunk
+      let hasStagedRowAfter = false;
+      let hunkButtonsAfter = 0;
+      for (let i = 0; i < 40; i++) {
+        const stagedRow = Array.from(document.querySelectorAll('#changed-files-list .file-change-row[data-scope="staged"]'))
+          .find(el => (el.dataset.path || '').includes('feature.js'));
+        const btns = document.querySelectorAll('#diff-viewer-body [data-hunk-action="stage"]');
+        if (stagedRow && btns.length === 1) {
+          hasStagedRowAfter = true;
+          hunkButtonsAfter = btns.length;
+          break;
+        }
+        await new Promise(r => setTimeout(r, 80));
+      }
+
+      // Inline review comment -> add -> send to composer
+      document.getElementById('draft').value = '';
+      let reviewBarText = '';
+      const trigger = document.querySelector('#diff-viewer-body .diff-comment-trigger');
+      if (trigger) {
+        trigger.click();
+        await new Promise(r => setTimeout(r, 60));
+        const ta = document.querySelector('#diff-viewer-body .diff-comment-input');
+        if (ta) {
+          ta.value = '请补充边界检查';
+          const submitBtn = Array.from(document.querySelectorAll('#diff-viewer-body .diff-comment-editor-foot button'))
+            .find(b => (b.textContent || '').includes('添加批注'));
+          submitBtn?.click();
+          await new Promise(r => setTimeout(r, 60));
+          reviewBarText = document.getElementById('diff-review-count')?.textContent || '';
+          document.getElementById('diff-send-review-btn')?.click();
+          await new Promise(r => setTimeout(r, 80));
+        }
+      }
+      const reviewDraft = document.getElementById('draft')?.value || '';
+
+      // In-thread Cmd/Ctrl+F search + Escape clear
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'f', metaKey: true, bubbles: true, cancelable: true }));
+      await new Promise(r => setTimeout(r, 60));
+      const findBar = document.getElementById('thread-find-bar');
+      const findOpened = Boolean(findBar && !findBar.classList.contains('hidden'));
+      const findInput = document.getElementById('thread-find-input');
+      findInput.value = 'Verified';
+      findInput.dispatchEvent(new Event('input', { bubbles: true }));
+      await new Promise(r => setTimeout(r, 60));
+      const findCountText = document.getElementById('thread-find-count')?.textContent || '';
+      const findMatchCount = document.querySelectorAll('#conversation-turns .turn-item.is-find-match').length;
+      findInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      await new Promise(r => setTimeout(r, 60));
+      const findClosed = Boolean(findBar && findBar.classList.contains('hidden'))
+        && document.querySelectorAll('#conversation-turns .turn-item.is-find-match').length === 0;
+
+      // Context watermark pill & /compact
+      const ctxPill = document.getElementById('composer-context-pill');
+      const ctxPillText = ctxPill && !ctxPill.classList.contains('hidden') ? (ctxPill.textContent || '') : '';
+      ctxPill?.click();
+      let compactedBadgeText = '';
+      for (let i = 0; i < 40; i++) {
+        const badge = document.querySelector('#conversation-turns .compacted-turn-badge:not(.hidden)');
+        if (badge) {
+          compactedBadgeText = badge.textContent || '';
+          break;
+        }
+        await new Promise(r => setTimeout(r, 80));
+      }
+
+      return {
+        wtText,
+        hunkButtonsBefore,
+        hasStagedRowAfter,
+        hunkButtonsAfter,
+        reviewBarText,
+        reviewDraft,
+        findOpened,
+        findCountText,
+        findMatchCount,
+        findClosed,
+        ctxPillText,
+        compactedBadgeText,
+      };
+    })()`);
+    assert.ok(reviewCtxRes.wtText.includes('sa/e2e-wt'), `Expected sa/e2e-wt in worktrees box, got: ${reviewCtxRes.wtText}`);
+    assert.ok(reviewCtxRes.hunkButtonsBefore >= 2, `Expected >=2 hunk stage buttons, got: ${reviewCtxRes.hunkButtonsBefore}`);
+    assert.equal(reviewCtxRes.hasStagedRowAfter, true, 'Staging hunk 0 should create staged entry while keeping unstaged hunk');
+    assert.equal(reviewCtxRes.hunkButtonsAfter, 1, 'Expected 1 unstaged hunk remaining after staging hunk 0');
+    assert.ok(reviewCtxRes.reviewBarText.includes('1 条审阅批注'));
+    assert.ok(reviewCtxRes.reviewDraft.includes('feature.js#L') && reviewCtxRes.reviewDraft.includes('请补充边界检查'));
+    assert.equal(reviewCtxRes.findOpened, true);
+    assert.match(reviewCtxRes.findCountText, /^1 \/ \d+/);
+    assert.ok(reviewCtxRes.findMatchCount >= 1);
+    assert.equal(reviewCtxRes.findClosed, true);
+    assert.match(reviewCtxRes.ctxPillText, /tok\s*·\s*\d+\s*条/);
+    assert.ok(reviewCtxRes.compactedBadgeText.includes('上下文摘要'));
+
     assert.deepEqual(cdp.exceptions, [], `Unexpected page exceptions: ${cdp.exceptions.join('; ')}`);
     assert.deepEqual(cdp.consoleErrors, [], `Unexpected console errors: ${cdp.consoleErrors.join('; ')}`);
   } finally {
@@ -5185,6 +5338,7 @@ test('Real Electron Workbench Next-Stage E2E: workbench next-stage features (emb
     await new Promise(r => setTimeout(r, 400));
     try { child.kill('SIGKILL'); } catch {}
     await rm(userDataDir, { recursive: true, force: true });
+    await rm(wtDir, { recursive: true, force: true });
     await rm(projectDir, { recursive: true, force: true });
   }
 });

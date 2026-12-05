@@ -1,4 +1,5 @@
 import {
+  applyWorkingTreeHunk,
   buildFallbackCommitMessage,
   commitWorkingTree,
   discardWorkingTreeFile,
@@ -6,8 +7,10 @@ import {
   getWorkingTreeFileDiff,
   inspectRepository,
   listProjectTree,
+  listProjectWorktrees,
   pushCurrentBranchExplicit,
   readSafeProjectFile,
+  removeProjectWorktree,
   searchProjectFiles,
   stageWorkingTreeFiles,
   switchOrCreateGitBranch,
@@ -26,6 +29,29 @@ export function registerProjectGitIpc({
       throw new Error('Invalid file path');
     }
     return getWorkingTreeFileDiff(getActiveProjectRoot(), filePath, opts && typeof opts === 'object' ? opts : {});
+  });
+  handle('project:apply_hunk', async (payload = {}) => {
+    const filePath = payload?.filePath;
+    if (typeof filePath !== 'string' || !filePath.trim() || filePath.length > 512) {
+      throw new Error('Invalid file path');
+    }
+    const res = await applyWorkingTreeHunk(getActiveProjectRoot(), {
+      filePath: filePath.trim(),
+      scope: payload?.scope,
+      hunkIndex: payload?.hunkIndex,
+      action: payload?.action,
+    });
+    emitWorkspaceChanged?.();
+    return res;
+  });
+  handle('project:worktrees_list', () => listProjectWorktrees(getActiveProjectRoot()));
+  handle('project:worktrees_remove', async worktreePath => {
+    if (typeof worktreePath !== 'string' || !worktreePath.trim() || worktreePath.length > 1024) {
+      throw new Error('Invalid worktree path');
+    }
+    const res = await removeProjectWorktree(getActiveProjectRoot(), worktreePath.trim());
+    emitWorkspaceChanged?.();
+    return res;
   });
   handle('project:stage', async paths => {
     const res = await stageWorkingTreeFiles(getActiveProjectRoot(), paths);

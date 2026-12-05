@@ -980,6 +980,7 @@ el('timeline-scroll').addEventListener('scroll', () => {
 let automationPanel = null;
 let analyticsPanel = null;
 let layoutShell = null;
+let chatContext = null;
 
 function switchView(target, settingsSection = null) {
   const prevView = currentView;
@@ -1579,6 +1580,37 @@ const gitWorkbench = window.createGitWorkbench({
       : `请排查并修复 PR #${pr.number} 中失败的 CI 检查（${failedNames || '请查看检查状态'}）。`;
     ta.dispatchEvent(new Event('input'));
     ta.focus();
+  },
+  onSendReviewComments: comments => {
+    if (!Array.isArray(comments) || !comments.length) return;
+    switchView('workspace');
+    const draft = currentDraft();
+    const ta = el('draft');
+    if (!draft || !ta) return;
+    const formatted = comments.map((c, idx) => {
+      const sideNote = c.side === 'old' ? '（旧行）' : '';
+      return `${idx + 1}. \`${c.filePath}#L${c.lineNumber}\`${sideNote}\n   > ${String(c.text || '').replace(/\r?\n/g, '\n   > ')}`;
+    }).join('\n');
+    const block = `请按以下行内审阅意见修改代码：\n\n${formatted}`;
+    const nextVal = ta.value.trim() ? `${ta.value.replace(/\s+$/, '')}\n\n${block}` : block;
+    ta.value = nextVal;
+    if (usesFollowUpInput(draft)) draft.followUpText = nextVal;
+    else draft.body = nextVal;
+    bumpDraftVersion(draft.id);
+    autoResizeTextarea();
+    persistDrafts();
+    displayDrafts({ skipAnimation: true });
+    ta.focus();
+    showSaveStatus(`已将 ${comments.length} 条行内审阅批注填入输入框`, { duration: 2200 });
+  },
+  onOpenWorktreeTerminal: wt => {
+    if (!wt?.path) return;
+    showInspector(true);
+    switchInspectorTab('terminal');
+    void terminalPanel?.createNewSession?.({
+      cwd: wt.path,
+      title: wt.branch || 'worktree',
+    });
   },
 });
 
@@ -3883,6 +3915,7 @@ function getActiveCatalogGroup() {
 function getSlashPool() {
   const pool = [
     { kind: 'builtin', id: 'goal', label: '/goal', sub: '持续自治目标 · 拆解并推进直到达成' },
+    { kind: 'builtin', id: 'compact', label: '/compact', sub: '压缩较早历史消息为精炼摘要，释放上下文窗口' },
     { kind: 'builtin', id: 'status', label: '/status', sub: '向私人 Agent 询问当前手下团队与任务进度' },
     { kind: 'builtin', id: 'clear', label: '/clear', sub: '开启全新对话' },
   ];
@@ -4013,6 +4046,15 @@ function applySlashItem(item) {
 
   if (item.kind === 'builtin' && item.id === 'clear') {
     newDraft();
+    return;
+  }
+  if (item.kind === 'builtin' && item.id === 'compact') {
+    const customNote = ta.value.trim();
+    syncInput('');
+    autoResizeTextarea();
+    persistDrafts();
+    displayDrafts({ skipAnimation: true });
+    void triggerCompactConversation(customNote);
     return;
   }
   if (item.kind === 'builtin' && item.id === 'status') {
@@ -4753,88 +4795,11 @@ function computeMessageBodySig(msg, draft = null) {
 const workLogOpenStateByKey = new Map();
 
 function buildWorkLogNode(events, { isRunning = false, key = '' } = {}) {
-  const api = globalThis.OrcaWorkLog;
-  if (!api || !Array.isArray(events) || !events.length) return null;
-  const entries = api.buildWorkLogEntries(events);
-  if (!entries.length) return null;
-  const summary = api.summarizeWorkLog(entries, { isRunning });
-
-  const details = document.createElement('details');
-  details.className = 'worklog-group' + (isRunning ? ' is-running' : '');
-  const stateKey = key ? String(key) : '';
-  if (stateKey && workLogOpenStateByKey.has(stateKey)) {
-    details.open = Boolean(workLogOpenStateByKey.get(stateKey));
-  } else {
-    details.open = false;
-  }
-  if (stateKey) {
-    details.addEventListener('toggle', () => {
-      workLogOpenStateByKey.set(stateKey, details.open);
-    });
-  }
-
-  const sumEl = document.createElement('summary');
-  sumEl.className = 'worklog-summary';
-  const indicator = document.createElement('span');
-  indicator.className = 'worklog-indicator' + (isRunning ? ' spinning' : '');
-  indicator.setAttribute('aria-hidden', 'true');
-  indicator.textContent = isRunning ? '◌' : '▸';
-  const titleEl = document.createElement('span');
-  titleEl.className = 'worklog-headline';
-  titleEl.textContent = summary.headline;
-  sumEl.append(indicator, titleEl);
-
-  const listEl = document.createElement('div');
-  listEl.className = 'worklog-list';
-  const badgeMap = {
-    command: '命令',
-    edit: '文件',
-    read: '读取',
-    other: '工具',
-  };
-  for (const entry of entries) {
-    const row = document.createElement('div');
-    row.className = `worklog-row is-${entry.status || 'done'}`;
-
-    const badge = document.createElement('span');
-    badge.className = `worklog-badge status-${entry.status || 'done'}`;
-    if (entry.kind === 'approval') {
-      badge.textContent = entry.status === 'auto_approved'
-        ? '已自动放行'
-        : entry.status === 'approved'
-          ? '已批准'
-          : '已拒绝';
-    } else if (entry.status === 'running') {
-      badge.textContent = '执行中';
-    } else if (entry.status === 'failed') {
-      badge.textContent = '失败';
-    } else {
-      badge.textContent = badgeMap[entry.kind] || '操作';
-    }
-
-    const label = document.createElement('span');
-    label.className = 'worklog-row-label';
-    label.textContent = entry.label || '操作';
-
-    row.append(badge, label);
-    if (Array.isArray(entry.files) && entry.files.length > 0) {
-      const filesEl = document.createElement('span');
-      filesEl.className = 'worklog-row-files';
-      filesEl.textContent = entry.files.slice(0, 2).join(', ');
-      row.append(filesEl);
-    }
-    const dur = api.formatDurationLabel(entry.durationMs);
-    if (dur) {
-      const durEl = document.createElement('span');
-      durEl.className = 'worklog-row-dur';
-      durEl.textContent = dur;
-      row.append(durEl);
-    }
-    listEl.append(row);
-  }
-
-  details.append(sumEl, listEl);
-  return details;
+  return globalThis.OrcaWorkLog?.renderWorkLogNode?.(events, {
+    isRunning,
+    key,
+    openStateMap: workLogOpenStateByKey,
+  }) || null;
 }
 
 function buildUserTagsNode(msg, draft = null) {
@@ -5236,8 +5201,11 @@ function createTurnNode(draft, msg, key) {
     const label = document.createElement('span');
     label.className = 'turn-label';
     label.textContent = 'Orca';
+    const compactedBadge = document.createElement('span');
+    compactedBadge.className = 'compacted-turn-badge hidden';
     card._labelEl = label;
-    head.append(mark, label, time, actions);
+    card._compactedBadge = compactedBadge;
+    head.append(mark, label, compactedBadge, time, actions);
     card.append(head, bodySlot);
   }
 
@@ -5264,6 +5232,14 @@ function updateTurnChrome(card, msg) {
     card._labelEl.classList.toggle('is-lead', roleTone === 'is-lead');
     card._labelEl.classList.toggle('is-builder', roleTone === 'is-builder');
   }
+  if (!isUser && card._compactedBadge) {
+    const isCompacted = Boolean(msg.metadata?.compacted);
+    card._compactedBadge.classList.toggle('hidden', !isCompacted);
+    if (isCompacted) {
+      const cnt = Number(msg.metadata?.compactedCount || 0);
+      card._compactedBadge.textContent = cnt > 0 ? `上下文摘要 · 已压缩 ${cnt} 条` : '上下文摘要';
+    }
+  }
   const canMutate = Boolean(isUser && msg.id && !isDraftReplying(card._draftRef));
   if (card._editBtn) {
     card._editBtn.classList.toggle('hidden', !canMutate);
@@ -5284,8 +5260,42 @@ function updateTurnChrome(card, msg) {
   }
 }
 
-async function handleRollbackMessage(draft, msg, { putInComposer = true } = {}) {
+async function handleRollbackMessage(draft, msg, { putInComposer = true, skipConfirm = false } = {}) {
   if (!draft || !msg?.id || isDraftReplying(draft)) return;
+  if (!skipConfirm) {
+    const msgs = Array.isArray(draft.messages) ? draft.messages : [];
+    const idx = msgs.findIndex(m => m.id === msg.id);
+    const droppedCount = idx >= 0 ? msgs.length - idx : 1;
+    const dirtyCount = Number(gitWorkbench?.getLastChangesCount?.() || 0);
+    if (droppedCount >= 2 || dirtyCount > 0) {
+      const warningLines = [];
+      if (dirtyCount > 0) {
+        warningLines.push(`当前工作区仍有 ${dirtyCount} 个未提交文件改动；回滚对话消息不会自动撤销本地代码修改。`);
+      }
+      openConfirmActionDialog({
+        title: '确认回滚对话历史',
+        desc: `将移除该条及其后的共 ${droppedCount} 条消息，并恢复内容到输入框。`,
+        warningLines,
+        confirmLabel: '确认回滚',
+        busyLabel: '回滚中…',
+        tone: 'danger',
+        option: {
+          label: '改为分叉出新对话（保留当前完整历史，更安全）',
+          checked: false,
+        },
+        onConfirm: async ({ optionChecked }) => {
+          setConfirmDialogBusy(true, '处理中…');
+          closeConfirmDialog({ restoreFocus: true });
+          if (optionChecked) {
+            await handleForkFromMessage(draft, msg);
+          } else {
+            await handleRollbackMessage(draft, msg, { putInComposer, skipConfirm: true });
+          }
+        },
+      });
+      return;
+    }
+  }
   try {
     const res = await window.desktop.rollbackConversation(draft.id, msg.id, true);
     draft.messages = res.messages || [];
@@ -5330,7 +5340,7 @@ async function handleEditAndResend(draft, msg, newContent) {
   if (!draft || !msg?.id || !trimmed || isDraftReplying(draft)) return;
   editingMessageId = null;
   inlineEditDrafts.delete(msg.id);
-  await handleRollbackMessage(draft, msg, { putInComposer: true });
+  await handleRollbackMessage(draft, msg, { putInComposer: true, skipConfirm: true });
   const hasRemaining = Boolean(draft.runId || draft.messages?.length);
   if (hasRemaining) draft.followUpText = trimmed;
   else draft.body = trimmed;
@@ -8886,6 +8896,7 @@ function displayPlan(draft, opts = {}) {
   }
   renderLiveConversationTurn(draft);
   syncComposerModeControls(draft);
+  chatContext?.updateContextPill?.(draft);
   renderAttachmentStrip(draft);
 
 function renderDuoProgressBar(draft, runDetailForBar) {
@@ -12034,6 +12045,7 @@ function openDraft(draft, opts = {}) {
   const targetTaskId = opts?.targetTaskId || null;
   const expandExecPanel = Boolean(opts?.expandExecPanel);
   saveCurrentWorkspaceScroll();
+  chatContext?.closeFindBar?.({ clear: false });
   if (saveStatusOwnerConvId && saveStatusOwnerConvId !== draft.id) {
     showSaveStatus('');
   }
@@ -13759,6 +13771,13 @@ const commandPalette = window.createCommandPalette({
         run: () => switchView('analytics'),
       },
       {
+        id: 'cmd-compact',
+        title: '压缩对话历史上下文 (/compact)',
+        subtitle: '将较早回合折叠为精炼交接摘要，保留最近对话继续运行',
+        keywords: 'compact context summary yasuo duihua',
+        run: () => void triggerCompactConversation(),
+      },
+      {
         id: 'cmd-export-md',
         title: '导出当前对话为 Markdown 报告',
         subtitle: '自动脱敏凭证密钥，导出完整对话与 Run 执行记录',
@@ -13888,6 +13907,40 @@ layoutShell = window.createLayoutShell({
   },
   cancelWideTerminal: () => terminalPanel?.toggleWide?.(false),
   refreshDraftsList: () => displayDrafts({ skipAnimation: true }),
+});
+
+async function triggerCompactConversation(customNote = '') {
+  const draft = currentDraft();
+  if (!draft) return;
+  if (isDraftReplying(draft) || isConversationBusy(draft)) {
+    showSaveStatus('当前对话正在执行中，请稍后再压缩上下文', { duration: 2200 });
+    return;
+  }
+  const msgs = Array.isArray(draft.messages) ? draft.messages : [];
+  if (msgs.length <= 2) {
+    showSaveStatus('当前对话消息较少，无需压缩上下文', { duration: 2000 });
+    return;
+  }
+  if (typeof window.desktop.compactConversation !== 'function') return;
+  try {
+    const res = await window.desktop.compactConversation(draft.id, { keepRecent: 2, customNote });
+    draft.messages = res.messages || [];
+    seedKnownMessageKeys(draft);
+    persistDrafts();
+    displayDrafts({ skipAnimation: true });
+    showSaveStatus(
+      `✓ 已压缩 ${res.compactedCount} 条历史消息，节省约 ${res.savedChars || 0} 字符上下文`,
+      { duration: 2600 },
+    );
+  } catch (err) {
+    showSaveStatus(`压缩失败：${cleanIpcError(err, '未知错误')}`, { isError: true, duration: 2600 });
+  }
+}
+
+chatContext = window.createChatContextTools({
+  el,
+  getCurrentView: () => currentView,
+  onRequestCompact: () => void triggerCompactConversation(),
 });
 
 document.addEventListener('orca:send-to-terminal', async e => {
