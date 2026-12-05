@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -10,7 +11,14 @@ import { TaskStore } from '../runtime/task-store.mjs';
 import { Orchestrator } from '../runtime/orchestrator.mjs';
 import {
   inspectRepository,
+  ensureGitBaseCommit,
+  createTaskWorktree,
+  commitAndCollectWorktreeDiff,
   integrateBranches,
+  pruneSubsumedBranches,
+  cleanupWorktree,
+  cleanupCompletedWorktrees,
+  summarizeWorkspaceForPlanner,
   getWorkingTreeChanges,
   getWorkingTreeFileDiff,
   stageWorkingTreeFiles,
@@ -285,5 +293,243 @@ test('Git Delivery Workbench: stage, unstage, diff scopes, discard, commit, bran
   } finally {
     rmSync(repoDir, { recursive: true, force: true });
     rmSync(bareDir, { recursive: true, force: true });
+  }
+});
+
+test('unborn Git repo (0 commits) bootstraps empty root commit safely without losing staged/untracked user files', async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'sa-unborn-git-'));
+  const wtBase = mkdtempSync(path.join(tmpdir(), 'sa-unborn-wt-'));
+  const git = args => execFileSync('git', args, { cwd: dir, stdio: 'pipe' }).toString().trim();
+  try {
+    git(['init', '-b', 'main']);
+    git(['config', 'user.name', 'Test User']);
+    git(['config', 'user.email', 'test@local']);
+    writeFileSync(path.join(dir, 'draft.txt'), 'untracked draft\n', 'utf8');
+    writeFileSync(path.join(dir, 'staged.txt'), 'staged content\n', 'utf8');
+    git(['add', 'staged.txt']);
+
+    const before = await inspectRepository(dir);
+    assert.equal(before.isGit, true);
+    assert.equal(before.headCommit, null);
+    assert.equal(before.hasStagedChanges, true);
+
+    const [b1, b2] = await Promise.all([
+      ensureGitBaseCommit(dir),
+      ensureGitBaseCommit(dir),
+    ]);
+    assert.ok(b1.headCommit);
+    assert.equal(b1.headCommit, b2.headCommit);
+
+    // User's untracked & staged files remain completely intact in main working tree & index
+    assert.equal(readFileSync(path.join(dir, 'draft.txt'), 'utf8'), 'untracked draft\n');
+    assert.equal(readFileSync(path.join(dir, 'staged.txt'), 'utf8'), 'staged content\n');
+    const after = await inspectRepository(dir);
+    assert.equal(after.hasStagedChanges, true);
+    const status = git(['status', '--porcelain']);
+    assert.ok(status.includes('A  staged.txt'));
+    assert.ok(status.includes('?? draft.txt'));
+
+    // Task worktree starts cleanly from empty root commit, without user's uncommitted files
+    const wt = await createTaskWorktree({
+      projectRoot: dir,
+      runId: randomUUID(),
+      planKey: 'init-task',
+      worktreeBaseDir: wtBase,
+    });
+    assert.equal(wt.isGit, true);
+    assert.ok(wt.branch);
+    assert.notEqual(path.resolve(wt.rootPath), path.resolve(dir));
+    assert.equal(existsSync(path.join(wt.rootPath, 'staged.txt')), false);
+
+    writeFileSync(path.join(wt.rootPath, 'scaffold.txt'), 'from task\n', 'utf8');
+    const diff = await commitAndCollectWorktreeDiff({
+      worktreePath: wt.rootPath,
+      baseCommit: wt.baseCommit,
+      commitMessage: 'init scaffold',
+    });
+    assert.equal(diff.hasChanges, true);
+    assert.deepEqual(diff.changedFiles, ['scaffold.txt']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(wtBase, { recursive: true, force: true });
+  }
+});
+
+test('non-Git plain directory writes directly to projectRoot and cleanupWorktree refuses to delete projectRoot/ancestors', { timeout: 60000 }, async () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'sa-nongit-test-'));
+  const store = new TaskStore(':memory:');
+  try {
+    writeFileSync(path.join(dir, 'existing.txt'), 'keep me\n', 'utf8');
+
+    const wt = await createTaskWorktree({
+      projectRoot: dir,
+      runId: randomUUID(),
+      planKey: 'plain-write',
+    });
+    assert.equal(wt.isGit, false);
+    assert.equal(path.resolve(wt.rootPath), path.resolve(dir));
+    assert.equal(wt.branch, null);
+
+    const agents = [makeWriterProfile('plain-writer', 'hello.txt', 'written in place\n')];
+    const orch = new Orchestrator(store, { getAgents: async () => agents });
+    const [task] = store.record('Plain folder write', [
+      { id: 't1', kind: 'execute', mode: 'workspace-write', agentId: 'plain-writer', agent: 'plain-writer', objective: 'create hello', acceptance: 'hello exists', dependsOn: [], state: 'READY' },
+    ], null, { projectRoot: dir });
+
+    await orch.dispatchTask(task.taskId);
+    await orch.awaitTasks([task.taskId]);
+
+    assert.equal(store.get(task.taskId).state, 'SUCCEEDED');
+    assert.equal(readFileSync(path.join(dir, 'hello.txt'), 'utf8'), 'written in place\n');
+    assert.equal(readFileSync(path.join(dir, 'existing.txt'), 'utf8'), 'keep me\n');
+
+    // Safety guard: cleanupWorktree must NEVER delete projectRoot or any ancestor directory
+    assert.equal(await cleanupWorktree(dir, dir), false);
+    assert.equal(await cleanupWorktree(dir, path.dirname(dir)), false);
+    const cleanupResult = await cleanupCompletedWorktrees(dir, store.listWorkspaces(task.runId));
+    assert.deepEqual(cleanupResult.cleaned, []);
+    assert.equal(existsSync(dir), true);
+    assert.equal(readFileSync(path.join(dir, 'hello.txt'), 'utf8'), 'written in place\n');
+    assert.equal(readFileSync(path.join(dir, 'existing.txt'), 'utf8'), 'keep me\n');
+  } finally {
+    store.db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('sequential dependsOn chain and review -> repair inherit upstream worktree commits and merge cleanly', { timeout: 60000 }, async () => {
+  const repoDir = initTempGitRepo();
+  const wtBase = mkdtempSync(path.join(tmpdir(), 'sa-seq-wt-'));
+  const store = new TaskStore(':memory:');
+  try {
+    const writer1 = makeWriterProfile('writer-1', 'flow.txt', 'step1\n');
+    const writer2 = {
+      ...makeWriterProfile('writer-2', 'unused', 'unused'),
+      args: [fixturePath, '--vendor=writer-2', '--require-files=flow.txt', '--append-file=flow.txt', '--write-content=step2\n'],
+    };
+    const rev = {
+      ...makeWriterProfile('rev', 'unused', 'unused'),
+      args: [fixturePath, '--vendor=rev', '--review-mode=fail-if-unrepaired'],
+    };
+    const agents = [writer1, writer2, rev];
+    store.saveRole({ id: 'reviewer', name: '审查官', description: '审查', profileId: 'rev', instructions: '', mode: 'read-only' });
+
+    const orch = new Orchestrator(store, { getAgents: async () => agents, worktreeBaseDir: wtBase });
+    const [t1, t2] = store.record('Sequential chain', [
+      { id: 't1', kind: 'execute', mode: 'workspace-write', agentId: 'writer-1', agent: 'writer-1', objective: 'create flow', acceptance: 'step1 exists', dependsOn: [], state: 'READY' },
+      { id: 't2', kind: 'execute', mode: 'workspace-write', agentId: 'writer-2', agent: 'writer-2', objective: 'append step2', acceptance: 'step2 appended', dependsOn: ['t1'], state: 'BLOCKED' },
+    ], null, { projectRoot: repoDir });
+
+    await orch.dispatchTask(t1.taskId);
+    await orch.awaitTasks([t1.taskId]);
+    assert.equal(store.get(t1.taskId).state, 'SUCCEEDED');
+
+    await orch.dispatchTask(t2.taskId);
+    await orch.awaitTasks([t2.taskId]);
+    assert.equal(store.get(t2.taskId).state, 'SUCCEEDED');
+
+    const workspaces = store.listWorkspaces(t1.runId);
+    const ws1 = workspaces.find(w => w.taskId === t1.taskId);
+    const ws2 = workspaces.find(w => w.taskId === t2.taskId);
+    assert.equal(ws2.baseCommit, ws1.headCommit);
+
+    // Review fails on first round, spawning a repair task targeting t2
+    const { reviewTask, integration } = await orch.requestReview(t1.runId, { reviewerAgentId: 'rev' });
+    assert.equal(integration.ok, true);
+    await orch.dispatchTask(reviewTask.taskId);
+    await orch.awaitTasks([reviewTask.taskId]);
+    const outcome = orch.evaluateReviewOutcome(reviewTask.taskId, { repairTargetTaskId: t2.taskId });
+    assert.equal(outcome.passed, false);
+    assert.ok(outcome.repairTask);
+
+    // Repair task inherits the reviewed tip (flow.txt already has step1 + step2) and appends repaired
+    writer2.args = [fixturePath, '--vendor=writer-2', '--require-files=flow.txt', '--append-file=flow.txt', '--write-content=repaired\n'];
+    await orch.dispatchTask(outcome.repairTask.taskId);
+    await orch.awaitTasks([outcome.repairTask.taskId]);
+    assert.equal(store.get(outcome.repairTask.taskId).state, 'SUCCEEDED');
+
+    const { approval } = await orch.requestMerge(t1.runId, { targetBranch: 'main' });
+    const merged = await orch.resolveApproval(approval.id, 'approved', approval.actionDigest);
+    assert.equal(merged.executed, true);
+    assert.equal(readFileSync(path.join(repoDir, 'flow.txt'), 'utf8'), 'step1\nstep2\nrepaired\n');
+  } finally {
+    store.db.close();
+    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(wtBase, { recursive: true, force: true });
+  }
+});
+
+test('diamond DAG (t1, t2 -> t3) pre-integrates sibling branches and prunes subsumed ancestor branches cleanly', { timeout: 60000 }, async () => {
+  const repoDir = initTempGitRepo();
+  const wtBase = mkdtempSync(path.join(tmpdir(), 'sa-diamond-wt-'));
+  const store = new TaskStore(':memory:');
+  try {
+    const w1 = makeWriterProfile('w1', 'a.txt', 'fromA\n');
+    const w2 = makeWriterProfile('w2', 'b.txt', 'fromB\n');
+    const w3 = {
+      ...makeWriterProfile('w3', 'c.txt', 'merged\n'),
+      args: [fixturePath, '--vendor=w3', '--require-files=a.txt,b.txt', '--write-file=c.txt', '--write-content=merged\n'],
+    };
+    const orch = new Orchestrator(store, { getAgents: async () => [w1, w2, w3], worktreeBaseDir: wtBase });
+    const [t1, t2, t3] = store.record('Diamond DAG', [
+      { id: 't1', kind: 'execute', mode: 'workspace-write', agentId: 'w1', agent: 'w1', objective: 'write a', acceptance: 'a ok', dependsOn: [], state: 'READY' },
+      { id: 't2', kind: 'execute', mode: 'workspace-write', agentId: 'w2', agent: 'w2', objective: 'write b', acceptance: 'b ok', dependsOn: [], state: 'READY' },
+      { id: 't3', kind: 'execute', mode: 'workspace-write', agentId: 'w3', agent: 'w3', objective: 'verify a & b then write c', acceptance: 'c ok', dependsOn: ['t1', 't2'], state: 'BLOCKED' },
+    ], null, { projectRoot: repoDir });
+
+    await orch.dispatchParallel([t1.taskId, t2.taskId]);
+    await orch.awaitTasks([t1.taskId, t2.taskId]);
+    assert.equal(store.get(t1.taskId).state, 'SUCCEEDED');
+    assert.equal(store.get(t2.taskId).state, 'SUCCEEDED');
+
+    await orch.dispatchTask(t3.taskId);
+    await orch.awaitTasks([t3.taskId]);
+    assert.equal(store.get(t3.taskId).state, 'SUCCEEDED');
+
+    const branches = store.listWorkspaces(t1.runId)
+      .filter(w => w.taskId && w.branch)
+      .map(w => w.branch);
+    assert.equal(branches.length, 3);
+    const pruned = await pruneSubsumedBranches(repoDir, branches);
+    assert.deepEqual(pruned, [branches[2]]);
+
+    const { approval } = await orch.requestMerge(t1.runId, { targetBranch: 'main' });
+    const merged = await orch.resolveApproval(approval.id, 'approved', approval.actionDigest);
+    assert.equal(merged.executed, true);
+    assert.equal(readFileSync(path.join(repoDir, 'a.txt'), 'utf8'), 'fromA\n');
+    assert.equal(readFileSync(path.join(repoDir, 'b.txt'), 'utf8'), 'fromB\n');
+    assert.equal(readFileSync(path.join(repoDir, 'c.txt'), 'utf8'), 'merged\n');
+  } finally {
+    store.db.close();
+    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(wtBase, { recursive: true, force: true });
+  }
+});
+
+test('summarizeWorkspaceForPlanner reports factual empty/unborn Git, populated Git, and non-Git directories read-only', async () => {
+  const unbornDir = mkdtempSync(path.join(tmpdir(), 'sa-sum-unborn-'));
+  const populatedDir = initTempGitRepo();
+  const nonGitDir = mkdtempSync(path.join(tmpdir(), 'sa-sum-nongit-'));
+  try {
+    execFileSync('git', ['init', '-b', 'main'], { cwd: unbornDir, stdio: 'pipe' });
+    const unbornSummary = await summarizeWorkspaceForPlanner(unbornDir);
+    assert.ok(unbornSummary.includes('尚无提交'));
+    assert.ok(unbornSummary.includes('空目录'));
+    assert.equal((await inspectRepository(unbornDir)).headCommit, null);
+
+    mkdirSync(path.join(populatedDir, 'src'), { recursive: true });
+    const populatedSummary = await summarizeWorkspaceForPlanner(populatedDir);
+    assert.ok(populatedSummary.includes('main'));
+    assert.ok(populatedSummary.includes('src/'));
+    assert.ok(populatedSummary.includes('README.md'));
+
+    writeFileSync(path.join(nonGitDir, 'notes.md'), 'hello', 'utf8');
+    const nonGitSummary = await summarizeWorkspaceForPlanner(nonGitDir);
+    assert.ok(nonGitSummary.includes('非 Git 仓库'));
+    assert.ok(nonGitSummary.includes('notes.md'));
+  } finally {
+    rmSync(unbornDir, { recursive: true, force: true });
+    rmSync(populatedDir, { recursive: true, force: true });
+    rmSync(nonGitDir, { recursive: true, force: true });
   }
 });

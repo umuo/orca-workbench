@@ -7,6 +7,24 @@ import { tmpdir } from 'node:os';
 import { assertPathWithinRoot, computeSha256, redactText } from './policy.mjs';
 
 const execFileAsync = promisify(execFile);
+const unbornInitLocks = new Map();
+
+function resolveCanonicalPath(targetPath) {
+  const abs = path.resolve(targetPath);
+  try {
+    return realpathSync(abs);
+  } catch {
+    return abs;
+  }
+}
+
+function isSameOrParentDir(candidateParent, childPath) {
+  const parent = resolveCanonicalPath(candidateParent);
+  const child = resolveCanonicalPath(childPath);
+  if (parent === child) return true;
+  const rel = path.relative(parent, child);
+  return Boolean(rel) && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
 
 async function git(cwd, args, options = {}) {
   const { stdout, stderr } = await execFileAsync('git', args, {
@@ -24,7 +42,15 @@ async function git(cwd, args, options = {}) {
 
 export async function inspectRepository(projectRoot) {
   if (!projectRoot) {
-    return { isGit: false, rootPath: null, branch: null, headCommit: null, isDirty: false, uncommittedFiles: [] };
+    return {
+      isGit: false,
+      rootPath: null,
+      branch: null,
+      headCommit: null,
+      isDirty: false,
+      hasStagedChanges: false,
+      uncommittedFiles: [],
+    };
   }
   const resolved = path.resolve(projectRoot);
   const info = await stat(resolved).catch(() => null);
@@ -36,15 +62,16 @@ export async function inspectRepository(projectRoot) {
     const { stdout: branch } = await git(topLevel, ['rev-parse', '--abbrev-ref', 'HEAD']).catch(() => ({ stdout: 'HEAD' }));
     const { stdout: headCommit } = await git(topLevel, ['rev-parse', 'HEAD']).catch(() => ({ stdout: null }));
     const { stdout: statusOut } = await git(topLevel, ['status', '--porcelain'], { raw: true });
-    const uncommittedFiles = statusOut
-      ? statusOut.split('\n').filter(Boolean).map(line => line.slice(3).trim())
-      : [];
+    const rawLines = statusOut ? statusOut.split('\n').filter(Boolean) : [];
+    const uncommittedFiles = rawLines.map(line => line.slice(3).trim());
+    const hasStagedChanges = rawLines.some(line => line[0] && line[0] !== '?' && line[0] !== ' ' && line[0] !== '!');
     return {
       isGit: true,
       rootPath: topLevel,
       branch,
       headCommit,
       isDirty: uncommittedFiles.length > 0,
+      hasStagedChanges,
       uncommittedFiles,
     };
   } catch {
@@ -54,8 +81,61 @@ export async function inspectRepository(projectRoot) {
       branch: null,
       headCommit: null,
       isDirty: false,
+      hasStagedChanges: false,
       uncommittedFiles: [],
     };
+  }
+}
+
+/**
+ * Bootstrap an unborn Git repository (e.g. `git init` with zero commits) by creating
+ * an empty root commit purely inside Git's object database without modifying `.git/index`
+ * or existing working-tree files. Concurrent callers for the same repository serialize cleanly.
+ */
+export async function ensureGitBaseCommit(projectRoot) {
+  const initial = await inspectRepository(projectRoot);
+  if (!initial.isGit || initial.headCommit) return initial;
+
+  const lockKey = initial.rootPath;
+  const previous = unbornInitLocks.get(lockKey) ?? Promise.resolve();
+  const current = previous.catch(() => {}).then(async () => {
+    const fresh = await inspectRepository(lockKey);
+    if (!fresh.isGit || fresh.headCommit) return fresh;
+
+    const { stdout: emptyTreeRaw } = await gitWithInput(lockKey, ['mktree'], '');
+    const emptyTree = emptyTreeRaw.trim();
+    const { stdout: rootCommitRaw } = await gitWithInput(
+      lockKey,
+      ['commit-tree', emptyTree],
+      'Orca: initialize repository root commit\n',
+      {
+        env: {
+          GIT_AUTHOR_NAME: 'Orca',
+          GIT_AUTHOR_EMAIL: 'super-agent@local',
+          GIT_COMMITTER_NAME: 'Orca',
+          GIT_COMMITTER_EMAIL: 'super-agent@local',
+        },
+      },
+    );
+    const rootCommit = rootCommitRaw.trim();
+    const zeroOid = '0'.repeat(rootCommit.length || 40);
+    try {
+      await git(lockKey, ['update-ref', 'HEAD', rootCommit, zeroOid]);
+    } catch (err) {
+      const raced = await inspectRepository(lockKey);
+      if (raced.headCommit) return raced;
+      throw err;
+    }
+    return inspectRepository(lockKey);
+  });
+
+  unbornInitLocks.set(lockKey, current);
+  try {
+    return await current;
+  } finally {
+    if (unbornInitLocks.get(lockKey) === current) {
+      unbornInitLocks.delete(lockKey);
+    }
   }
 }
 
@@ -66,26 +146,31 @@ export async function createTaskWorktree({
   baseCommit,
   worktreeBaseDir = path.join(tmpdir(), 'super-agent-worktrees'),
 }) {
-  const repo = await inspectRepository(projectRoot);
+  let repo = await inspectRepository(projectRoot);
+  if (repo.isGit && !repo.headCommit) {
+    repo = await ensureGitBaseCommit(repo.rootPath || projectRoot);
+  }
   const shortRun = runId.slice(0, 8);
   const safeKey = planKey.replace(/[^a-zA-Z0-9_-]/g, '-').slice(0, 32);
   const runDir = path.join(worktreeBaseDir, shortRun);
-  await mkdir(runDir, { recursive: true });
 
-  if (!repo.isGit || !repo.headCommit) {
-    const taskDir = path.join(runDir, `${safeKey}-${Date.now()}`);
-    await mkdir(taskDir, { recursive: true });
+  if (!repo.isGit) {
+    const resolvedProjectRoot = path.resolve(repo.rootPath || projectRoot);
     return {
       isGit: false,
-      projectRoot: repo.rootPath || projectRoot,
-      rootPath: taskDir,
+      projectRoot: resolvedProjectRoot,
+      rootPath: resolvedProjectRoot,
       branch: null,
       baseCommit: null,
       headCommit: null,
     };
   }
 
+  await mkdir(runDir, { recursive: true });
   const base = baseCommit || repo.headCommit;
+  if (!base) {
+    throw new Error('GIT_BASE_COMMIT_UNAVAILABLE');
+  }
   const suffix = Math.random().toString(36).slice(2, 6);
   const branch = `sa/${shortRun}/${safeKey}-${suffix}`;
   const worktreePath = path.join(runDir, `${safeKey}-${suffix}`);
@@ -130,6 +215,63 @@ export async function commitAndCollectWorktreeDiff({
   };
 }
 
+/**
+ * Filter out branches already subsumed by another branch in the list (strict ancestor or
+ * duplicate tip) so downstream stacked branches cleanly carry upstream commits without re-merging
+ * ancestor branches and causing false conflicts.
+ */
+export async function pruneSubsumedBranches(repoRoot, branches = []) {
+  const unique = [];
+  const seen = new Set();
+  for (const branch of branches) {
+    if (!branch || seen.has(branch)) continue;
+    seen.add(branch);
+    unique.push(branch);
+  }
+  if (unique.length <= 1) return unique;
+
+  const resolved = [];
+  for (const branch of unique) {
+    try {
+      const { stdout: sha } = await git(repoRoot, ['rev-parse', branch]);
+      resolved.push({ branch, sha });
+    } catch {
+      resolved.push({ branch, sha: null });
+    }
+  }
+
+  const kept = [];
+  for (let i = 0; i < resolved.length; i++) {
+    const item = resolved[i];
+    if (!item.sha) {
+      kept.push(item.branch);
+      continue;
+    }
+    let subsumed = false;
+    for (let j = 0; j < resolved.length; j++) {
+      if (i === j) continue;
+      const other = resolved[j];
+      if (!other.sha) continue;
+      if (item.sha === other.sha) {
+        if (j > i) {
+          subsumed = true;
+          break;
+        }
+        continue;
+      }
+      try {
+        await git(repoRoot, ['merge-base', '--is-ancestor', item.sha, other.sha]);
+        subsumed = true;
+        break;
+      } catch {
+        // Not an ancestor (exit code 1) or object missing.
+      }
+    }
+    if (!subsumed) kept.push(item.branch);
+  }
+  return kept;
+}
+
 export async function integrateBranches({
   projectRoot,
   runId,
@@ -147,11 +289,12 @@ export async function integrateBranches({
   await mkdir(runDir, { recursive: true });
   const integrationPath = path.join(runDir, `integrate-${suffix}`);
   const base = baseCommit || repo.headCommit;
+  const effectiveBranches = await pruneSubsumedBranches(repo.rootPath, branches);
 
   await git(repo.rootPath, ['worktree', 'add', '-b', integrationBranch, integrationPath, base]);
 
   const mergedBranches = [];
-  for (const branch of branches) {
+  for (const branch of effectiveBranches) {
     try {
       await git(integrationPath, [
         '-c', 'user.name=Orca',
@@ -247,7 +390,13 @@ export async function applyApprovedMerge({
 
 export async function cleanupWorktree(projectRoot, worktreePath, { preserve = false } = {}) {
   if (preserve || !worktreePath) return false;
+  if (projectRoot && isSameOrParentDir(worktreePath, projectRoot)) {
+    return false;
+  }
   const repo = await inspectRepository(projectRoot).catch(() => ({ isGit: false }));
+  if (repo.isGit && repo.rootPath && isSameOrParentDir(worktreePath, repo.rootPath)) {
+    return false;
+  }
   if (repo.isGit) {
     await git(repo.rootPath, ['worktree', 'remove', '--force', worktreePath]).catch(() => {});
   }
@@ -671,7 +820,7 @@ export async function buildFallbackCommitMessage(projectRoot, { onlyStaged = fal
   return `${verb} ${preview || 'workspace changes'}${suffix}`.slice(0, 120);
 }
 
-function gitWithInput(cwd, args, stdinText) {
+function gitWithInput(cwd, args, stdinText, options = {}) {
   return new Promise((resolve, reject) => {
     const child = spawn('git', args, {
       cwd,
@@ -679,6 +828,7 @@ function gitWithInput(cwd, args, stdinText) {
         PATH: process.env.PATH,
         HOME: process.env.HOME,
         GIT_TERMINAL_PROMPT: '0',
+        ...(options.env ?? {}),
       },
       stdio: ['pipe', 'pipe', 'pipe'],
     });
@@ -1452,4 +1602,60 @@ export async function cloneRemoteRepository({
     remoteUrl: normalizedUrl,
     targetDir,
   };
+}
+
+/**
+ * Produce a concise, strictly factual summary of `projectRoot` (Git state and
+ * top-level entries) so planning agents can reason case-by-case without framework
+ * or role hardcoding. Read-only; never mutates Git or filesystem state.
+ */
+export async function summarizeWorkspaceForPlanner(projectRoot) {
+  if (!projectRoot) return '';
+  const resolved = path.resolve(projectRoot);
+  const info = await stat(resolved).catch(() => null);
+  if (!info?.isDirectory()) return '';
+
+  const repo = await inspectRepository(resolved).catch(() => ({
+    isGit: false,
+    branch: null,
+    headCommit: null,
+    isDirty: false,
+    uncommittedFiles: [],
+  }));
+
+  let gitSummary;
+  if (!repo.isGit) {
+    gitSummary = '普通目录（非 Git 仓库，将直接在当前目录写入）';
+  } else if (!repo.headCommit) {
+    gitSummary = `Git 仓库（分支 ${repo.branch || 'HEAD'}，尚无提交；调度写入任务时会自动创建空根提交并在隔离 worktree 中工作）`;
+  } else {
+    const dirtyNote = repo.isDirty
+      ? `，当前主工作区有 ${repo.uncommittedFiles.length} 项未提交改动`
+      : '，工作区干净';
+    gitSummary = `Git 仓库（分支 ${repo.branch || 'HEAD'} @ ${repo.headCommit.slice(0, 7)}${dirtyNote}）`;
+  }
+
+  let entriesSummary = '无法读取目录内容';
+  try {
+    const dirents = await readdir(resolved, { withFileTypes: true });
+    const visible = dirents
+      .filter(d => d.name !== '.git')
+      .sort((a, b) => {
+        if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
+        return a.name.localeCompare(b.name);
+      });
+    if (visible.length === 0) {
+      entriesSummary = '空目录（尚无任何项目文件）';
+    } else {
+      const limit = 25;
+      const shown = visible.slice(0, limit).map(d => (d.isDirectory() ? `${d.name}/` : d.name));
+      entriesSummary = visible.length > limit
+        ? `${shown.join(', ')} 等共 ${visible.length} 项`
+        : shown.join(', ');
+    }
+  } catch {
+    entriesSummary = '目录不可读';
+  }
+
+  return `工作区概况（${resolved}）：${gitSummary}；顶层内容：${entriesSummary}。`;
 }

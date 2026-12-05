@@ -1,6 +1,6 @@
 // Offline ACP v1 contract fixture. Only automated contract tests launch this process.
 import { createInterface } from 'node:readline';
-import { writeFileSync, mkdirSync } from 'node:fs';
+import { writeFileSync, appendFileSync, existsSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
@@ -14,6 +14,11 @@ const vendor = args.get('--vendor') || 'fixture';
 const delayMs = Number(args.get('--delay') || 0);
 const ignoreCancel = args.has('--ignore-cancel');
 const writeFile = args.get('--write-file');
+const appendFile = args.get('--append-file');
+const requireFiles = (args.get('--require-files') || '')
+  .split(',')
+  .map(s => s.trim())
+  .filter(Boolean);
 const writeContent = args.get('--write-content') || 'generated';
 const reviewMode = args.get('--review-mode') || '';
 const requestPermission = args.has('--request-permission');
@@ -118,10 +123,31 @@ lines.on('line', async line => {
           : 'PERMISSION_CANCELLED';
       }
 
+      if (requireFiles.length) {
+        const missing = requireFiles.filter(rel => !existsSync(path.resolve(process.cwd(), rel)));
+        if (missing.length) {
+          send({
+            id,
+            error: {
+              code: -32001,
+              message: `Missing required upstream files in ${process.cwd()}: ${missing.join(', ')}`,
+            },
+          });
+          process.exitCode = 1;
+          setTimeout(() => process.exit(1), 20);
+          return;
+        }
+      }
+
       if (writeFile) {
         const dest = path.resolve(process.cwd(), writeFile);
         mkdirSync(path.dirname(dest), { recursive: true });
         writeFileSync(dest, writeContent, 'utf8');
+      }
+      if (appendFile) {
+        const dest = path.resolve(process.cwd(), appendFile);
+        mkdirSync(path.dirname(dest), { recursive: true });
+        appendFileSync(dest, writeContent, 'utf8');
       }
 
       let output = permNote || task.objective;

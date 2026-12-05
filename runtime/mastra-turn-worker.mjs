@@ -2,7 +2,7 @@ import { parentPort } from 'node:worker_threads';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { summarizeRolesForAgent } from './roles.mjs';
-import { validatePlan } from './planner.mjs';
+import { validatePlan, DAG_SCHEDULING_GUIDANCE } from './planner.mjs';
 import { runSteerableMastraSession } from './supervisor.mjs';
 
 let mastraCorePromise = null;
@@ -83,6 +83,7 @@ async function runHandleUserTurn(reqId, payload) {
     historyMessages = [],
     skillContexts = [],
     projectMemoryPrompt = '',
+    workspaceSummary = '',
     goalMode = false,
     model,
     timeoutMs = 120000,
@@ -127,6 +128,10 @@ async function runHandleUserTurn(reqId, payload) {
   const memoryPrompt = typeof projectMemoryPrompt === 'string' && projectMemoryPrompt.trim()
     ? `\n${projectMemoryPrompt.trim().slice(0, 4800)}`
     : '';
+  const workspacePrompt = typeof workspaceSummary === 'string' && workspaceSummary.trim()
+    ? `\n${workspaceSummary.trim()}`
+    : '';
+  const schedulingPrompt = team.length > 0 ? DAG_SCHEDULING_GUIDANCE : '';
   const goalPrompt = goalMode
     ? '\n【/goal 持续自治目标模式】请将目标拆解为完整、可闭环验证的子任务并准备由监督循环持续推进直到达成。'
     : '';
@@ -146,8 +151,8 @@ async function runHandleUserTurn(reqId, payload) {
         ? '本次需要委派手下执行：请先调用 list_agents，再调用 create_plan 生成清晰、可验收的结构化任务计划后结束。'
         : '请先自然判断用户意图：\n' +
           '- 日常对话、概念解答、方案讨论、头脑风暴、建议咨询或闲聊：直接用自然清晰的中文回答，绝对不要强行调用 create_plan。\n' +
-          '- 明确需要工程落地、代码改造、深度审查、多步骤执行或明确要求安排手下去干活：先调用 list_agents，再调用 create_plan 委派给合适的手下（独立任务不互相依赖以便并行）。') +
-      mentionPrompt + goalPrompt + skillsPrompt + memoryPrompt,
+          '- 明确需要工程落地、代码改造、深度审查、多步骤执行或明确要求安排手下去干活：先调用 list_agents，再调用 create_plan 委派给合适的手下（请依据工作区继承与并发原则合理设置 dependsOn）。') +
+      mentionPrompt + workspacePrompt + schedulingPrompt + goalPrompt + skillsPrompt + memoryPrompt,
   });
 
   const controller = new AgentController({

@@ -6,6 +6,7 @@ import { BUILTIN_DUO_PRESETS, sanitizeDuoPresets } from './app-settings.mjs';
 import { normalizeRuntimeMode, normalizeInteractionMode } from './permission-policy.mjs';
 import {
   inspectRepository,
+  ensureGitBaseCommit,
   createTaskWorktree,
   commitAndCollectWorktreeDiff,
   createDetachedVerificationWorktree,
@@ -626,8 +627,14 @@ export class DuoWorkflowRunner {
       throw new Error('双 Agent 协作需要先选择本地项目目录');
     }
 
-    const repo = await inspectRepository(projectRoot);
-    if (!repo.isGit || !repo.headCommit) {
+    let repo = await inspectRepository(projectRoot);
+    if (!repo.isGit) {
+      throw new Error('双 Agent 协作需要项目目录为有效的 Git 仓库');
+    }
+    if (!repo.headCommit) {
+      repo = await ensureGitBaseCommit(repo.rootPath || projectRoot);
+    }
+    if (!repo.headCommit) {
       throw new Error('双 Agent 协作需要项目目录为有效的 Git 仓库并至少有一次提交');
     }
 

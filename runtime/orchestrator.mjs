@@ -449,6 +449,15 @@ export class Orchestrator {
       .filter(w => w.status === 'INTEGRATED' || w.status === 'CONFLICT')
       .at(-1);
 
+    if (integrationWs && sourceWorkspaces.length) {
+      const integrationIdx = run.workspaces.lastIndexOf(integrationWs);
+      const lastSourceIdx = run.workspaces.lastIndexOf(sourceWorkspaces[sourceWorkspaces.length - 1]);
+      if (lastSourceIdx > integrationIdx) {
+        // Post-review completed work (e.g. a repair task) supersedes earlier integration snapshots.
+        integrationWs = null;
+      }
+    }
+
     let integrationArt = null;
     if (integrationWs) {
       integrationArt = [...(run.artifacts || [])].reverse().find(a =>
@@ -484,7 +493,11 @@ export class Orchestrator {
         err.details = { hasDiffError, readOnlyOnly, workspaceCount: run.workspaces.length };
         throw err;
       }
-      const baseCommit = options.baseCommit ?? sourceWorkspaces.find(w => w.baseCommit)?.baseCommit ?? repo.headCommit;
+      const baseCommit =
+        options.baseCommit
+        ?? run.workspaces.find(w => w.baseCommit)?.baseCommit
+        ?? sourceWorkspaces.find(w => w.baseCommit)?.baseCommit
+        ?? repo.headCommit;
       const integrated = await integrateBranches({
         projectRoot: run.projectRoot,
         runId,

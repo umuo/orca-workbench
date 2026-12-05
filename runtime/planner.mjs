@@ -37,6 +37,14 @@ const planSchema = z.object({
   tasks: z.array(taskSchema).min(1).max(12),
 });
 
+export const DAG_SCHEDULING_GUIDANCE =
+  '\n【工作区继承与并行/顺序编排原则（严禁套用固定模板，请结合真实工作区与需求自行判断）】\n' +
+  '- 并行（`dependsOn: []`）：同层无依赖的写入任务各自从同一基准提交检出**完全隔离**的 Git worktree 并行执行，彼此看不到对方尚未合入的新文件（若目录为空或需要共享基础骨架，不应盲目并行）。\n' +
+  '- 顺序（`dependsOn: ["upstream_id"]`）：下游写入任务会自动继承上游任务的最新提交作为基准检出工作区，可直接读取并基于上游产物继续开发；若下游任务汇聚多个并行前置分支，系统会先自动预合入这些分支（存在冲突时会给出提示）。\n' +
+  '- 请结合上方「工作区概况」及用户真实需求具体问题具体分析：\n' +
+  '  1) 若项目已具备基础目录结构、共用配置或边界明确的模块，可让相互独立的子任务并行推进；\n' +
+  '  2) 若项目尚为空目录，或后续任务依赖前置任务创建的脚手架、公共配置、接口契约或产物文件，请通过 `dependsOn` 串联前置准备任务，再安排后续任务并行或顺延执行。';
+
 export function validatePlan(input, team, options = {}) {
   const { tasks } = planSchema.parse(input);
   const byId = new Map(tasks.map(task => [task.id, task]));

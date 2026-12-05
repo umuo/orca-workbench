@@ -863,6 +863,8 @@ export async function handleUserTurnWithAcp({
   historyMessages = [],
   skillContexts = [],
   projectMemoryPrompt = '',
+  workspaceSummary = '',
+  schedulingGuidance = '',
   goalMode = false,
   acpCommand = null,
   projectRoot = null,
@@ -889,6 +891,12 @@ export async function handleUserTurnWithAcp({
   const memoryHint = typeof projectMemoryPrompt === 'string' && projectMemoryPrompt.trim()
     ? `\n${projectMemoryPrompt.trim().slice(0, 4800)}`
     : '';
+  const workspaceHint = typeof workspaceSummary === 'string' && workspaceSummary.trim()
+    ? `\n${workspaceSummary.trim()}`
+    : '';
+  const schedulingHint = !isPlanOnly && team.length > 0 && typeof schedulingGuidance === 'string'
+    ? schedulingGuidance
+    : '';
   const goalHint = goalMode
     ? '\n【/goal 持续自治目标模式】用户期望彻底达成目标：请拆解为可验证、可闭环执行的清晰子任务（含实现与验收），不要半途而废。'
     : '';
@@ -908,8 +916,10 @@ export async function handleUserTurnWithAcp({
           ? '本次需要委派手下执行：请返回 action="create_plan" 及合法 tasks 数组（每个子任务目标清晰、验收明确）。'
           : '请先自然判断用户意图类型，不要强行拆解规划：\n' +
             '- 日常交流、概念咨询、方案讨论、头脑风暴、询问建议或询问手下团队情况：直接返回 {"action":"direct","reply":"你的自然中文回复"}，绝不强行建任务！\n' +
-            '- 明确要求写代码、改造项目、审查代码、多步骤工程落地或明确委派执行：返回 {"action":"create_plan","reply":"向用户简短汇报你将安排哪些手下去做","tasks":[...]}（独立任务 dependsOn 为空以便并行）。'),
+            '- 明确要求写代码、改造项目、审查代码、多步骤工程落地或明确委派执行：返回 {"action":"create_plan","reply":"向用户简短汇报你将安排哪些手下去做","tasks":[...]}（请依据工作区继承与并发原则合理设置 dependsOn）。'),
     mentionHint,
+    workspaceHint,
+    schedulingHint,
     goalHint,
     skillsHint,
     memoryHint,

@@ -5,7 +5,14 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { listAgents, defaultProviderRegistry } from '../agents.mjs';
 import { redactText } from './policy.mjs';
-import { createTaskWorktree, commitAndCollectWorktreeDiff } from './workspace.mjs';
+import {
+  inspectRepository,
+  createTaskWorktree,
+  commitAndCollectWorktreeDiff,
+  integrateBranches,
+  pruneSubsumedBranches,
+  cleanupWorktree,
+} from './workspace.mjs';
 import { resolveUnpackedPath } from './providers/drivers.mjs';
 import { logger } from './logger.mjs';
 import { applyRoleOverrides, loadRoleSkillInstructions } from './roles.mjs';
@@ -20,6 +27,116 @@ import {
   resolveAutopilotEnabled,
   selectPermissionOptionId,
 } from './permission-policy.mjs';
+
+/**
+ * Resolve the starting Git commit for a `workspace-write` task from its upstream `dependsOn`
+ * subgraph so sequential tasks inherit upstream changes cleanly and diamond DAGs pre-integrate
+ * independent sibling branches before creating the downstream worktree.
+ */
+async function resolveUpstreamWorktreeBase(store, task, { projectRoot, worktreeBaseDir } = {}) {
+  const deps = Array.isArray(task?.dependsOn) ? task.dependsOn : [];
+  if (!deps.length || !projectRoot) {
+    return { baseCommit: null, upstreamBranches: [], conflictNote: null };
+  }
+  const repo = await inspectRepository(projectRoot).catch(() => ({ isGit: false }));
+  if (!repo.isGit || !repo.rootPath) {
+    return { baseCommit: null, upstreamBranches: [], conflictNote: null };
+  }
+
+  const runTasks = store.tasks(task.runId);
+  const taskByPlanKey = new Map(runTasks.map(t => [t.planKey, t]));
+  const workspaces = store.listWorkspaces(task.runId);
+  const completedWsByTaskId = new Map();
+  for (const ws of workspaces) {
+    if (ws.taskId && ws.branch && ws.headCommit && ws.status === 'COMPLETED') {
+      completedWsByTaskId.set(ws.taskId, ws);
+    }
+  }
+
+  const branchCommits = new Map();
+  const integrationHeadCommits = [];
+  const visitedPlanKeys = new Set();
+
+  const visitDepKey = depKey => {
+    if (!depKey || visitedPlanKeys.has(depKey)) return;
+    visitedPlanKeys.add(depKey);
+    const up = taskByPlanKey.get(depKey);
+    if (!up) return;
+
+    if (up.integrationHeadCommit) {
+      if (up.integrationBranch) {
+        branchCommits.set(up.integrationBranch, up.integrationHeadCommit);
+      } else {
+        integrationHeadCommits.push(up.integrationHeadCommit);
+      }
+      return;
+    }
+
+    const upWs = completedWsByTaskId.get(up.taskId);
+    if (upWs) {
+      branchCommits.set(upWs.branch, upWs.headCommit);
+      return;
+    }
+
+    if (Array.isArray(up.dependsOn) && up.dependsOn.length) {
+      for (const nestedKey of up.dependsOn) {
+        visitDepKey(nestedKey);
+      }
+    }
+  };
+
+  for (const depKey of deps) {
+    visitDepKey(depKey);
+  }
+
+  const rawBranches = [...branchCommits.keys()];
+  if (rawBranches.length === 0) {
+    return {
+      baseCommit: integrationHeadCommits[0] || null,
+      upstreamBranches: [],
+      conflictNote: null,
+    };
+  }
+
+  const keptBranches = await pruneSubsumedBranches(repo.rootPath, rawBranches);
+  if (keptBranches.length === 1) {
+    const chosenBranch = keptBranches[0];
+    return {
+      baseCommit: branchCommits.get(chosenBranch) || null,
+      upstreamBranches: keptBranches,
+      conflictNote: null,
+    };
+  }
+
+  const runBaseCommit = workspaces.find(w => w.baseCommit)?.baseCommit || repo.headCommit;
+  const integrated = await integrateBranches({
+    projectRoot: repo.rootPath,
+    runId: task.runId,
+    baseCommit: runBaseCommit,
+    branches: keptBranches,
+    worktreeBaseDir,
+  });
+  await cleanupWorktree(repo.rootPath, integrated.integrationPath).catch(() => {});
+
+  if (integrated.ok && integrated.headCommit) {
+    return {
+      baseCommit: integrated.headCommit,
+      upstreamBranches: keptBranches,
+      conflictNote: null,
+    };
+  }
+
+  const fallbackBranch = integrated.mergedBranches?.at(-1) || keptBranches[0];
+  const conflictNote =
+    `【上游分支合并冲突提示】前置并行分支（${keptBranches.join(', ')}）在预合入时存在冲突` +
+    `${integrated.conflicts?.length ? `（${integrated.conflicts.join(', ')}）` : ''}，` +
+    `当前工作区暂基于 ${fallbackBranch} 创建；请在改动前核查冲突文件。`;
+  return {
+    baseCommit: branchCommits.get(fallbackBranch) || runBaseCommit || null,
+    upstreamBranches: keptBranches,
+    conflictNote,
+  };
+}
 
 const workers = new Map();
 const pendingPermissionApprovals = new Map();
@@ -269,11 +386,24 @@ export async function dispatch(store, id, options = {}) {
         status: 'VERIFICATION',
       });
     } else if (isWriteMode) {
+      let resolvedBaseCommit = options.baseCommit ?? task.baseCommit ?? null;
+      if (!resolvedBaseCommit && Array.isArray(task.dependsOn) && task.dependsOn.length > 0) {
+        const upstream = await resolveUpstreamWorktreeBase(store, task, {
+          projectRoot,
+          worktreeBaseDir: options.worktreeBaseDir,
+        });
+        if (upstream.baseCommit) {
+          resolvedBaseCommit = upstream.baseCommit;
+        }
+        if (upstream.conflictNote) {
+          context.instructions = [...(context.instructions || []), upstream.conflictNote];
+        }
+      }
       const wt = await createTaskWorktree({
         projectRoot,
         runId: task.runId,
         planKey: task.planKey || task.id,
-        baseCommit: options.baseCommit ?? task.baseCommit ?? null,
+        baseCommit: resolvedBaseCommit,
         worktreeBaseDir: options.worktreeBaseDir,
       });
       cwd = wt.rootPath;
@@ -563,6 +693,11 @@ export async function dispatch(store, id, options = {}) {
                   diffSummary: String(diffErr.message),
                 });
               }
+            } else if (workspaceRecord) {
+              store.updateWorkspace(workspaceRecord.id, {
+                status: 'COMPLETED',
+                diffSummary: 'Non-Git workspace (edited in place)',
+              });
             }
           } else if (workspaceRecord) {
             store.updateWorkspace(workspaceRecord.id, {
