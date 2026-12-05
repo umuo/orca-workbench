@@ -9,7 +9,10 @@ export const CURRENT_MANIFEST_VERSION = 1;
 export const CAPABILITY_LABELS = Object.freeze({
   'conversation:read': '读取会话内容',
   'tasks:read': '读取任务与进度',
+  'tasks:control': '调度、取消与重试任务',
   'approvals:read': '读取审批记录',
+  'approvals:resolve': '审批确认与交付验收',
+  'workflows:control': '暂停、恢复与引导双 Agent 协作',
   'git:read': '读取分支与提交（只读）',
   'messages:write': '写入会话结果消息',
   'skills:provide': '提供本地 Skill 规范',
@@ -605,7 +608,7 @@ export async function parsePluginDirectory(pluginDir, { source = 'project', host
         workspaceViews.push({
           id: vid,
           title: redactText(String(view.title || vid).trim().slice(0, 40)),
-          icon: redactText(String(view.icon || '⊞').trim().slice(0, 4)) || '⊞',
+          icon: redactText(String(view.icon || '⊞').trim().slice(0, 24)) || '⊞',
           location,
           description: redactText(String(view.description || '').trim().slice(0, 160)),
           entryRel: path.relative(resolvedDir, resolvedViewEntry).split(path.sep).join('/'),

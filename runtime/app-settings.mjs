@@ -64,6 +64,8 @@ export const DEFAULT_APP_SETTINGS = Object.freeze({
   // Security & Approvals
   defaultRuntimeMode: DEFAULT_RUNTIME_MODE,       // 'approval-required' | 'auto-accept-edits' | 'auto' | 'full-access'
   defaultInteractionMode: DEFAULT_INTERACTION_MODE, // 'default' | 'plan'
+  autopilotMode: false,
+  autoAcceptDelivery: false,
   approvalTtlMin: 30,
   cancelGraceSec: 5,
 
@@ -210,6 +212,8 @@ export function sanitizeAppSettings(raw = {}, base = DEFAULT_APP_SETTINGS) {
 
     defaultRuntimeMode: normalizeRuntimeMode(merged.defaultRuntimeMode, base.defaultRuntimeMode),
     defaultInteractionMode: normalizeInteractionMode(merged.defaultInteractionMode, base.defaultInteractionMode),
+    autopilotMode: Boolean(merged.autopilotMode),
+    autoAcceptDelivery: Boolean(merged.autoAcceptDelivery),
     approvalTtlMin: clampInt(merged.approvalTtlMin, 5, 120, base.approvalTtlMin),
     cancelGraceSec: clampInt(merged.cancelGraceSec, 2, 30, base.cancelGraceSec),
     ...sanitizeAcpCompliancePolicy(merged, base),
@@ -227,7 +231,10 @@ export function toRuntimePolicy(settings) {
     defaultRuntimeMode: normalizeRuntimeMode(settings.defaultRuntimeMode, DEFAULT_RUNTIME_MODE),
     defaultInteractionMode: normalizeInteractionMode(settings.defaultInteractionMode, DEFAULT_INTERACTION_MODE),
     approvalTtlMs: settings.approvalTtlMin * 60 * 1000,
+    protectDirtyWorktree: settings.protectDirtyWorktree !== false,
     requireMergeApproval: settings.requireMergeApproval,
+    autopilotMode: Boolean(settings.autopilotMode),
+    autoAcceptDelivery: Boolean(settings.autoAcceptDelivery),
     allowAutoPush: false, // Hard security invariant (TDD §10 & §13)
     ...sanitizeAcpCompliancePolicy(settings, DEFAULT_ACP_COMPLIANCE_POLICY),
     acpPolicyComplianceMode: true,

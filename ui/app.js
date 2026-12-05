@@ -317,6 +317,8 @@ let appSettings = {
   defaultTaskMode: 'read-only',
   defaultRuntimeMode: 'auto-accept-edits',
   defaultInteractionMode: 'default',
+  autopilotMode: false,
+  autoAcceptDelivery: false,
   worktreeRootMode: 'tmpdir',
   customWorktreeDir: '',
   protectDirtyWorktree: true,
@@ -382,6 +384,13 @@ function getEffectiveInteractionMode(draft = currentDraft()) {
   return normalizeInteractionModeValue(appSettings.defaultInteractionMode);
 }
 
+function getEffectiveAutopilotMode(draft = currentDraft()) {
+  if (draft && typeof draft.autopilotMode === 'boolean') {
+    return draft.autopilotMode;
+  }
+  return Boolean(appSettings.autopilotMode);
+}
+
 function createRuntimeModeSvg(mode) {
   const ns = 'http://www.w3.org/2000/svg';
   const svg = document.createElementNS(ns, 'svg');
@@ -425,8 +434,11 @@ function updatePermPreview(mode) {
 }
 
 function syncComposerModeControls(draft = currentDraft()) {
-  const runtimeMode = getEffectiveRuntimeMode(draft);
+  const effectiveAutopilot = getEffectiveAutopilotMode(draft);
   const interactionMode = getEffectiveInteractionMode(draft);
+  const runtimeMode = (effectiveAutopilot && interactionMode !== 'plan')
+    ? 'full-access'
+    : getEffectiveRuntimeMode(draft);
   const cfg = RUNTIME_MODE_CONFIG[runtimeMode] || RUNTIME_MODE_CONFIG['auto-accept-edits'];
   const permBtn = el('composer-perm-btn');
   const permLabel = el('composer-perm-label');
@@ -452,7 +464,8 @@ function syncComposerModeControls(draft = currentDraft()) {
   const resetBtn = el('composer-perm-reset');
   if (resetBtn) {
     const isOverridden = Boolean(
-      draft && draft.runtimeMode && draft.runtimeMode !== normalizeRuntimeModeValue(appSettings.defaultRuntimeMode)
+      (draft && draft.runtimeMode && draft.runtimeMode !== normalizeRuntimeModeValue(appSettings.defaultRuntimeMode)) ||
+      (draft && typeof draft.autopilotMode === 'boolean' && draft.autopilotMode !== Boolean(appSettings.autopilotMode))
     );
     resetBtn.classList.toggle('hidden', !isOverridden);
   }
@@ -462,6 +475,16 @@ function syncComposerModeControls(draft = currentDraft()) {
     const isPlan = interactionMode === 'plan';
     planBtn.classList.toggle('active', isPlan);
     planBtn.setAttribute('aria-pressed', isPlan ? 'true' : 'false');
+  }
+
+  const autopilotBtn = el('composer-autopilot-btn');
+  if (autopilotBtn) {
+    const isAutopilotActive = effectiveAutopilot && interactionMode !== 'plan';
+    autopilotBtn.classList.toggle('active', isAutopilotActive);
+    autopilotBtn.setAttribute('aria-pressed', isAutopilotActive ? 'true' : 'false');
+    autopilotBtn.title = isAutopilotActive
+      ? '无人值守已开启：自动放行权限、无冲突时自动本地合并与验收交付（禁止 git push 等硬红线仍需确认），点击关闭'
+      : '无人值守（免审批托管）：仅提交任务等待完成，全流程免人工介入，点击开启';
   }
 }
 
@@ -474,12 +497,16 @@ async function setActiveConversationModes(patch = {}) {
   if ('interactionMode' in patch) {
     draft.interactionMode = patch.interactionMode ? normalizeInteractionModeValue(patch.interactionMode) : null;
   }
+  if ('autopilotMode' in patch) {
+    draft.autopilotMode = typeof patch.autopilotMode === 'boolean' ? patch.autopilotMode : null;
+  }
   syncComposerModeControls(draft);
   if (draft.id && window.desktop?.setConversationModes) {
     try {
       await window.desktop.setConversationModes(draft.id, {
-        runtimeMode: draft.runtimeMode || null,
-        interactionMode: draft.interactionMode || null,
+        runtimeMode: draft.runtimeMode ?? null,
+        interactionMode: draft.interactionMode ?? null,
+        autopilotMode: typeof draft.autopilotMode === 'boolean' ? draft.autopilotMode : null,
       });
     } catch {}
   }
@@ -1138,11 +1165,19 @@ if (el('composer-perm-radiogroup')) {
     seg.addEventListener('mouseenter', () => updatePermPreview(segMode));
     seg.addEventListener('focus', () => updatePermPreview(segMode));
     seg.addEventListener('click', () => {
-      void setActiveConversationModes({ runtimeMode: segMode });
+      const nextPatch = { runtimeMode: segMode };
+      if (segMode !== 'full-access' && getEffectiveAutopilotMode(currentDraft())) {
+        nextPatch.autopilotMode = false;
+      }
+      void setActiveConversationModes(nextPatch);
     });
   }
   rg.addEventListener('mouseleave', () => {
-    updatePermPreview(getEffectiveRuntimeMode(currentDraft()));
+    const draft = currentDraft();
+    const eff = (getEffectiveAutopilotMode(draft) && getEffectiveInteractionMode(draft) !== 'plan')
+      ? 'full-access'
+      : getEffectiveRuntimeMode(draft);
+    updatePermPreview(eff);
   });
   rg.addEventListener('keydown', e => {
     if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
@@ -1152,14 +1187,18 @@ if (el('composer-perm-radiogroup')) {
     const delta = e.key === 'ArrowRight' ? 1 : -1;
     const nextIdx = (idx + delta + RUNTIME_MODE_ORDER.length) % RUNTIME_MODE_ORDER.length;
     const nextMode = RUNTIME_MODE_ORDER[nextIdx];
-    void setActiveConversationModes({ runtimeMode: nextMode });
+    const nextPatch = { runtimeMode: nextMode };
+    if (nextMode !== 'full-access' && getEffectiveAutopilotMode(currentDraft())) {
+      nextPatch.autopilotMode = false;
+    }
+    void setActiveConversationModes(nextPatch);
     rg.querySelector(`.perm-seg-btn[data-mode="${nextMode}"]`)?.focus();
   });
 }
 
 if (el('composer-perm-reset')) {
   el('composer-perm-reset').onclick = () => {
-    void setActiveConversationModes({ runtimeMode: null });
+    void setActiveConversationModes({ runtimeMode: null, autopilotMode: null });
   };
 }
 
@@ -1167,6 +1206,17 @@ if (el('composer-plan-btn')) {
   el('composer-plan-btn').onclick = () => {
     const next = getEffectiveInteractionMode(currentDraft()) === 'plan' ? 'default' : 'plan';
     void setActiveConversationModes({ interactionMode: next });
+  };
+}
+
+if (el('composer-autopilot-btn')) {
+  el('composer-autopilot-btn').onclick = () => {
+    const nextAutopilot = !getEffectiveAutopilotMode(currentDraft());
+    const patch = { autopilotMode: nextAutopilot };
+    if (nextAutopilot && getEffectiveInteractionMode(currentDraft()) === 'plan') {
+      patch.interactionMode = 'default';
+    }
+    void setActiveConversationModes(patch);
   };
 }
 
@@ -1886,6 +1936,7 @@ function getCurrentPluginHostContext() {
     projectName: projectInfo?.name || '',
     activeConversationId: active || null,
     activeConversationTitle: activeDraft ? draftDisplayTitle(activeDraft) : '',
+    autopilotMode: Boolean(appSettings.autopilotMode),
   };
 }
 
@@ -1974,23 +2025,22 @@ async function resolveDraftByConversationId(conversationId) {
 
 function createPluginViewHostApi(viewDef, viewRecord) {
   const caps = new Set(viewDef.capabilities || []);
+  const requireCap = (cap, msg) => {
+    if (!caps.has(cap)) throw new Error(msg || `插件未申请 ${cap} 能力`);
+  };
   return {
     pluginId: viewDef.pluginId,
     viewId: viewDef.viewId,
     getContext: () => getCurrentPluginHostContext(),
     getTaskSnapshot: async (opts = {}) => {
-      if (!caps.has('tasks:read')) {
-        throw new Error('插件未申请 tasks:read 能力');
-      }
+      requireCap('tasks:read', '插件未申请 tasks:read 能力');
       if (typeof window.desktop.getTaskSnapshot !== 'function') {
         throw new Error('宿主未提供任务快照接口');
       }
       return window.desktop.getTaskSnapshot(opts);
     },
     subscribeTaskEvents: listener => {
-      if (!caps.has('events:subscribe')) {
-        throw new Error('插件未申请 events:subscribe 能力');
-      }
+      requireCap('events:subscribe', '插件未申请 events:subscribe 能力');
       if (typeof listener !== 'function') return () => {};
       const wrapped = evt => listener(evt);
       viewRecord.subscriptions.add(wrapped);
@@ -2002,6 +2052,187 @@ function createPluginViewHostApi(viewDef, viewRecord) {
         viewRecord.subscriptions.delete(wrapped);
         pluginViewEventSubscribers.delete(wrapped);
       };
+    },
+    getRunDetail: async runId => {
+      requireCap('tasks:read');
+      if (!runId || typeof window.desktop.getRun !== 'function') return null;
+      return window.desktop.getRun(runId);
+    },
+    getTaskStatus: async taskId => {
+      requireCap('tasks:read');
+      if (!taskId || typeof window.desktop.status !== 'function') return null;
+      const list = await window.desktop.status([taskId]);
+      return Array.isArray(list) ? (list[0] || null) : null;
+    },
+    replayRunEvents: async (runId, afterSeq = 0, limit = 120) => {
+      requireCap('tasks:read');
+      if (!runId || typeof window.desktop.replayEvents !== 'function') return { events: [], cursor: afterSeq };
+      return window.desktop.replayEvents(runId, afterSeq, limit);
+    },
+    listWorkHandoffs: async workId => {
+      requireCap('tasks:read');
+      if (!workId || typeof window.desktop.listWorkflowHandoffs !== 'function') return [];
+      return window.desktop.listWorkflowHandoffs(workId);
+    },
+    listAgents: async () => {
+      requireCap('tasks:read');
+      if (typeof window.desktop.listAgents !== 'function') return [];
+      return window.desktop.listAgents();
+    },
+    listRoles: async () => {
+      requireCap('tasks:read');
+      if (typeof window.desktop.listRoles !== 'function') return [];
+      return window.desktop.listRoles();
+    },
+    getActiveConversations: () => {
+      requireCap('conversation:read');
+      return drafts
+        .filter(d => replyingConversations.has(d.id) || (Array.isArray(d.queue?.items) && d.queue.items.length > 0) || Boolean(d.isReplying))
+        .map(d => ({
+          id: d.id,
+          title: d.title || d.body || '未命名会话',
+          projectRoot: d.projectRoot || null,
+          isReplying: replyingConversations.has(d.id) || Boolean(d.isReplying),
+          startedAt: replyingStartedAt.get(d.id) || null,
+          queueCount: Array.isArray(d.queue?.items) ? d.queue.items.length : 0,
+          runId: d.runId || null,
+          runStatus: d.runStatus || null,
+          interactionMode: d.interactionMode || null,
+          runtimeMode: d.runtimeMode || null,
+        }));
+    },
+    dispatchTask: async taskId => {
+      requireCap('tasks:control');
+      return window.desktop.dispatch(taskId);
+    },
+    cancelTask: async taskId => {
+      requireCap('tasks:control');
+      return window.desktop.cancel(taskId);
+    },
+    retryTask: async (taskId, expectedVersion) => {
+      requireCap('tasks:control');
+      return window.desktop.retry(taskId, expectedVersion);
+    },
+    setAutopilotMode: async enabled => {
+      requireCap('tasks:control');
+      const next = await updateAppSettings({ autopilotMode: Boolean(enabled) });
+      return { autopilotMode: Boolean(next?.autopilotMode) };
+    },
+    createDelegatedTask: async ({ goal, teamIds = null, mentions = [], projectRoot = null, autopilotMode = undefined } = {}) => {
+      requireCap('tasks:control');
+      const trimmed = String(goal || '').trim();
+      if (!trimmed) throw new Error('请输入任务目标');
+      const availableIds = team().map(a => a.id);
+      const effectiveTeamIds = Array.isArray(teamIds) && teamIds.length
+        ? teamIds.filter(id => availableIds.includes(id))
+        : availableIds;
+      if (!effectiveTeamIds.length) {
+        throw new Error('没有可用的本地执行 Agent，请先在设置中启用至少一个 Agent');
+      }
+      await ensureComposerModelPersisted();
+      const targetRoot = projectRoot || projectInfo?.rootPath || null;
+      const draft = {
+        id: crypto.randomUUID(),
+        body: trimmed,
+        mentions: Array.isArray(mentions) ? mentions : [],
+        messages: [],
+        projectRoot: targetRoot,
+        ...(typeof autopilotMode === 'boolean' ? { autopilotMode } : {}),
+        created: new Date().toISOString(),
+        orderTs: Date.now(),
+        isReplying: true,
+      };
+      drafts.unshift(draft);
+      hydratedConversations.add(draft.id);
+      persistDrafts();
+      replyingConversations.add(draft.id);
+      replyingStartedAt.set(draft.id, Date.now());
+      scheduleSidebarRender();
+      scheduleTaskBoardSidebarBadgeSync();
+      try {
+        const res = await window.desktop.allocate(
+          trimmed,
+          effectiveTeamIds,
+          crypto.randomUUID(),
+          draft.id,
+          Array.isArray(mentions) ? mentions : [],
+          'auto',
+          { ...(typeof autopilotMode === 'boolean' ? { autopilotMode } : {}) },
+        );
+        if (res?.mode === 'direct') {
+          draft.messages = res.messages || draft.messages || [];
+          seedKnownMessageKeys(draft);
+        } else {
+          const plan = Array.isArray(res) ? res : (res?.tasks || []);
+          draft.plan = plan;
+          draft.runId = res?.runId || plan[0]?.runId || null;
+          if (Array.isArray(res?.messages)) {
+            draft.messages = res.messages;
+            seedKnownMessageKeys(draft);
+          }
+        }
+        persistDrafts();
+        scheduleSidebarRender();
+        scheduleTaskBoardSidebarBadgeSync();
+        return {
+          ok: true,
+          conversationId: draft.id,
+          runId: draft.runId || null,
+          mode: res?.mode || 'orchestrate',
+        };
+      } catch (err) {
+        draft.error = cleanIpcError(err);
+        persistDrafts();
+        throw err;
+      } finally {
+        replyingConversations.delete(draft.id);
+        replyingStartedAt.delete(draft.id);
+        draft.isReplying = false;
+        scheduleSidebarRender();
+        scheduleTaskBoardSidebarBadgeSync();
+      }
+    },
+    resolveApproval: async ({ approvalId, decision, actionDigest } = {}) => {
+      requireCap('approvals:resolve');
+      return window.desktop.resolveApproval(approvalId, decision, actionDigest);
+    },
+    acceptDelivery: async ({ deliveryId, comment = '' } = {}) => {
+      requireCap('approvals:resolve');
+      return window.desktop.acceptDelivery({ deliveryId, comment });
+    },
+    requestDeliveryChanges: async ({ deliveryId, feedback, autoDispatch = true } = {}) => {
+      requireCap('approvals:resolve');
+      return window.desktop.requestDeliveryChanges({ deliveryId, feedback, autoDispatch });
+    },
+    pauseWorkflow: async workId => {
+      requireCap('workflows:control');
+      return window.desktop.pauseWorkflow(workId);
+    },
+    resumeWorkflow: async workId => {
+      requireCap('workflows:control');
+      return window.desktop.resumeWorkflow(workId);
+    },
+    retryWorkflowVerification: async workId => {
+      requireCap('workflows:control');
+      return window.desktop.retryWorkflowVerification(workId);
+    },
+    addWorkflowGuidance: async ({ workId, content, targetRole } = {}) => {
+      requireCap('workflows:control');
+      return window.desktop.addWorkflowGuidance({ workId, content, targetRole });
+    },
+    stopWorkflow: async (workId, reason) => {
+      requireCap('workflows:control');
+      return window.desktop.stopWorkflow(workId, reason);
+    },
+    navigateToConversation: async conversationId => {
+      if (!conversationId) return false;
+      const targetDraft = await resolveDraftByConversationId(conversationId);
+      if (!targetDraft) return false;
+      pendingApprovalFocus = null;
+      pendingDeliveryFocus = null;
+      switchView('workspace');
+      await openDraft(targetDraft);
+      return true;
     },
     navigateToTask: async ({ conversationId, runId = null, taskId } = {}) => {
       if (!conversationId || !taskId) return false;
@@ -2180,6 +2411,154 @@ async function activatePluginView(viewKey) {
   }
 }
 
+let boardBadgeTimer = null;
+let boardBadgeInFlight = false;
+let boardBadgePending = false;
+let lastBoardBadgeState = { attentionCount: 0, runningCount: 0 };
+
+function createPluginViewIconSvg(iconName) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('class', 'ico');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('aria-hidden', 'true');
+  const add = (tag, attrs) => {
+    const node = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    svg.append(node);
+  };
+  if (iconName === 'board' || iconName === '▦') {
+    add('rect', { x: '1.8', y: '2.5', width: '12.4', height: '11', rx: '2' });
+    add('path', { d: 'M5.9 2.5v11M10.1 2.5v11M3.2 5.5h1.4M3.2 7.9h1.4M7.3 5.5h1.4M11.4 5.5h1.4' });
+  } else {
+    add('rect', { x: '2', y: '2', width: '5', height: '5', rx: '1.2' });
+    add('rect', { x: '9', y: '2', width: '5', height: '5', rx: '1.2' });
+    add('rect', { x: '2', y: '9', width: '5', height: '5', rx: '1.2' });
+    add('rect', { x: '9', y: '9', width: '5', height: '5', rx: '1.2' });
+  }
+  return svg;
+}
+
+function summarizeBoardCountsForBadge(snapshot) {
+  let attentionCount = 0;
+  let runningCount = 0;
+  const consolidatedWorkIds = new Set();
+  const seenWorkIds = new Set();
+  for (const work of snapshot?.works || []) {
+    if (!work?.workId || seenWorkIds.has(work.workId)) continue;
+    seenWorkIds.add(work.workId);
+    const isConsolidated = (work.roundCount || 1) > 1
+      || work.hasDelivery
+      || (work.rounds?.length || 0) > 1
+      || work.workflowSession?.mode === 'duo'
+      || work.workflowSession?.mode === 'agy_codex_accept';
+    if (!isConsolidated) continue;
+    consolidatedWorkIds.add(work.workId);
+    const rounds = Array.isArray(work.rounds) ? work.rounds : [];
+    const latestRound = rounds[rounds.length - 1] || null;
+    const roundTasks = latestRound?.tasks || [];
+    const currentDelivery = work.currentRoundDelivery || latestRound?.delivery || null;
+    const wf = work.workflowSession || null;
+    if (wf && (wf.mode === 'duo' || wf.mode === 'agy_codex_accept')) {
+      if (wf.phase === 'completed' || wf.phase === 'stopped' || currentDelivery?.acceptanceStatus === 'accepted') continue;
+      if (
+        work.pendingApproval
+        || roundTasks.some(t => t.state === 'WAITING_APPROVAL')
+        || ['waiting_user_input', 'waiting_user_confirmation', 'blocked', 'aborted'].includes(wf.phase)
+        || wf.paused
+      ) {
+        attentionCount += 1;
+      } else {
+        runningCount += 1;
+      }
+      continue;
+    }
+    const hasPendingApproval = Boolean(work.pendingApproval) || roundTasks.some(t => t.state === 'WAITING_APPROVAL');
+    const hasFailed = roundTasks.some(t => t.state === 'FAILED' || t.state === 'INTERRUPTED');
+    if (hasPendingApproval || hasFailed) {
+      attentionCount += 1;
+      continue;
+    }
+    const hasActiveTests = (work.activeTests?.length || 0) > 0;
+    const hasRunning = roundTasks.some(t => ['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED'].includes(t.state));
+    const hasPending = roundTasks.some(t => ['CREATED', 'READY', 'BLOCKED'].includes(t.state));
+    const hasDone = roundTasks.some(t => t.state === 'SUCCEEDED');
+    if (hasActiveTests || hasRunning || (hasPending && hasDone)) {
+      runningCount += 1;
+      continue;
+    }
+    if (hasPending && !hasDone) continue;
+    const acc = currentDelivery?.acceptanceStatus;
+    if (acc === 'pending' || acc === 'changes_requested') {
+      attentionCount += 1;
+    }
+  }
+  const seenTaskIds = new Set();
+  for (const task of snapshot?.tasks || []) {
+    if (!task?.taskId || seenTaskIds.has(task.taskId)) continue;
+    seenTaskIds.add(task.taskId);
+    if (task.workId && consolidatedWorkIds.has(task.workId)) continue;
+    const st = task.state || 'CREATED';
+    if (task.pendingApproval || st === 'WAITING_APPROVAL' || st === 'FAILED' || st === 'INTERRUPTED') {
+      attentionCount += 1;
+    } else if (['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED'].includes(st) || ((task.activeTests?.length || 0) > 0 && st !== 'CANCELLED')) {
+      runningCount += 1;
+    }
+  }
+  return { attentionCount, runningCount };
+}
+
+function applyTaskBoardSidebarBadge(state = lastBoardBadgeState) {
+  lastBoardBadgeState = state;
+  const btn = el('sidebar-plugin-views')?.querySelector('.plugin-view-btn[data-plugin-id="task-board"]');
+  const badge = btn?.querySelector('[data-board-badge="true"]');
+  if (!btn || !badge) return;
+  const { attentionCount, runningCount } = state;
+  if (attentionCount > 0) {
+    badge.textContent = attentionCount > 99 ? '99+' : String(attentionCount);
+    badge.className = 'plugin-view-badge is-attention';
+    btn.title = `任务看板：${attentionCount} 项等我处理${runningCount > 0 ? ` · ${runningCount} 项执行中` : ''}`;
+  } else if (runningCount > 0) {
+    badge.textContent = runningCount > 99 ? '99+' : String(runningCount);
+    badge.className = 'plugin-view-badge is-running';
+    btn.title = `任务看板：${runningCount} 项执行中`;
+  } else {
+    badge.textContent = '';
+    badge.className = 'plugin-view-badge hidden';
+    btn.title = btn.dataset.baseTitle || '任务看板';
+  }
+}
+
+async function syncTaskBoardSidebarBadge() {
+  if (typeof window.desktop.getTaskSnapshot !== 'function') return;
+  const hasBoardBtn = Boolean(el('sidebar-plugin-views')?.querySelector('.plugin-view-btn[data-plugin-id="task-board"]'));
+  if (!hasBoardBtn) return;
+  if (boardBadgeInFlight) {
+    boardBadgePending = true;
+    return;
+  }
+  boardBadgeInFlight = true;
+  try {
+    const snap = await window.desktop.getTaskSnapshot({ scope: 'project' });
+    applyTaskBoardSidebarBadge(summarizeBoardCountsForBadge(snap));
+  } catch {
+  } finally {
+    boardBadgeInFlight = false;
+    if (boardBadgePending) {
+      boardBadgePending = false;
+      scheduleTaskBoardSidebarBadgeSync();
+    }
+  }
+}
+
+function scheduleTaskBoardSidebarBadgeSync() {
+  if (boardBadgeTimer) return;
+  boardBadgeTimer = setTimeout(() => {
+    boardBadgeTimer = null;
+    void syncTaskBoardSidebarBadge();
+  }, 250);
+}
+
 function renderSidebarPluginViews() {
   const wrap = el('sidebar-plugin-views');
   if (!wrap) return;
@@ -2198,18 +2577,33 @@ function renderSidebarPluginViews() {
     btn.dataset.view = viewTarget;
     btn.dataset.pluginId = v.pluginId;
     btn.dataset.viewId = v.viewId;
+    btn.dataset.baseTitle = v.description || v.title;
     btn.title = v.description || v.title;
 
-    const icon = document.createElement('span');
-    icon.setAttribute('aria-hidden', 'true');
-    icon.textContent = v.icon || '⊞';
+    const iconEl = v.pluginId === 'task-board' || v.icon === 'board' || v.icon === '▦'
+      ? createPluginViewIconSvg(v.icon || 'board')
+      : (() => {
+          const span = document.createElement('span');
+          span.setAttribute('aria-hidden', 'true');
+          span.textContent = v.icon || '⊞';
+          return span;
+        })();
     const label = document.createElement('span');
+    label.className = 'nav-label';
     label.textContent = v.title;
-    btn.append(icon, label);
+    btn.append(iconEl, label);
+    if (v.pluginId === 'task-board') {
+      const badge = document.createElement('span');
+      badge.className = 'plugin-view-badge hidden';
+      badge.dataset.boardBadge = 'true';
+      btn.append(badge);
+    }
     btn.onclick = () => switchView(currentView === viewTarget ? 'workspace' : viewTarget);
     return btn;
   }));
   wrap.classList.remove('hidden');
+  applyTaskBoardSidebarBadge();
+  scheduleTaskBoardSidebarBadgeSync();
 }
 
 function refreshOpenSlashPopover() {
@@ -6192,6 +6586,7 @@ async function sendMessageFromCanvas({ conversationId, text, forkFromMessageId =
     fileReferences: [],
     runtimeMode: getEffectiveRuntimeMode(targetDraft),
     interactionMode: getEffectiveInteractionMode(targetDraft),
+    autopilotMode: getEffectiveAutopilotMode(targetDraft),
   };
 
   if (isDuoModeValue(executionMode)) {
@@ -10311,6 +10706,7 @@ async function submitComposerPrimaryAction() {
     fileReferences,
     runtimeMode: getEffectiveRuntimeMode(draft),
     interactionMode: getEffectiveInteractionMode(draft),
+    autopilotMode: getEffectiveAutopilotMode(draft),
   };
 
   if (isDuoModeValue(executionMode)) {
@@ -10698,6 +11094,7 @@ function toPersistableDraftSnapshot(d) {
   if (Array.isArray(d.attachedSkills) && d.attachedSkills.length) snap.attachedSkills = d.attachedSkills;
   if (d.runtimeMode !== undefined) snap.runtimeMode = d.runtimeMode;
   if (d.interactionMode !== undefined) snap.interactionMode = d.interactionMode;
+  if (typeof d.autopilotMode === 'boolean') snap.autopilotMode = d.autopilotMode;
   if (d.parentConversationId !== undefined) snap.parentConversationId = d.parentConversationId;
   if (d.forkFromMessageId !== undefined) snap.forkFromMessageId = d.forkFromMessageId;
   if (d.forkedFrom !== undefined) snap.forkedFrom = d.forkedFrom;
@@ -13383,6 +13780,7 @@ function applyHistoryRecords(records = []) {
     if (record.runStatus) draft.runStatus = record.runStatus;
     if (record.runtimeMode !== undefined) draft.runtimeMode = record.runtimeMode;
     if (record.interactionMode !== undefined) draft.interactionMode = record.interactionMode;
+    if (record.autopilotMode !== undefined) draft.autopilotMode = record.autopilotMode;
     if (Array.isArray(record.approvals)) draft.approvals = record.approvals;
     if (Array.isArray(record.messages)) draft.messages = record.messages;
     if (Array.isArray(record.plan)) draft.plan = record.plan;
@@ -13466,6 +13864,7 @@ async function refreshActiveRun() {
       if (detail.workflowSession !== undefined) draft.workflowSession = detail.workflowSession;
       if (detail.runtimeMode !== undefined) draft.runtimeMode = detail.runtimeMode;
       if (detail.interactionMode !== undefined) draft.interactionMode = detail.interactionMode;
+      if (detail.autopilotMode !== undefined) draft.autopilotMode = detail.autopilotMode;
       if (detail.delivery !== undefined) draft.delivery = detail.delivery;
       if (detail.workId !== undefined) draft.workId = detail.workId;
       if (detail.workflowMode !== undefined) draft.workflowMode = detail.workflowMode;
@@ -13622,6 +14021,21 @@ function scheduleRunSyncBatch() {
 window.desktop.onRuntimeEvent(evt => {
   if (!evt || typeof evt !== 'object') return;
   notifyPluginViewSubscribers(evt);
+  if (
+    evt.type === 'task.created'
+    || evt.type === 'task.updated'
+    || evt.type === 'approval.requested'
+    || evt.type === 'approval.resolved'
+    || evt.type === 'delivery.updated'
+    || evt.type === 'workflow.updated'
+    || evt.type === 'handoff.updated'
+    || evt.type === 'test.started'
+    || evt.type === 'test.finished'
+    || evt.type === 'run.updated'
+    || evt.type === 'conversation.deleted'
+  ) {
+    scheduleTaskBoardSidebarBadgeSync();
+  }
 
   if (evt.type === 'queue.updated' && evt.conversationId) {
     const targetDraft = drafts.find(d => d.id === evt.conversationId);
@@ -13862,6 +14276,7 @@ window.desktop.onRuntimeEvent(evt => {
       pendingHistorySync = true;
     }
     scheduleRunSyncBatch();
+    scheduleTaskBoardSidebarBadgeSync();
     if (activeRunId && evt.runId === activeRunId && (evt.type === 'task.updated' || evt.type === 'artifact.created')) {
       void refreshProjectChanges();
     }
@@ -14320,6 +14735,12 @@ function renderSettingsPanel() {
   if (el('set-default-interaction-mode')) {
     el('set-default-interaction-mode').value = normalizeInteractionModeValue(appSettings.defaultInteractionMode);
   }
+  if (el('set-autopilot-mode')) {
+    el('set-autopilot-mode').checked = Boolean(appSettings.autopilotMode);
+  }
+  if (el('set-auto-accept-delivery')) {
+    el('set-auto-accept-delivery').checked = Boolean(appSettings.autoAcceptDelivery);
+  }
   syncComposerModeControls();
   el('set-wt-mode').value = appSettings.worktreeRootMode;
   el('set-wt-dir-desc').textContent = appSettings.worktreeRootMode === 'custom' && appSettings.customWorktreeDir
@@ -14494,9 +14915,12 @@ async function updateAppSettings(patch) {
     applyAppearance(appSettings);
     renderSettingsPanel();
     displayDrafts();
+    notifyPluginViewSubscribers({ type: 'host.context_changed', context: getCurrentPluginHostContext() });
     showSettingsToast('✓ 已保存');
+    return appSettings;
   } catch {
     showSettingsToast('保存失败');
+    return appSettings;
   }
 }
 
@@ -14563,6 +14987,12 @@ if (el('set-default-runtime-mode')) {
 }
 if (el('set-default-interaction-mode')) {
   el('set-default-interaction-mode').onchange = e => void updateAppSettings({ defaultInteractionMode: e.target.value });
+}
+if (el('set-autopilot-mode')) {
+  el('set-autopilot-mode').onchange = e => void updateAppSettings({ autopilotMode: e.target.checked });
+}
+if (el('set-auto-accept-delivery')) {
+  el('set-auto-accept-delivery').onchange = e => void updateAppSettings({ autoAcceptDelivery: e.target.checked });
 }
 el('set-wt-mode').onchange = e => void updateAppSettings({ worktreeRootMode: e.target.value });
 el('set-pick-wt').onclick = async () => {
@@ -15985,4 +16415,5 @@ window.desktop.history().then(records => {
   const cur = currentDraft();
   if (cur?.id) void refreshQueueState(cur.id);
   notifyPluginViewSubscribers({ type: 'host.context_changed', context: getCurrentPluginHostContext() });
+  scheduleTaskBoardSidebarBadgeSync();
 }).catch(() => {});

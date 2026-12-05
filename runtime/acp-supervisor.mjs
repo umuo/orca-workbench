@@ -1183,10 +1183,14 @@ export async function superviseRunWithAcp({
   validateAdditionalTasks,
   maxTurns = 6,
   timeoutMs = 120000,
+  autopilotMode = undefined,
   onRegisterLive = null,
 }) {
   let turns = 0;
   let lastSummary = '';
+  const resolvedAutopilot = typeof autopilotMode === 'boolean'
+    ? autopilotMode
+    : Boolean(orchestrator.isAutopilotForRun?.(store.getRun(runId)));
 
   while (turns < maxTurns) {
     turns++;
@@ -1217,7 +1221,9 @@ export async function superviseRunWithAcp({
       '2) {"action":"run_workspace_tests","command":"可选","taskId":"可选","reply":"简短进展说明"}',
       '3) {"action":"add_tasks","tasks":[...],"reply":"说明为何追加修复/后续任务"}',
       '4) {"action":"request_review","objective":"可选","acceptance":"可选","reply":"说明发起独立审查"}',
-      '5) {"action":"request_merge","targetBranch":"可选","reply":"说明生成合并审批单"}',
+      resolvedAutopilot
+        ? '5) {"action":"request_merge","targetBranch":"可选","reply":"【无人值守】测试与审查通过后自动执行本地合并并验收（不会 git push）"}'
+        : '5) {"action":"request_merge","targetBranch":"可选","reply":"说明生成合并审批单"}',
       '6) {"action":"finish","reply":"全部完成、等待审批或需人工介入时的简洁中文结论"}',
     ].join('\n');
 
@@ -1274,7 +1280,7 @@ export async function superviseRunWithAcp({
       }
     } else if (action === 'request_merge') {
       tookAction = true;
-      await orchestrator.requestMerge(runId, { targetBranch: decision.targetBranch });
+      await orchestrator.requestMerge(runId, { targetBranch: decision.targetBranch, autopilotMode: resolvedAutopilot });
     }
 
     const summaryText = String(decision?.reply || '').trim();
@@ -1305,5 +1311,8 @@ export async function superviseRunWithAcp({
   ) {
     store.setRunStatus(runId, 'COMPLETED');
   }
+  try {
+    orchestrator.maybeAutoAcceptDelivery?.(runId, { autopilotMode: resolvedAutopilot });
+  } catch {}
   return { run: store.getRun(runId), turns, summary: lastSummary };
 }

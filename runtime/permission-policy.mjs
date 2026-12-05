@@ -38,6 +38,12 @@ export function normalizeInteractionMode(value, fallback = DEFAULT_INTERACTION_M
   return INTERACTION_MODES.includes(trimmed) ? trimmed : fallback;
 }
 
+export function resolveAutopilotEnabled({ explicit, conversationModes, policy } = {}) {
+  if (typeof explicit === 'boolean') return explicit;
+  if (typeof conversationModes?.autopilotMode === 'boolean') return conversationModes.autopilotMode;
+  return Boolean(policy?.autopilotMode);
+}
+
 export function normalizeApprovalDecision(decision) {
   if (decision === 'accept' || decision === 'approved') {
     return { storedDecision: 'approved', rawDecision: 'accept', grantSession: false };
@@ -405,6 +411,15 @@ export function evaluatePermissionRequest(
           hardRedline: false,
           isSessionGranted: false,
           reason: '主导者模式：只读检查与测试命令自动放行',
+          ...info,
+        };
+      }
+      if (normRuntime === 'full-access' || (normRuntime === 'auto' && cmdText && !isHighRiskCommand(cmdText))) {
+        return {
+          disposition: 'allow',
+          hardRedline: false,
+          isSessionGranted: false,
+          reason: '主导者自动放行：只读检查与验证命令',
           ...info,
         };
       }

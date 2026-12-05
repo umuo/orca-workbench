@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { TaskStore } from '../runtime/task-store.mjs';
+import { Orchestrator } from '../runtime/orchestrator.mjs';
 import { sanitizeAppSettings } from '../runtime/app-settings.mjs';
 import { evaluatePermissionRequest } from '../runtime/permission-policy.mjs';
 import {
@@ -641,4 +642,60 @@ test('Role-level model selection forwards distinct models to Lead and Builder AC
   assert.ok(afterResumeConfigs.length >= 2);
   assert.equal(afterResumeConfigs.at(-1).value, 'fixture-lead-pro');
   runner.stop(started.workId, 'done');
+});
+
+test('Duo workflow with autopilotMode=true auto-approves routine checks, merges locally into main, and auto-accepts delivery', { timeout: 60000 }, async t => {
+  const root = mkdtempSync(path.join(tmpdir(), 'duo-autopilot-'));
+  const repoDir = path.join(root, 'repo');
+  const wtBase = path.join(root, 'wt');
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+
+  await execFileAsync('mkdir', ['-p', repoDir]);
+  await initTempGitRepo(repoDir);
+  const store = new TaskStore(path.join(root, 'store.sqlite'));
+  t.after(() => store.db.close());
+
+  const leadAgent = makeFixtureAgent({
+    id: 'auto-lead',
+    name: 'AutoLead',
+    role: 'lead',
+    scenario: 'one_round_accept',
+    permCommand: 'npm run lint',
+  });
+  const builderAgent = makeFixtureAgent({
+    id: 'auto-builder',
+    name: 'AutoBuilder',
+    role: 'builder',
+    scenario: 'one_round_accept',
+    permCommand: 'python3 -V',
+  });
+
+  const orch = new Orchestrator(store, {
+    getAgents: async () => [leadAgent, builderAgent],
+    worktreeBaseDir: wtBase,
+  });
+  t.after(() => orch.duoWorkflow.shutdownAll());
+
+  let sawManualPermissionPrompt = false;
+  const session = await orch.startDuoWorkflow({
+    goal: '无人值守双 Agent 自动交付到主分支',
+    projectRoot: repoDir,
+    conversationId: 'conv-duo-auto',
+    leadAgentId: 'auto-lead',
+    builderAgentId: 'auto-builder',
+    autopilotMode: true,
+    agents: [leadAgent, builderAgent],
+    onEvent: evt => {
+      if (evt?.kind === 'permission' && evt.status === 'pending') {
+        sawManualPermissionPrompt = true;
+      }
+    },
+  });
+
+  assert.equal(sawManualPermissionPrompt, false);
+  assert.equal(session.phase, 'completed');
+  const run = store.getRun(session.currentRunId);
+  assert.equal(run.status, 'COMPLETED');
+  assert.equal(run.delivery?.acceptanceStatus, 'accepted');
+  assert.ok(readFileSync(path.join(repoDir, 'duo-output.txt'), 'utf8').includes('builder turn=1'));
 });

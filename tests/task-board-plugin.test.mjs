@@ -12,6 +12,10 @@ import {
   classifyTaskCard,
   classifyWorkCard,
   buildBoardViewModel,
+  applyLiveToolEventToSnapshot,
+  parseSqliteUtc,
+  formatDurationMs,
+  formatRelativeTime,
 } from '../plugins/task-board/board-model.mjs';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
@@ -438,4 +442,210 @@ test('board-model drops duplicate 执行中 badge/generic actions and attaches c
   assert.equal(wfMerge.column, 'attention');
   assert.equal(wfMerge.primaryActionLabel, '审批合并');
   assert.equal(wfMerge.openHandoff, false);
+});
+
+
+test('TaskStore.getTaskSnapshot(scope=all) batches across projects and enriches dependsOn, branch, usage, and pendingApproval.actionDigest', async () => {
+  const workDir = await mkdtemp(path.join(tmpdir(), 'sa-tb-all-'));
+  const alphaDir = path.join(workDir, 'alpha-repo');
+  const betaDir = path.join(workDir, 'beta-repo');
+  await mkdir(alphaDir, { recursive: true });
+  await mkdir(betaDir, { recursive: true });
+  const store = new TaskStore(':memory:');
+
+  try {
+    const convA = randomUUID();
+    const reqA = randomUUID();
+    store.reserve(reqA, convA, 'Alpha 多步开发', ['codex']);
+    const [tSchema, tApi] = store.record(
+      'Alpha 多步开发',
+      [
+        { id: 'schema', agentId: 'codex', agent: 'Codex', roleName: '架构师', kind: 'plan', mode: 'read-only', objective: '定义 Schema', acceptance: 'ok', dependsOn: [] },
+        { id: 'api', agentId: 'codex', agent: 'Codex', roleName: '后端', kind: 'execute', mode: 'workspace-write', objective: '实现接口', acceptance: 'tests pass', dependsOn: ['schema'], state: 'BLOCKED' },
+      ],
+      reqA,
+      { conversation: convA, projectRoot: alphaDir },
+    );
+    store.recordWorkspace({ runId: tApi.runId, taskId: tApi.taskId, projectRoot: alphaDir, rootPath: alphaDir, branch: 'feat/alpha-api', status: 'COMPLETED' });
+    store.recordUsage({ runId: tApi.runId, taskId: tApi.taskId, agentId: 'codex', inputTokens: 120, outputTokens: 80, totalTokens: 200, costUsd: 0.012 });
+    store.createApproval({
+      runId: tApi.runId,
+      taskId: tApi.taskId,
+      kind: 'git_merge',
+      title: '批准合并 Alpha',
+      description: '合并 feat/alpha-api 到 main',
+      payload: { targetBranch: 'main', branch: 'feat/alpha-api' },
+    });
+
+    const convB = randomUUID();
+    const reqB = randomUUID();
+    store.reserve(reqB, convB, 'Beta 独立修复', ['claude']);
+    const [tBeta] = store.record(
+      'Beta 独立修复',
+      [
+        { id: 'fix', agentId: 'claude', agent: 'Claude', kind: 'repair', mode: 'workspace-write', objective: '修复 Beta Bug', acceptance: 'pass', dependsOn: [] },
+      ],
+      reqB,
+      { conversation: convB, projectRoot: betaDir },
+    );
+    store.ensureDeliveryForRun(tBeta.runId, { title: 'Beta 交付' });
+
+    const allSnap = store.getTaskSnapshot({ scope: 'all' });
+    assert.equal(allSnap.tasks.length, 3);
+
+    const apiSnap = allSnap.tasks.find(t => t.taskId === tApi.taskId);
+    assert.equal(apiSnap.projectName, 'alpha-repo');
+    assert.equal(apiSnap.branch, 'feat/alpha-api');
+    assert.deepEqual(apiSnap.dependsOn, ['schema']);
+    assert.ok(apiSnap.created);
+    assert.ok(apiSnap.pendingApproval?.actionDigest, 'pendingApproval must include actionDigest for in-place resolution');
+
+    const alphaWork = allSnap.works.find(w => w.workId === tApi.runId);
+    assert.equal(alphaWork.projectName, 'alpha-repo');
+    assert.equal(alphaWork.usage?.totalTokens, 200);
+    assert.ok(Math.abs((alphaWork.usage?.costUsd || 0) - 0.012) < 1e-6);
+
+    const betaWork = allSnap.works.find(w => w.workId === tBeta.runId);
+    assert.equal(betaWork.projectName, 'beta-repo');
+
+    const modelAll = buildBoardViewModel(allSnap, { scope: 'all' });
+    const apiCard = modelAll.flatCards.find(c => c.taskId === tApi.taskId);
+    assert.equal(apiCard.projectName, 'alpha-repo');
+
+    const reg = new PluginRegistry({
+      storageFile: path.join(workDir, 'plugins.json'),
+      hostVersion: '0.1.0',
+      bundledPluginsDir,
+      includeHomePlugins: false,
+      store,
+    });
+    const scan = await reg.scan(alphaDir);
+    const tb = scan.plugins.find(p => p.id === 'task-board');
+    assert.ok(tb.capabilities.includes('tasks:control'));
+    assert.ok(tb.capabilities.includes('approvals:resolve'));
+    assert.ok(tb.capabilities.includes('workflows:control'));
+    assert.ok(tb.capabilityLabels.includes('调度、取消与重试任务'));
+    assert.equal(tb.workspaceViews[0]?.icon, 'board');
+  } finally {
+    store.db.close();
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('board-model resolves BLOCKED dependencies, computes Work progress/evidence, applies live tool events, filters/sorts, and formats time helpers', () => {
+  const nowMs = Date.parse('2026-12-05T12:00:00Z');
+  assert.equal(parseSqliteUtc('2026-12-05 12:00:00'), nowMs);
+  assert.equal(formatDurationMs(75000), '01:15');
+  assert.equal(formatDurationMs(3900000), '1h 05m');
+  assert.equal(formatRelativeTime(nowMs - 120000, nowMs), '2分钟前');
+
+  const snapshot = {
+    conversations: [{ id: 'c1', title: '订单系统改造' }, { id: 'c2', title: '网关修复' }],
+    works: [
+      {
+        workId: 'w-multi',
+        latestRunId: 'r-multi',
+        conversationId: 'c1',
+        conversationTitle: '订单系统改造',
+        projectName: 'alpha-repo',
+        goal: '订单并发锁改造',
+        roundCount: 2,
+        latestRoundNo: 2,
+        hasDelivery: true,
+        currentRoundDelivery: {
+          id: 'del-2',
+          roundNo: 2,
+          acceptanceStatus: 'pending',
+          hasDiff: true,
+          hasTest: true,
+          testOk: true,
+          hasReview: true,
+        },
+        rounds: [
+          {
+            roundNo: 2,
+            runId: 'r-multi',
+            status: 'ACTIVE',
+            handoff: { verdict: 'passed', failingCases: [] },
+            tasks: [
+              { taskId: 'wt1', runId: 'r-multi', kind: 'execute', state: 'SUCCEEDED', agentId: 'codex', agent: 'Codex' },
+              { taskId: 'wt2', runId: 'r-multi', kind: 'execute', state: 'RUNNING', agentId: 'codex', agent: 'Codex', latestTool: 'rg' },
+              { taskId: 'wt3', runId: 'r-multi', kind: 'review', state: 'READY', agentId: 'claude', agent: 'Claude' },
+            ],
+            delivery: { id: 'del-2', acceptanceStatus: 'pending', hasDiff: true, hasTest: true, testOk: true, hasReview: true },
+          },
+        ],
+      },
+      {
+        workId: 'w-accept',
+        latestRunId: 'r-accept',
+        conversationId: 'c1',
+        conversationTitle: '订单系统改造',
+        goal: '待验收交付卡',
+        roundCount: 1,
+        latestRoundNo: 1,
+        hasDelivery: true,
+        currentRoundDelivery: { id: 'del-acc', roundNo: 1, acceptanceStatus: 'pending', hasDiff: true },
+        rounds: [
+          {
+            roundNo: 1,
+            runId: 'r-accept',
+            status: 'COMPLETED',
+            tasks: [{ taskId: 'wa1', runId: 'r-accept', kind: 'execute', state: 'SUCCEEDED', agentId: 'codex', agent: 'Codex' }],
+            delivery: { id: 'del-acc', acceptanceStatus: 'pending', hasDiff: true },
+          },
+        ],
+      },
+    ],
+    tasks: [
+      { taskId: 't-schema', runId: 'r1', planKey: 'schema', conversationId: 'c2', conversationTitle: '网关修复', agentId: 'codex', agent: 'Codex', state: 'RUNNING', objective: '建立表结构' },
+      { taskId: 't-api', runId: 'r1', planKey: 'api', conversationId: 'c2', conversationTitle: '网关修复', agentId: 'claude', agent: 'Claude', state: 'BLOCKED', dependsOn: ['schema', 'missing_step'], objective: '编写接口' },
+      { taskId: 't-fail', runId: 'r1', planKey: 'lint', conversationId: 'c2', conversationTitle: '网关修复', agentId: 'claude', agent: 'Claude', state: 'FAILED', objective: '代码检查', updated: '2026-12-05T11:55:00Z' },
+      { taskId: 't-ap', runId: 'r2', planKey: 'mrg', conversationId: 'c1', conversationTitle: '订单系统改造', agentId: 'codex', agent: 'Codex', kind: 'merge', state: 'WAITING_APPROVAL', objective: '合并网关修复', pendingApproval: { id: 'ap-x', kind: 'git_merge', actionDigest: 'abc', targetBranch: 'main', branch: 'fix/gw', created: '2026-12-05T11:58:00Z' } },
+      { taskId: 't-done-old', runId: 'r0', planKey: 'd1', conversationId: 'c2', conversationTitle: '网关修复', agentId: 'codex', agent: 'Codex', state: 'SUCCEEDED', objective: '早期已完成', endedAt: '2026-12-04T09:00:00Z' },
+      { taskId: 't-done-new', runId: 'r0', planKey: 'd2', conversationId: 'c2', conversationTitle: '网关修复', agentId: 'codex', agent: 'Codex', state: 'SUCCEEDED', objective: '今日已完成', endedAt: '2026-12-05T11:30:00Z' },
+    ],
+  };
+
+  // Live tool event propagates to BOTH standalone tasks and work round tasks
+  const appliedWork = applyLiveToolEventToSnapshot(snapshot, { type: 'tool.started', taskId: 'wt2', payload: { toolName: 'npm test' } });
+  assert.equal(appliedWork, true);
+  assert.equal(snapshot.works[0].rounds[0].tasks[1].latestTool, 'npm test');
+  const appliedTask = applyLiveToolEventToSnapshot(snapshot, { type: 'tool.finished', taskId: 't-schema', payload: {} });
+  assert.equal(appliedTask, true);
+  assert.equal(snapshot.tasks[0].latestTool, null);
+  assert.equal(applyLiveToolEventToSnapshot(snapshot, { type: 'tool.started', taskId: 'no-such-task', payload: {} }), false);
+
+  const fullModel = buildBoardViewModel(snapshot, { scope: 'all', nowMs });
+  // Attention column sorts approval > failure > acceptance
+  assert.deepEqual(
+    fullModel.columns.attention.map(c => c.taskId),
+    ['t-ap', 't-fail', 'wa1'],
+  );
+  // Done column sorts newest first
+  assert.deepEqual(fullModel.columns.done.map(c => c.taskId), ['t-done-new', 't-done-old']);
+  assert.equal(fullModel.summary.todayDone, 1);
+
+  // Blocked task shows unresolved prerequisite planKeys
+  const apiCard = fullModel.columns.todo.find(c => c.taskId === 't-api');
+  assert.match(apiCard.actionText, /等待前置任务：#schema、#missing_step/);
+
+  // Work card carries subtaskProgress & evidenceSignals
+  const workCard = fullModel.flatCards.find(c => c.workId === 'w-multi');
+  assert.deepEqual(workCard.subtaskProgress, { total: 3, succeeded: 1, running: 1, failed: 0, pending: 1, pct: 33 });
+  assert.equal(workCard.evidenceSignals.testOk, true);
+  assert.equal(workCard.evidenceSignals.reviewVerdict, 'passed');
+
+  // Filtering: query, agentFilter, hideDone, columnFilter
+  const searched = buildBoardViewModel(snapshot, { scope: 'all', query: '并发锁', nowMs });
+  assert.equal(searched.totalCount, 8);
+  assert.equal(searched.filteredCount, 1);
+  assert.equal(searched.flatCards[0].workId, 'w-multi');
+
+  const noDone = buildBoardViewModel(snapshot, { scope: 'all', hideDone: true, nowMs });
+  assert.equal(noDone.columns.done.length, 0);
+  assert.equal(noDone.filteredCount, 6);
+
+  const claudeOnly = buildBoardViewModel(snapshot, { scope: 'all', agentFilter: 'claude', nowMs });
+  assert.equal(claudeOnly.filteredCount, 2);
 });

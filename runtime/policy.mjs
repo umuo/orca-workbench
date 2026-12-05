@@ -20,6 +20,9 @@ export const DEFAULT_POLICY = Object.freeze({
   approvalTtlMs: 30 * 60 * 1000,
   allowAutoPush: false,
   requireMergeApproval: true,
+  protectDirtyWorktree: true,
+  autopilotMode: false,
+  autoAcceptDelivery: false,
   ...DEFAULT_ACP_COMPLIANCE_POLICY,
 });
 

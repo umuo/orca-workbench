@@ -514,12 +514,17 @@ export async function superviseRun({
   agents = null,
   maxTurns = 6,
   timeoutMs = 120000,
+  autopilotMode = undefined,
   onRegisterLive = null,
 }) {
   if (!model) throw new Error('SUPERVISOR_MODEL_REQUIRED');
   const allAgents = agents ?? await listAgents();
   const team = allAgents.filter(a => a.canExecute && (!teamIds || teamIds.includes(a.id)));
   const roles = store.listRoles();
+  const initialRun = store.getRun(runId);
+  const resolvedAutopilot = typeof autopilotMode === 'boolean'
+    ? autopilotMode
+    : Boolean(orchestrator.isAutopilotForRun?.(initialRun));
 
   if (isAcpSupervisorModel(model)) {
     return superviseRunWithAcp({
@@ -534,6 +539,7 @@ export async function superviseRun({
       validateAdditionalTasks,
       maxTurns,
       timeoutMs,
+      autopilotMode: resolvedAutopilot,
       onRegisterLive,
     });
   }
@@ -624,7 +630,16 @@ export async function superviseRun({
       },
       request_merge: async ({ targetBranch }) => {
         tookAction = true;
-        const res = await orchestrator.requestMerge(runId, { targetBranch });
+        const res = await orchestrator.requestMerge(runId, { targetBranch, autopilotMode: resolvedAutopilot });
+        if (res.autoMerged) {
+          return {
+            waitingApproval: false,
+            autoMerged: true,
+            mergedCommit: res.mergedCommit,
+            targetBranch: res.targetBranch,
+            approvalId: res.approval.id,
+          };
+        }
         return { waitingApproval: true, approvalId: res.approval.id, title: res.approval.title };
       },
       get_task_result: async ({ taskId }) => {
@@ -699,7 +714,9 @@ export async function superviseRun({
           '1. 有 READY 任务时，调用 dispatch_parallel 执行并等待结果。\n' +
           '2. 执行任务完成后，如有本地代码目录可调用 run_workspace_tests 获取真实测试证据；若测试失败，分析报错并调用 add_tasks 创建精准修复任务。\n' +
           '3. 测试/产出就绪后调用 request_review 发起独立审查；若审查未通过，分析审查意见并调用 add_tasks 定向修复。\n' +
-          '4. 审查通过且存在可合并的 Git 分支时，调用 request_merge 生成合并审批单后停止等待用户批准。\n' +
+          (resolvedAutopilot
+            ? '4. 【无人值守模式已开启】测试与审查通过且存在可合并 Git 分支时，请调用 request_merge 完成本地自动合并并归档交付（系统保护未提交改动且永不 git push），切勿停下来等待人工点击。\n'
+            : '4. 审查通过且存在可合并的 Git 分支时，调用 request_merge 生成合并审批单后停止等待用户批准。\n') +
           '5. 若全部完成、等待审批或需要人工介入，不调用工具，直接用简洁中文汇报结论。',
       });
 
@@ -759,5 +776,8 @@ export async function superviseRun({
   ) {
     store.setRunStatus(runId, 'COMPLETED');
   }
+  try {
+    orchestrator.maybeAutoAcceptDelivery?.(runId, { autopilotMode: resolvedAutopilot });
+  } catch {}
   return { run: store.getRun(runId), turns, summary: lastSummary };
 }

@@ -11,6 +11,7 @@ import {
   DEFAULT_INTERACTION_MODE,
   SessionPermissionGrants,
   evaluatePermissionRequest,
+  resolveAutopilotEnabled,
   selectPermissionOptionId,
   normalizeApprovalDecision,
   isPathWithinRoots,
@@ -206,5 +207,30 @@ test('searchProjectFiles skips ignored directories and returns matching project 
     assert.equal(matched.files[0].path, 'src/components/WorkLog.js');
   } finally {
     rmSync(proj, { recursive: true, force: true });
+  }
+});
+
+test('resolveAutopilotEnabled precedence and Lead full-access rules preserve redlines', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'orca-lead-auto-'));
+  try {
+    assert.equal(resolveAutopilotEnabled({ explicit: true, conversationModes: { autopilotMode: false }, policy: { autopilotMode: false } }), true);
+    assert.equal(resolveAutopilotEnabled({ explicit: false, conversationModes: { autopilotMode: true }, policy: { autopilotMode: true } }), false);
+    assert.equal(resolveAutopilotEnabled({ explicit: undefined, conversationModes: { autopilotMode: true }, policy: { autopilotMode: false } }), true);
+    assert.equal(resolveAutopilotEnabled({ explicit: undefined, conversationModes: { autopilotMode: null }, policy: { autopilotMode: true } }), true);
+    assert.equal(resolveAutopilotEnabled({ explicit: undefined, conversationModes: { autopilotMode: null }, policy: { autopilotMode: false } }), false);
+
+    const customVerifyCmd = { kind: 'execute', title: 'npm run lint', command: 'npm run lint' };
+    const leadEdit = { kind: 'edit', title: 'Edit main.js', locations: [{ path: path.join(root, 'main.js') }] };
+    const gitPush = { kind: 'execute', title: 'git push', command: 'git push origin main' };
+
+    assert.equal(evaluatePermissionRequest(customVerifyCmd, { runtimeMode: 'approval-required', cwd: root, role: 'lead' }).disposition, 'ask');
+    assert.equal(evaluatePermissionRequest(customVerifyCmd, { runtimeMode: 'full-access', cwd: root, role: 'lead' }).disposition, 'allow');
+    assert.equal(evaluatePermissionRequest(customVerifyCmd, { runtimeMode: 'auto', cwd: root, role: 'lead' }).disposition, 'allow');
+    assert.equal(evaluatePermissionRequest(leadEdit, { runtimeMode: 'full-access', cwd: root, role: 'lead' }).disposition, 'deny');
+    const pushRes = evaluatePermissionRequest(gitPush, { runtimeMode: 'full-access', cwd: root, role: 'lead' });
+    assert.equal(pushRes.disposition, 'ask');
+    assert.equal(pushRes.hardRedline, true);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

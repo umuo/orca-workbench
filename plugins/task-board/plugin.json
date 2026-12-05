@@ -10,14 +10,17 @@
     "workspace:view",
     "conversation:read",
     "tasks:read",
+    "tasks:control",
     "approvals:read",
+    "approvals:resolve",
+    "workflows:control",
     "events:subscribe"
   ],
   "workspaceViews": [
     {
       "id": "board",
       "title": "任务看板",
-      "icon": "▦",
+      "icon": "board",
       "location": "sidebar",
       "description": "实时查看当前项目或当前会话的委派任务看板",
       "entry": "./view.mjs",

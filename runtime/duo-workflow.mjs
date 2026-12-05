@@ -289,6 +289,7 @@ export function buildLeadPrompt({
   userGuidance = [],
   degradedReset = false,
   handoffSummary = '',
+  autopilotMode = false,
 }) {
   const sections = [];
   sections.push(`你当前在「双 Agent 协作」模式中担任【主导者（Lead，${leadName || '主导者'}）】。`);
@@ -345,6 +346,10 @@ export function buildLeadPrompt({
 - "accept": 所有需求与验收标准已满足且 checks 全部为 pass，结束施工并提交用户确认；
 - "ask_user": 需求存在歧义或需要用户做架构/行为决策，暂停并向用户提问；
 - "abort": 遇到无法解决的环境或根本性阻塞，停止本轮协作。`);
+
+  if (autopilotMode) {
+    sections.push('【无人值守模式已开启】除非遇到不可逆的高危外部依赖/完全缺少核心上下文导致无法推进，请勿因为次要实现细节使用 "ask_user" 中断协作；请自主做合理工程决策并完成验证，或直接指派施工方修改直到达成目标。');
+  }
 
   return sections.join('\n\n');
 }
@@ -511,9 +516,24 @@ export function normalizeDuoWorkflowConfig(input = {}, { settings = null, agents
     noProgressLimit: clampInt(input.noProgressLimit, 1, 6, DEFAULT_DUO_NO_PROGRESS_LIMIT),
     acceptanceCriteria: String(input.acceptanceCriteria ?? preset?.acceptanceCriteria ?? '').trim(),
     testCommand: String(input.testCommand || '').trim(),
-    autoAcceptOnPass: Boolean(input.autoAcceptOnPass === true),
-    leadRuntimeMode: normalizeRuntimeMode(input.leadRuntimeMode, 'approval-required'),
-    builderRuntimeMode: normalizeRuntimeMode(input.builderRuntimeMode ?? input.runtimeMode, 'auto-accept-edits'),
+    autopilotMode: (() => {
+      if (typeof input.autopilotMode === 'boolean') return input.autopilotMode;
+      return Boolean(settings?.autopilotMode === true);
+    })(),
+    autoAcceptOnPass: (() => {
+      const auto = typeof input.autopilotMode === 'boolean' ? input.autopilotMode : Boolean(settings?.autopilotMode === true);
+      return Boolean(input.autoAcceptOnPass === true || auto || settings?.autoAcceptDelivery === true);
+    })(),
+    autoMergeOnPass: (() => {
+      const auto = typeof input.autopilotMode === 'boolean' ? input.autopilotMode : Boolean(settings?.autopilotMode === true);
+      return Boolean(input.autoMergeOnPass === true || auto || settings?.requireMergeApproval === false);
+    })(),
+    leadRuntimeMode: (typeof input.autopilotMode === 'boolean' ? input.autopilotMode : Boolean(settings?.autopilotMode === true))
+      ? 'full-access'
+      : normalizeRuntimeMode(input.leadRuntimeMode, 'approval-required'),
+    builderRuntimeMode: (typeof input.autopilotMode === 'boolean' ? input.autopilotMode : Boolean(settings?.autopilotMode === true))
+      ? 'full-access'
+      : normalizeRuntimeMode(input.builderRuntimeMode ?? input.runtimeMode, 'auto-accept-edits'),
     interactionMode: normalizeInteractionMode(input.interactionMode, 'default'),
   };
 }
@@ -759,6 +779,8 @@ export class DuoWorkflowRunner {
         acceptanceCriteria: session.acceptanceCriteria,
         testCommand: session.testCommand,
         presetId: session.presetId,
+        autopilotMode: options.autopilotMode ?? (session.autoAcceptOnPass ? true : undefined),
+        autoAcceptOnPass: options.autoAcceptOnPass ?? session.autoAcceptOnPass,
         leadRuntimeMode: options.leadRuntimeMode,
         builderRuntimeMode: options.builderRuntimeMode ?? options.runtimeMode,
       },
@@ -1085,6 +1107,7 @@ export class DuoWorkflowRunner {
           handoffSummary: leadEnsure.degradedReset
             ? summarizeSessionHandoff(session, allHandoffs, lastBuilderReport)
             : '',
+          autopilotMode: config.autopilotMode,
         });
 
         let leadTurn;
@@ -1228,14 +1251,75 @@ export class DuoWorkflowRunner {
             attemptCount: roundNo,
             verifiedAt: new Date().toISOString(),
           });
-          const updated = this.store.updateWorkflowSession(workId, {
-            phase: 'waiting_user_confirmation',
-            paused: false,
-            pauseReason: null,
-            pendingQuestion: null,
-          });
+
+          let mergeBlocked = false;
+          let mergeFallbackNote = '';
+          let autoMergedInfo = null;
+          if (
+            config.autoMergeOnPass &&
+            lastCandidateCommit &&
+            lastCandidateCommit !== baseCommit &&
+            typeof this.orchestrator?.requestMerge === 'function'
+          ) {
+            try {
+              const mergeRes = await this.orchestrator.requestMerge(runId, {
+                autopilotMode: config.autopilotMode,
+                requireMergeApproval: false,
+              });
+              if (mergeRes?.autoMerged) {
+                autoMergedInfo = mergeRes;
+              } else if (mergeRes && !mergeRes.autoMerged) {
+                mergeBlocked = true;
+                mergeFallbackNote = mergeRes.fallbackReason || '自动合并未完成，需要人工确认';
+              }
+            } catch (err) {
+              if (err?.code !== 'NO_BRANCHES_TO_MERGE') {
+                mergeBlocked = true;
+                mergeFallbackNote = err?.message || '自动合并触发安全保护，转为人工审批';
+              }
+            }
+          }
+
+          let updated;
+          if (!mergeBlocked && config.autoAcceptOnPass) {
+            const latestDel = deliveryId ? this.store.getDelivery(deliveryId) : null;
+            if (latestDel && latestDel.acceptanceStatus === 'pending') {
+              try {
+                this.store.acceptDeliveryAtomic({
+                  deliveryId,
+                  comment: autoMergedInfo
+                    ? '无人值守模式自动合并并验收通过（主导者检查通过，未推送）'
+                    : '无人值守模式自动验收通过（主导者检查通过）',
+                });
+              } catch {}
+            }
+            const curRun = this.store.getRun(runId);
+            if (curRun.status !== 'COMPLETED' && !curRun.approvals.some(a => a.decision === 'pending')) {
+              this.store.setRunStatus(runId, 'COMPLETED');
+            }
+            updated = this.store.updateWorkflowSession(workId, {
+              phase: 'completed',
+              paused: false,
+              pauseReason: null,
+              pendingQuestion: null,
+            });
+          } else {
+            updated = this.store.updateWorkflowSession(workId, {
+              phase: 'waiting_user_confirmation',
+              paused: false,
+              pauseReason: null,
+              pendingQuestion: null,
+            });
+          }
+
+          const acceptSuffix = mergeBlocked
+            ? `\n\n> 注意：${mergeFallbackNote}`
+            : (!mergeBlocked && config.autoAcceptOnPass
+              ? (autoMergedInfo ? '\n\n（已按无人值守设置自动合并到本地分支并完成验收归档，未自动推送）' : '\n\n（已按自动验收设置完成交付归档）')
+              : '');
+
           this.#addTimelineMessage(updated, runId, {
-            content: `**主导者 · ${config.leadAgentName}** 验收通过：\n${parsed.message}`,
+            content: `**主导者 · ${config.leadAgentName}** 验收通过：\n${parsed.message}${acceptSuffix}`,
             metadata: {
               kind: 'duo_accept',
               duoRole: 'lead',
@@ -1245,6 +1329,8 @@ export class DuoWorkflowRunner {
               checks: parsed.checks,
               deliveryId,
               candidateCommit: lastCandidateCommit || baseCommit,
+              autoAccepted: Boolean(!mergeBlocked && config.autoAcceptOnPass),
+              autoMerged: Boolean(autoMergedInfo),
             },
           });
           return updated;

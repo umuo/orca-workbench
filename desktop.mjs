@@ -20,6 +20,7 @@ import {
   normalizeRuntimeMode,
   normalizeInteractionMode,
   normalizeApprovalDecision,
+  resolveAutopilotEnabled,
 } from './runtime/permission-policy.mjs';
 import {
   inspectRepository,
@@ -572,16 +573,25 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     }
 
     function resolveEffectiveConversationModes(conversationId, extra = {}) {
-      const convModes = conversationId ? store.getConversationModes(conversationId) : { runtimeMode: null, interactionMode: null };
-      const runtimeMode = normalizeRuntimeMode(
-        extra?.runtimeMode ?? convModes.runtimeMode ?? currentSettings.defaultRuntimeMode,
-        DEFAULT_RUNTIME_MODE,
-      );
+      const convModes = conversationId
+        ? store.getConversationModes(conversationId)
+        : { runtimeMode: null, interactionMode: null, autopilotMode: null };
       const interactionMode = normalizeInteractionMode(
         extra?.interactionMode ?? convModes.interactionMode ?? currentSettings.defaultInteractionMode,
         DEFAULT_INTERACTION_MODE,
       );
-      return { runtimeMode, interactionMode };
+      const autopilotMode = resolveAutopilotEnabled({
+        explicit: extra?.autopilotMode,
+        conversationModes: convModes,
+        policy: currentSettings,
+      });
+      const runtimeMode = (autopilotMode && interactionMode !== 'plan')
+        ? 'full-access'
+        : normalizeRuntimeMode(
+            extra?.runtimeMode ?? convModes.runtimeMode ?? currentSettings.defaultRuntimeMode,
+            DEFAULT_RUNTIME_MODE,
+          );
+      return { runtimeMode, interactionMode, autopilotMode };
     }
 
     const stagedAttachmentsDir = path.join(userDataDir, 'staged-attachments');
@@ -783,14 +793,31 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
 
     // App Settings
     handle('settings:read', () => appSettings.load());
+    function emitSettingsUpdated(next) {
+      emitRuntimeEvent({
+        schemaVersion: 1,
+        eventId: randomUUID(),
+        type: 'settings.updated',
+        payload: {
+          autopilotMode: Boolean(next?.autopilotMode),
+          autoAcceptDelivery: Boolean(next?.autoAcceptDelivery),
+          requireMergeApproval: Boolean(next?.requireMergeApproval),
+          defaultRuntimeMode: next?.defaultRuntimeMode || DEFAULT_RUNTIME_MODE,
+        },
+        timestamp: new Date().toISOString(),
+      });
+    }
+
     handle('settings:save', async patch => {
       const next = await appSettings.save(patch);
       applyLiveSettings(next);
+      emitSettingsUpdated(next);
       return next;
     });
     handle('settings:reset', async () => {
       const next = await appSettings.reset();
       applyLiveSettings(next);
+      emitSettingsUpdated(next);
       return next;
     });
     handle('settings:pick_worktree_dir', async () => {
@@ -1897,6 +1924,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
             orchestrator,
             maxTurns: opts.maxTurns ?? 6,
             timeoutMs: currentSettings.taskTimeoutSec * 1000,
+            autopilotMode: opts.autopilotMode,
             onRegisterLive: live => turnQueue.attachWorkflowLiveSession(runId, live),
           });
         } catch (err) {
@@ -1978,6 +2006,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
             awaitLoop: false,
             settings: currentSettings,
             targetRole: guidanceRes.targetRole,
+            autopilotMode: extra?.autopilotMode,
           }).catch(() => {});
         }
         const latestRun = store.getRun(guidanceRes.session?.currentRunId || runId);
@@ -2004,7 +2033,14 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       const model = await settings.resolve({ agents: allAgents });
       const coordMeta = await syncCoordinatorMeta(allAgents);
 
-      const { runtimeMode, interactionMode } = resolveEffectiveConversationModes(run.conversationId, extra);
+      const { runtimeMode, interactionMode, autopilotMode } = resolveEffectiveConversationModes(run.conversationId, extra);
+      if (run.conversationId && (extra?.runtimeMode !== undefined || extra?.interactionMode !== undefined || extra?.autopilotMode !== undefined)) {
+        store.setConversationModes(run.conversationId, {
+          ...(extra?.runtimeMode !== undefined ? { runtimeMode: extra.runtimeMode } : {}),
+          ...(extra?.interactionMode !== undefined ? { interactionMode: extra.interactionMode } : {}),
+          ...(extra?.autopilotMode !== undefined ? { autopilotMode: extra.autopilotMode } : {}),
+        });
+      }
       const { contextText, cleanAttachments, cleanFileRefs } = await buildTurnAttachmentAndFileContext(extra);
       if (run.conversationId && !isSteerCheckpoint) {
         store.addMessage({
@@ -2100,8 +2136,8 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
           });
         }
 
-        if ((executionMode === 'auto' || directives.goalMode) && result.addedTasks.length > 0) {
-          launchSupervisorLoop(runId, team, { maxTurns: directives.goalMode ? 10 : 6 });
+        if ((executionMode === 'auto' || directives.goalMode || autopilotMode) && result.addedTasks.length > 0) {
+          launchSupervisorLoop(runId, team, { maxTurns: directives.goalMode ? 10 : 6, autopilotMode });
         }
 
         return {
@@ -2162,7 +2198,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       if (previous) return previous;
 
       const historyMessages = store.listMessages(conversation);
-      const { runtimeMode, interactionMode } = resolveEffectiveConversationModes(conversation, extra);
+      const { runtimeMode, interactionMode, autopilotMode } = resolveEffectiveConversationModes(conversation, extra);
       const { contextText, cleanAttachments, cleanFileRefs } = await buildTurnAttachmentAndFileContext(extra);
       const turnProjectRoot = resolveConversationProjectRoot(conversation);
       store.upsertConversation({
@@ -2170,10 +2206,11 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
         title: goal.trim().slice(0, 120) || '新对话',
         projectRoot: turnProjectRoot,
       });
-      if (extra?.runtimeMode !== undefined || extra?.interactionMode !== undefined) {
+      if (extra?.runtimeMode !== undefined || extra?.interactionMode !== undefined || extra?.autopilotMode !== undefined) {
         store.setConversationModes(conversation, {
           ...(extra?.runtimeMode !== undefined ? { runtimeMode: extra.runtimeMode } : {}),
           ...(extra?.interactionMode !== undefined ? { interactionMode: extra.interactionMode } : {}),
+          ...(extra?.autopilotMode !== undefined ? { autopilotMode: extra.autopilotMode } : {}),
         });
       }
       const userMsg = store.addMessage({
@@ -2225,6 +2262,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
             settings: currentSettings,
             runtimeMode,
             interactionMode,
+            autopilotMode,
             autoStart: true,
             awaitLoop: false,
           });
@@ -2318,9 +2356,9 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
         const runId = recorded[0]?.runId;
         emittedRunId = runId || null;
         turnHandle.updateRunId(emittedRunId);
-        if (runId && (executionMode === 'auto' || directives.goalMode || currentSettings.autoDispatchReady)) {
-          if (executionMode === 'auto' || directives.goalMode) {
-            launchSupervisorLoop(runId, team, { maxTurns: directives.goalMode ? 10 : 6 });
+        if (runId && (executionMode === 'auto' || directives.goalMode || autopilotMode || currentSettings.autoDispatchReady)) {
+          if (executionMode === 'auto' || directives.goalMode || autopilotMode) {
+            launchSupervisorLoop(runId, team, { maxTurns: directives.goalMode ? 10 : 6, autopilotMode });
           } else {
             void orchestrator.dispatchAllReady(runId).catch(() => {});
           }
@@ -2395,7 +2433,9 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       const conversationId = typeof safeOpts.conversationId === 'string' && safeOpts.conversationId.trim()
         ? safeOpts.conversationId.trim()
         : null;
-      const scope = safeOpts.scope === 'conversation' ? 'conversation' : 'project';
+      const scope = safeOpts.scope === 'all'
+        ? 'all'
+        : (safeOpts.scope === 'conversation' ? 'conversation' : 'project');
       return store.getTaskSnapshot({
         scope,
         projectRoot: scope === 'project' ? activeProjectRoot : null,

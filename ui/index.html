@@ -444,6 +444,10 @@
                   <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="2.5" width="11" height="11" rx="2"/><path d="M5.2 6h5.6M5.2 8.8h5.6M5.2 11.4h3.6"/></svg>
                   <span>Plan</span>
                 </button>
+                <button type="button" id="composer-autopilot-btn" class="meta-pill composer-autopilot-chip" aria-pressed="false" title="无人值守（免审批托管）：自动放行工具权限、本地合并无冲突分支并自动验收交付">
+                  <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M9.2 1.8 4 8.8h3.7L6.8 14.2 12 7.2H8.3l.9-5.4Z"/></svg>
+                  <span>无人值守</span>
+                </button>
                 <button type="button" id="composer-settings-btn" class="meta-pill composer-mode-btn" aria-expanded="false" aria-controls="composer-settings-popover" title="切换工作模式（单 Agent / 多 Agent 编排 / 双 Agent 协作）" aria-label="工作模式">
                   <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="3" width="4.5" height="4.5" rx="1.2"/><rect x="9" y="3" width="4.5" height="4.5" rx="1.2"/><rect x="2.5" y="8.5" width="11" height="4.5" rx="1.2"/></svg>
                   <span id="composer-mode-label">单 Agent</span>
@@ -1004,7 +1008,7 @@
             <div class="setting-row">
               <div class="setting-info">
                 <strong>合并前强制人工审批</strong>
-                <span>所有集成分支合并至目标分支前需核对 actionDigest 并显式批准。</span>
+                <span>开启时所有集成分支合并至目标分支前需核对 actionDigest 并显式批准；关闭或开启「无人值守」将在工作区干净且无冲突时自动本地合并（永不 git push）。</span>
               </div>
               <label class="switch"><input id="set-require-merge-approval" type="checkbox"><span></span></label>
             </div>
@@ -1035,6 +1039,22 @@
           </div>
 
           <div class="setting-group">
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>无人值守（免审批托管）默认开启</strong>
+                <span>开启后新会话与新建委派自动放行常规执行权限、无冲突时自动本地合并并自动验收交付（仍受禁止 git push、防覆盖脏工作区与高危删除硬红线保护）。</span>
+              </div>
+              <label class="switch"><input id="set-autopilot-mode" type="checkbox"><span></span></label>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>通过检查后自动验收交付</strong>
+                <span>无需手动点击「验收通过」，所有子任务与验收测试完成后自动确认交付归档。</span>
+              </div>
+              <label class="switch"><input id="set-auto-accept-delivery" type="checkbox"><span></span></label>
+            </div>
+
             <div class="setting-row">
               <div class="setting-info">
                 <strong>默认 Agent 权限模式</strong>

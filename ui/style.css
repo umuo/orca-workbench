@@ -462,6 +462,28 @@ code {
   justify-content: flex-start;
   padding: 6px 10px;
 }
+.plugin-view-badge {
+  margin-left: auto;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 99px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font: 600 10.5px/1 var(--font-mono);
+  letter-spacing: -0.02em;
+}
+.plugin-view-badge.is-attention {
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  border: 1px solid var(--warn-bd);
+}
+.plugin-view-badge.is-running {
+  background: var(--info-bg);
+  color: var(--info-fg);
+  border: 1px solid var(--info-bd);
+}
 .sidebar-quick-links {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -5131,6 +5153,12 @@ body[data-view="settings"] .inspector { display: none !important; }
   background: var(--info-bg);
   border-color: var(--info-bd);
   color: var(--info-fg);
+  font-weight: 600;
+}
+.composer-autopilot-chip.active {
+  background: var(--success-bg);
+  border-color: var(--success-bd);
+  color: var(--success-fg);
   font-weight: 600;
 }
 .model-trigger-pill {

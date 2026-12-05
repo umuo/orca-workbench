@@ -17,6 +17,7 @@ import {
   SessionPermissionGrants,
   normalizeRuntimeMode,
   normalizeInteractionMode,
+  resolveAutopilotEnabled,
   selectPermissionOptionId,
 } from './permission-policy.mjs';
 
@@ -230,17 +231,22 @@ export async function dispatch(store, id, options = {}) {
   }
   const convModes = runRow?.conversation
     ? store.getConversationModes(runRow.conversation)
-    : { runtimeMode: null, interactionMode: null };
-  const resolvedRuntimeMode = options.autoApprovePermissions === true
+    : { runtimeMode: null, interactionMode: null, autopilotMode: null };
+  const resolvedInteractionMode = normalizeInteractionMode(
+    options.interactionMode ?? convModes.interactionMode ?? store.policy?.defaultInteractionMode,
+    DEFAULT_INTERACTION_MODE,
+  );
+  const effectiveAutopilot = resolveAutopilotEnabled({
+    explicit: options.autopilotMode,
+    conversationModes: convModes,
+    policy: store.policy,
+  });
+  const resolvedRuntimeMode = (options.autoApprovePermissions === true || (effectiveAutopilot && resolvedInteractionMode !== 'plan'))
     ? 'full-access'
     : normalizeRuntimeMode(
         options.runtimeMode ?? convModes.runtimeMode ?? store.policy?.defaultRuntimeMode,
         DEFAULT_RUNTIME_MODE,
       );
-  const resolvedInteractionMode = normalizeInteractionMode(
-    options.interactionMode ?? convModes.interactionMode ?? store.policy?.defaultInteractionMode,
-    DEFAULT_INTERACTION_MODE,
-  );
   const scopeKey = runRow?.conversation || task.runId;
   const isWriteMode = task.mode === 'workspace-write' && Boolean(projectRoot) && resolvedInteractionMode !== 'plan';
   const effectiveMode = isWriteMode ? 'workspace-write' : 'read-only';

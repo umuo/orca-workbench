@@ -167,6 +167,8 @@ test('AppSettings persists, clamps out-of-range values, maps to runtime policy, 
     const store = new AppSettings(path.join(dir, 'app-settings.json'));
     const initial = await store.load();
     assert.deepEqual(initial, DEFAULT_APP_SETTINGS);
+    assert.equal(DEFAULT_APP_SETTINGS.autopilotMode, false);
+    assert.equal(DEFAULT_APP_SETTINGS.autoAcceptDelivery, false);
 
     const updated = await store.save({
       theme: 'dark',
@@ -179,6 +181,8 @@ test('AppSettings persists, clamps out-of-range values, maps to runtime policy, 
       cancelGraceSec: 12,
       defaultTaskMode: 'workspace-write',
       autoDispatchReady: true,
+      autopilotMode: true,
+      autoAcceptDelivery: true,
     });
     assert.equal(updated.theme, 'dark');
     assert.equal(updated.density, 'compact');
@@ -188,10 +192,15 @@ test('AppSettings persists, clamps out-of-range values, maps to runtime policy, 
     assert.equal(updated.maxRepairRounds, 4);
     assert.equal(updated.defaultTaskMode, 'workspace-write');
     assert.equal(updated.autoDispatchReady, true);
+    assert.equal(updated.autopilotMode, true);
+    assert.equal(updated.autoAcceptDelivery, true);
 
     const policy = toRuntimePolicy(updated);
     assert.equal(policy.maxConcurrency, 6);
     assert.equal(policy.approvalTtlMs, 45 * 60 * 1000);
+    assert.equal(policy.autopilotMode, true);
+    assert.equal(policy.autoAcceptDelivery, true);
+    assert.equal(policy.protectDirtyWorktree, true);
     assert.equal(policy.allowAutoPush, false, 'allowAutoPush must remain hard-disabled');
 
     // Reload from disk verifies persistence.

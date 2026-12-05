@@ -7,6 +7,7 @@ import { resolveApprovalEvidence } from './approval-evidence.mjs';
 import { runWorkspaceTests } from './test-runner.mjs';
 import { DuoWorkflowRunner } from './duo-workflow.mjs';
 import { defaultAcpComplianceGuard } from './acp-compliance.mjs';
+import { resolveAutopilotEnabled } from './permission-policy.mjs';
 
 const REVIEW_FAIL_RE = /\b(REVIEW_FAILED|REJECTED|REJECT|FAILED_REVIEW)\b|审查未通过|验收不通过/i;
 
@@ -27,6 +28,40 @@ export class Orchestrator {
 
   isWorkflowRunning(runId) {
     return this.activeWorkflows.has(runId) || this.duoWorkflow.isRunRunning(runId);
+  }
+
+  isAutopilotForRun(run, options = {}) {
+    const convModes = run?.conversationId
+      ? this.store.getConversationModes(run.conversationId)
+      : { runtimeMode: null, interactionMode: null, autopilotMode: null };
+    return resolveAutopilotEnabled({
+      explicit: options?.autopilotMode,
+      conversationModes: convModes,
+      policy: this.store.policy,
+    });
+  }
+
+  maybeAutoAcceptDelivery(runId, { autopilotMode, reason } = {}) {
+    const run = this.store.getRun(runId);
+    const enabled = this.isAutopilotForRun(run, { autopilotMode }) || Boolean(this.store.policy?.autoAcceptDelivery);
+    if (!enabled) return { autoAccepted: false, delivery: run.delivery || null };
+    if (
+      run.delivery?.acceptanceStatus === 'pending' &&
+      !run.approvals.some(a => a.decision === 'pending') &&
+      run.tasks.length > 0 &&
+      run.tasks.every(t => t.state === 'SUCCEEDED')
+    ) {
+      try {
+        const res = this.store.acceptDeliveryAtomic({
+          deliveryId: run.delivery.id,
+          comment: reason || '无人值守模式自动验收通过',
+        });
+        return { autoAccepted: true, delivery: res.delivery, run: res.run };
+      } catch {
+        return { autoAccepted: false, delivery: run.delivery || null };
+      }
+    }
+    return { autoAccepted: false, delivery: run.delivery || null };
   }
 
   startDuoWorkflow(options = {}) {
@@ -539,8 +574,108 @@ export class Orchestrator {
       },
     });
 
-    this.store.setRunStatus(runId, 'WAITING_APPROVAL');
-    return { mergeTask, approval, workspace: integrationWs };
+    const autopilot = this.isAutopilotForRun(run, options);
+    const requireMergeApproval = options.requireMergeApproval !== undefined
+      ? Boolean(options.requireMergeApproval)
+      : (autopilot ? false : this.store.policy?.requireMergeApproval !== false);
+
+    if (requireMergeApproval) {
+      this.store.setRunStatus(runId, 'WAITING_APPROVAL');
+      return { mergeTask, approval, workspace: integrationWs, autoMerged: false };
+    }
+
+    let mergeResult;
+    try {
+      mergeResult = await applyApprovedMerge({
+        projectRoot: run.projectRoot,
+        targetBranch,
+        integrationBranch: integrationWs.branch,
+        expectedHeadCommit: integrationWs.headCommit,
+      });
+    } catch (err) {
+      const waitReason = `自动合并已安全降级为人工审批：${err?.message || '存在未提交改动或冲突'}`;
+      try {
+        this.store.db.prepare('UPDATE sa_tasks SET waiting_reason=?, updated=CURRENT_TIMESTAMP WHERE id=?')
+          .run(waitReason, mergeTask.taskId);
+      } catch {}
+      this.store.setRunStatus(runId, 'WAITING_APPROVAL');
+      if (run.conversationId) {
+        try {
+          this.store.addMessage({
+            conversationId: run.conversationId,
+            runId,
+            role: 'assistant',
+            content: `${waitReason}。请在审批卡片确认后再执行本地合并（不会自动 git push）。`,
+            metadata: { kind: 'auto_merge_fallback', approvalId: approval.id, errorCode: err?.code || null },
+          });
+        } catch {}
+      }
+      return {
+        mergeTask: this.store.get(mergeTask.taskId),
+        approval,
+        workspace: integrationWs,
+        autoMerged: false,
+        fallbackReason: err?.code || err?.message || 'AUTO_MERGE_FALLBACK',
+      };
+    }
+
+    const resolved = this.store.resolveApproval(approval.id, 'approved', approval.actionDigest);
+    let delivery = null;
+    try {
+      const preRun = this.store.getRun(runId);
+      const preEv = resolveApprovalEvidence(resolved, preRun);
+      delivery = this.store.ensureDeliveryForRun(runId, {
+        commitSha: mergeResult.mergedCommit,
+        branch: mergeResult.targetBranch,
+        mergeApprovalId: resolved.id,
+        diffArtifactId: preEv.matchingDiff?.id ?? null,
+        testArtifactId: preEv.testArt?.id ?? null,
+        reviewTaskId: preEv.reviewTask?.taskId ?? null,
+      });
+    } catch {}
+
+    this.store.transitionTask(mergeTask.taskId, 'SUCCEEDED');
+    this.store.db.prepare('UPDATE sa_tasks SET result=? WHERE id=?').run(
+      `已自动本地合并 ${mergeResult.sourceBranch} → ${mergeResult.targetBranch} (commit ${mergeResult.mergedCommit.slice(0, 8)}, 未推送)`,
+      mergeTask.taskId,
+    );
+    this.store.setAcceptanceState(mergeTask.taskId, 'passed');
+    this.store.setRunStatus(runId, 'COMPLETED');
+
+    if (run.conversationId) {
+      try {
+        this.store.addMessage({
+          conversationId: run.conversationId,
+          runId,
+          role: 'assistant',
+          content: `✓ 无人值守模式已自动完成本地合并：将 \`${mergeResult.sourceBranch}\` 合并到 \`${mergeResult.targetBranch}\`（提交号 \`${mergeResult.mergedCommit.slice(0, 8)}\`，未自动推送）。`,
+          metadata: {
+            kind: 'merge_completed',
+            autoMerged: true,
+            approvalId: resolved.id,
+            mergedCommit: mergeResult.mergedCommit,
+            targetBranch: mergeResult.targetBranch,
+            sourceBranch: mergeResult.sourceBranch,
+          },
+        });
+      } catch {}
+    }
+
+    const autoAcc = this.maybeAutoAcceptDelivery(runId, {
+      autopilotMode: autopilot,
+      reason: '无人值守模式自动合并并验收通过（未推送）',
+    });
+
+    return {
+      mergeTask: this.store.get(mergeTask.taskId),
+      approval: resolved,
+      workspace: integrationWs,
+      autoMerged: true,
+      autoAccepted: Boolean(autoAcc?.autoAccepted),
+      mergedCommit: mergeResult.mergedCommit,
+      targetBranch: mergeResult.targetBranch,
+      delivery: autoAcc?.delivery || delivery,
+    };
   }
 
   /**
@@ -644,7 +779,10 @@ export class Orchestrator {
           });
         }
       } catch {}
-      return { approval: resolved, executed: true, mergeResult: result, delivery };
+      const autoAcc = this.maybeAutoAcceptDelivery(resolved.runId, {
+        reason: '已按自动验收设置完成交付归档',
+      });
+      return { approval: resolved, executed: true, mergeResult: result, delivery: autoAcc?.delivery || delivery };
     }
 
     return { approval: resolved, executed: true };
@@ -817,14 +955,19 @@ export class Orchestrator {
         if (['CANCELLED', 'CANCELLING', 'APPROVAL_REJECTED'].includes(settled.status)) return;
         if (!settled.tasks.every(t => t.state === 'SUCCEEDED')) return;
 
-        if (autoRequestMerge && settled.projectRoot && settled.workspaces.some(w => w.taskId && w.branch && w.status === 'COMPLETED')) {
-          await this.requestMerge(runId, { targetBranch });
+        const hasBranches = settled.workspaces.some(w => w.taskId && w.branch && w.status === 'COMPLETED');
+        if ((autoRequestMerge || this.isAutopilotForRun(settled)) && settled.projectRoot && hasBranches) {
+          const mergeRes = await this.requestMerge(runId, { targetBranch });
+          if (mergeRes?.autoMerged && !mergeRes.autoAccepted) {
+            this.maybeAutoAcceptDelivery(runId);
+          }
           return;
         }
 
         const nextDelivery = this.store.ensureDeliveryForRun(runId);
         this.store.setRunStatus(runId, 'COMPLETED');
-        if (settled.conversationId) {
+        const autoAcc = this.maybeAutoAcceptDelivery(runId);
+        if (settled.conversationId && !autoAcc?.autoAccepted) {
           this.store.addMessage({
             conversationId: settled.conversationId,
             runId,
@@ -920,6 +1063,7 @@ export class Orchestrator {
       if (finalRun.status !== 'COMPLETED') {
         this.store.setRunStatus(runId, 'COMPLETED');
       }
+      this.maybeAutoAcceptDelivery(runId);
       return this.store.getRun(runId);
     }
     return finalRun;

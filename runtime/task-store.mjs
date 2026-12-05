@@ -442,6 +442,7 @@ export class TaskStore {
     this.#ensureColumn('sa_conversations', 'manual_title', 'INTEGER NOT NULL DEFAULT 0');
     this.#ensureColumn('sa_conversations', 'runtime_mode', 'TEXT');
     this.#ensureColumn('sa_conversations', 'interaction_mode', 'TEXT');
+    this.#ensureColumn('sa_conversations', 'autopilot_mode', 'INTEGER');
     this.#ensureColumn('sa_conversations', 'parent_conversation_id', 'TEXT');
     this.#ensureColumn('sa_conversations', 'fork_from_message_id', 'TEXT');
 
@@ -460,6 +461,7 @@ export class TaskStore {
     this.#ensureColumn('sa_workflow_sessions', 'builder_agent_name', 'TEXT');
     this.#ensureColumn('sa_workflow_sessions', 'lead_model', 'TEXT');
     this.#ensureColumn('sa_workflow_sessions', 'builder_model', 'TEXT');
+    this.#ensureColumn('sa_workflow_sessions', 'auto_accept_on_pass', 'INTEGER NOT NULL DEFAULT 0');
 
     this.#migrateConversations();
     this.#migrateConversationLineage();
@@ -1240,16 +1242,17 @@ export class TaskStore {
 
   getConversationModes(id) {
     if (!id || typeof id !== 'string') {
-      return { runtimeMode: null, interactionMode: null };
+      return { runtimeMode: null, interactionMode: null, autopilotMode: null };
     }
-    const row = this.db.prepare('SELECT runtime_mode, interaction_mode FROM sa_conversations WHERE id=?').get(id);
+    const row = this.db.prepare('SELECT runtime_mode, interaction_mode, autopilot_mode FROM sa_conversations WHERE id=?').get(id);
     return {
       runtimeMode: row?.runtime_mode && RUNTIME_MODES.includes(row.runtime_mode) ? row.runtime_mode : null,
       interactionMode: row?.interaction_mode && INTERACTION_MODES.includes(row.interaction_mode) ? row.interaction_mode : null,
+      autopilotMode: row?.autopilot_mode === 1 ? true : (row?.autopilot_mode === 0 ? false : null),
     };
   }
 
-  setConversationModes(id, { runtimeMode, interactionMode } = {}) {
+  setConversationModes(id, { runtimeMode, interactionMode, autopilotMode } = {}) {
     if (!id || typeof id !== 'string') throw new Error('INVALID_CONVERSATION_ID');
     const nowIso = new Date().toISOString();
     let existing = this.db.prepare('SELECT * FROM sa_conversations WHERE id=?').get(id);
@@ -1283,8 +1286,20 @@ export class TaskStore {
       }
     }
 
-    this.db.prepare('UPDATE sa_conversations SET runtime_mode=?, interaction_mode=?, updated=? WHERE id=?')
-      .run(nextRuntime, nextInteraction, nowIso, id);
+    let nextAutopilotDb = existing?.autopilot_mode ?? null;
+    if (autopilotMode !== undefined) {
+      if (autopilotMode === null || autopilotMode === '') {
+        nextAutopilotDb = null;
+      } else if (typeof autopilotMode === 'boolean') {
+        nextAutopilotDb = autopilotMode ? 1 : 0;
+      } else {
+        throw new Error(`INVALID_AUTOPILOT_MODE: ${String(autopilotMode)}`);
+      }
+    }
+    const nextAutopilot = nextAutopilotDb === 1 ? true : (nextAutopilotDb === 0 ? false : null);
+
+    this.db.prepare('UPDATE sa_conversations SET runtime_mode=?, interaction_mode=?, autopilot_mode=?, updated=? WHERE id=?')
+      .run(nextRuntime, nextInteraction, nextAutopilotDb, nowIso, id);
 
     this.#emit({
       schemaVersion: 1,
@@ -1292,9 +1307,9 @@ export class TaskStore {
       type: 'conversation.updated',
       conversationId: id,
       timestamp: nowIso,
-      payload: { runtimeMode: nextRuntime, interactionMode: nextInteraction },
+      payload: { runtimeMode: nextRuntime, interactionMode: nextInteraction, autopilotMode: nextAutopilot },
     });
-    return { conversationId: id, runtimeMode: nextRuntime, interactionMode: nextInteraction };
+    return { conversationId: id, runtimeMode: nextRuntime, interactionMode: nextInteraction, autopilotMode: nextAutopilot };
   }
 
   getConversationProjectRoot(id) {
@@ -2347,6 +2362,7 @@ export class TaskStore {
       userGuidance: Array.isArray(guidance) ? guidance : [],
       testCommand: r.test_command ?? null,
       targetBranch: r.target_branch ?? null,
+      autoAcceptOnPass: Boolean(r.auto_accept_on_pass),
       created: r.created,
       updated: r.updated,
     };
@@ -2415,6 +2431,7 @@ export class TaskStore {
     userGuidance = [],
     testCommand = null,
     targetBranch = null,
+    autoAcceptOnPass = false,
   } = {}) {
     if (!workId || typeof workId !== 'string') throw new Error('WORK_ID_REQUIRED');
     const isLegacyCompat = mode === 'agy_codex_accept';
@@ -2439,8 +2456,8 @@ export class TaskStore {
         consecutive_no_progress, pending_question, token_usage_json,
         current_run_id, current_round_no,
         phase, owner_role, owner_label, next_step, paused, pause_reason, blocking_reason,
-        max_rounds, user_guidance_json, test_command, target_branch, created, updated
-      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL,NULL,?,?,?,?,?,?)
+        max_rounds, user_guidance_json, test_command, target_branch, auto_accept_on_pass, created, updated
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL,NULL,?,?,?,?,?,?,?)
     `).run(
       workId,
       conversationId,
@@ -2475,6 +2492,7 @@ export class TaskStore {
       guidanceJson,
       testCommand,
       targetBranch,
+      autoAcceptOnPass ? 1 : 0,
       nowIso,
       nowIso,
     );
@@ -3303,7 +3321,9 @@ export class TaskStore {
       };
     });
     const usage = this.getRunUsage(runId);
-    const convModes = row.conversation ? this.getConversationModes(row.conversation) : { runtimeMode: null, interactionMode: null };
+    const convModes = row.conversation
+      ? this.getConversationModes(row.conversation)
+      : { runtimeMode: null, interactionMode: null, autopilotMode: null };
     const events = this.replayEvents(runId, 0, 200);
     const messages = row.conversation ? this.listMessages(row.conversation) : [];
     const steers = row.conversation ? this.listSteers(row.conversation, runId) : [];
@@ -3391,6 +3411,7 @@ export class TaskStore {
       events,
       runtimeMode: convModes.runtimeMode,
       interactionMode: convModes.interactionMode,
+      autopilotMode: convModes.autopilotMode,
     };
   }
 
@@ -3426,7 +3447,7 @@ export class TaskStore {
   history({ includeEvents = true, includeWorkspaces = true, includeUsage = true } = {}) {
     const convs = this.db.prepare(`
       SELECT id, title, project_root, latest_run_id, manual_title, runtime_mode, interaction_mode,
-             parent_conversation_id, fork_from_message_id, created, updated
+             autopilot_mode, parent_conversation_id, fork_from_message_id, created, updated
       FROM sa_conversations
       WHERE archived = 0
       ORDER BY updated ASC, rowid ASC
@@ -3446,6 +3467,7 @@ export class TaskStore {
         manualTitle: Boolean(conv.manual_title),
         runtimeMode: conv.runtime_mode && RUNTIME_MODES.includes(conv.runtime_mode) ? conv.runtime_mode : null,
         interactionMode: conv.interaction_mode && INTERACTION_MODES.includes(conv.interaction_mode) ? conv.interaction_mode : null,
+        autopilotMode: conv.autopilot_mode === 1 ? true : (conv.autopilot_mode === 0 ? false : null),
         body: conv.title,
         projectRoot: conv.project_root || runRow?.project_root || null,
         runId,
@@ -4241,12 +4263,23 @@ export class TaskStore {
    * same conversation remain visible after a new round begins, and enforces strict
    * project-root attribution in project scope.
    */
+  #queryInChunks(ids, runChunk) {
+    if (!Array.isArray(ids) || !ids.length) return [];
+    const out = [];
+    for (let i = 0; i < ids.length; i += 400) {
+      const chunk = ids.slice(i, i + 400);
+      const placeholders = chunk.map(() => '?').join(',');
+      out.push(...runChunk(placeholders, chunk));
+    }
+    return out;
+  }
+
   getTaskSnapshot({ projectRoot = null, conversationId = null, scope = null } = {}) {
     const targetProjectRoot = normalizeProjectRootPath(projectRoot);
     const targetConversationId = typeof conversationId === 'string' && conversationId.trim()
       ? conversationId.trim()
       : null;
-    const effectiveScope = scope === 'project' || scope === 'conversation'
+    const effectiveScope = scope === 'project' || scope === 'conversation' || scope === 'all'
       ? scope
       : (targetConversationId ? 'conversation' : (projectRoot !== null && projectRoot !== undefined ? 'project' : 'all'));
 
@@ -4304,6 +4337,196 @@ export class TaskStore {
       ORDER BY COALESCE(r.updated, r.created) DESC, r.rowid DESC
     `).all();
 
+    const matchedEntries = [];
+    for (let runIdx = 0; runIdx < runRows.length; runIdx++) {
+      const run = runRows[runIdx];
+      const resolvedConvId = run.resolved_conversation_id
+        ? String(run.resolved_conversation_id).trim()
+        : null;
+      const conv = resolvedConvId ? (convById.get(resolvedConvId) || null) : null;
+      if (conv && Number(conv.archived) === 1) continue;
+
+      const rawRunProjectRoot = typeof run.run_project_root === 'string' && run.run_project_root.trim()
+        ? run.run_project_root.trim()
+        : null;
+      const normRunProjectRoot = normalizeProjectRootPath(rawRunProjectRoot);
+
+      if (effectiveScope === 'project') {
+        if (!normRunProjectRoot || normRunProjectRoot !== targetProjectRoot) continue;
+      } else if (effectiveScope === 'conversation') {
+        if (!resolvedConvId || resolvedConvId !== targetConversationId) continue;
+        if (targetProjectRoot && (!normRunProjectRoot || normRunProjectRoot !== targetProjectRoot)) continue;
+      }
+
+      matchedEntries.push({ run, runIdx, resolvedConvId, conv, rawRunProjectRoot, normRunProjectRoot });
+    }
+
+    const matchedRunIds = matchedEntries.map(e => e.run.id);
+
+    // Batch-load all dependent tables for matched runs (eliminates N+1 per-run SQLite roundtrips).
+    const rawTaskRows = this.#queryInChunks(matchedRunIds, (ph, ids) =>
+      this.db.prepare(`SELECT * FROM sa_tasks WHERE run IN (${ph}) ORDER BY rowid`).all(...ids)
+    );
+    const taskIds = rawTaskRows.map(r => r.id);
+    const runningTaskIds = rawTaskRows
+      .filter(r => ['RUNNING', 'CANCEL_REQUESTED', 'WAITING_AGENT', 'WAITING_APPROVAL'].includes(r.state))
+      .map(r => r.id);
+
+    const attemptByTaskId = new Map();
+    for (const row of this.#queryInChunks(taskIds, (ph, ids) =>
+      this.db.prepare(
+        `SELECT id, task, attempt_no, session, state, started, ended FROM sa_attempts WHERE task IN (${ph}) ORDER BY attempt_no DESC, rowid DESC`
+      ).all(...ids)
+    )) {
+      if (!attemptByTaskId.has(row.task)) attemptByTaskId.set(row.task, row);
+    }
+
+    const latestToolByTaskId = new Map();
+    for (const row of this.#queryInChunks(runningTaskIds, (ph, ids) =>
+      this.db.prepare(
+        `SELECT task, type, payload FROM sa_events WHERE task IN (${ph}) AND type IN ('tool.started','tool.finished') ORDER BY seq DESC`
+      ).all(...ids)
+    )) {
+      if (latestToolByTaskId.has(row.task)) continue;
+      let toolName = null;
+      if (row.type === 'tool.started') {
+        try { toolName = JSON.parse(row.payload).toolName || null; } catch {}
+      }
+      latestToolByTaskId.set(row.task, toolName);
+    }
+
+    const tasksByRunId = new Map();
+    for (const r of rawTaskRows) {
+      const spec = this.#safeJsonParse(r.spec, {});
+      const attempt = attemptByTaskId.get(r.id) || null;
+      const tObj = {
+        ...spec,
+        taskId: r.id,
+        runId: r.run,
+        planKey: r.plan_key,
+        state: r.state,
+        acceptanceState: r.acceptance_state || 'pending',
+        parentId: r.parent_id ?? null,
+        roleId: r.role_id ?? spec.roleId ?? null,
+        kind: r.kind || spec.kind || 'execute',
+        workspaceId: r.workspace_id ?? null,
+        depth: r.depth ?? 1,
+        retryCount: r.retry_count ?? 0,
+        maxRetries: r.max_retries ?? this.policy.maxRetriesPerTask,
+        version: r.version ?? 1,
+        waitingReason: r.waiting_reason ?? null,
+        result: r.result,
+        sessionRef: attempt?.session ?? null,
+        attemptId: attempt?.id ?? null,
+        attemptNo: attempt?.attempt_no ?? 0,
+        startedAt: attempt?.started ?? null,
+        endedAt: attempt?.ended ?? null,
+        created: r.created ?? null,
+        updated: r.updated ?? null,
+        latestTool: latestToolByTaskId.get(r.id) ?? null,
+      };
+      const list = tasksByRunId.get(r.run) || [];
+      list.push(tObj);
+      tasksByRunId.set(r.run, list);
+    }
+
+    const rawApprovalsByRunId = new Map();
+    const pendingApprovalsByRunId = new Map();
+    for (const r of this.#queryInChunks(matchedRunIds, (ph, ids) =>
+      this.db.prepare(`SELECT * FROM sa_approvals WHERE run_id IN (${ph}) ORDER BY rowid`).all(...ids)
+    )) {
+      const ap = {
+        id: r.id,
+        runId: r.run_id,
+        taskId: r.task_id,
+        attemptId: r.attempt_id,
+        kind: r.kind,
+        title: r.title,
+        description: r.description,
+        actionDigest: r.action_digest,
+        payload: this.#safeJsonParse(r.payload_json || '{}', {}),
+        decision: r.decision,
+        expiresAt: r.expires_at,
+        created: r.created,
+        resolvedAt: r.resolved_at,
+      };
+      const allList = rawApprovalsByRunId.get(ap.runId) || [];
+      allList.push(ap);
+      rawApprovalsByRunId.set(ap.runId, allList);
+      if (ap.decision === 'pending') {
+        const pendList = pendingApprovalsByRunId.get(ap.runId) || [];
+        pendList.push(ap);
+        pendingApprovalsByRunId.set(ap.runId, pendList);
+      }
+    }
+
+    const workspacesByRunId = new Map();
+    for (const r of this.#queryInChunks(matchedRunIds, (ph, ids) =>
+      this.db.prepare(`SELECT * FROM sa_workspaces WHERE run_id IN (${ph}) ORDER BY rowid`).all(...ids)
+    )) {
+      const ws = {
+        id: r.id,
+        runId: r.run_id,
+        taskId: r.task_id,
+        projectRoot: r.project_root,
+        rootPath: r.root_path,
+        branch: r.branch,
+        baseCommit: r.base_commit,
+        headCommit: r.head_commit,
+        status: r.status,
+        diffSummary: r.diff_summary,
+        conflicts: this.#safeJsonParse(r.conflicts_json || '[]', []),
+        created: r.created,
+      };
+      const list = workspacesByRunId.get(ws.runId) || [];
+      list.push(ws);
+      workspacesByRunId.set(ws.runId, list);
+    }
+
+    const usageByRunId = new Map();
+    for (const r of this.#queryInChunks(matchedRunIds, (ph, ids) =>
+      this.db.prepare(`SELECT run_id, total_tokens, cost_usd FROM sa_usage WHERE run_id IN (${ph}) ORDER BY rowid`).all(...ids)
+    )) {
+      let cur = usageByRunId.get(r.run_id);
+      if (!cur) {
+        cur = { totalTokens: 0, hasKnownTokens: false, costUsd: 0, hasKnownCost: false, hasUnknown: false };
+        usageByRunId.set(r.run_id, cur);
+      }
+      if (typeof r.total_tokens === 'number') { cur.totalTokens += r.total_tokens; cur.hasKnownTokens = true; }
+      else cur.hasUnknown = true;
+      if (typeof r.cost_usd === 'number') { cur.costUsd += r.cost_usd; cur.hasKnownCost = true; }
+      else cur.hasUnknown = true;
+    }
+
+    const deliveryRowByRunId = new Map();
+    for (const r of this.#queryInChunks(matchedRunIds, (ph, ids) =>
+      this.db.prepare(`SELECT * FROM sa_deliveries WHERE run_id IN (${ph})`).all(...ids)
+    )) {
+      deliveryRowByRunId.set(r.run_id, r);
+    }
+
+    const deliveryRunIds = [...deliveryRowByRunId.keys()];
+    const artifactsByRunId = new Map();
+    for (const r of this.#queryInChunks(deliveryRunIds, (ph, ids) =>
+      this.db.prepare(`SELECT * FROM sa_artifacts WHERE run_id IN (${ph}) ORDER BY rowid`).all(...ids)
+    )) {
+      const art = {
+        id: r.id,
+        runId: r.run_id,
+        taskId: r.task_id,
+        attemptId: r.attempt_id,
+        kind: r.kind,
+        uri: r.uri,
+        sha256: r.sha256,
+        metadata: this.#safeJsonParse(r.metadata_json || '{}', {}),
+        content: r.content,
+        created: r.created,
+      };
+      const list = artifactsByRunId.get(art.runId) || [];
+      list.push(art);
+      artifactsByRunId.set(art.runId, list);
+    }
+
     const matchedConvMap = new Map();
     const firstMatchedRunByConv = new Map();
     const tasks = [];
@@ -4327,34 +4550,24 @@ export class TaskStore {
       handoffsByWorkId.set(h.workId, list);
     }
 
-    for (let runIdx = 0; runIdx < runRows.length; runIdx++) {
-      const run = runRows[runIdx];
-      const resolvedConvId = run.resolved_conversation_id
-        ? String(run.resolved_conversation_id).trim()
-        : null;
-      const conv = resolvedConvId ? (convById.get(resolvedConvId) || null) : null;
-      if (conv && Number(conv.archived) === 1) {
-        continue;
-      }
-
-      const rawRunProjectRoot = typeof run.run_project_root === 'string' && run.run_project_root.trim()
-        ? run.run_project_root.trim()
-        : null;
-      const normRunProjectRoot = normalizeProjectRootPath(rawRunProjectRoot);
-
-      if (effectiveScope === 'project') {
-        if (!normRunProjectRoot || normRunProjectRoot !== targetProjectRoot) {
-          continue;
+    const toApprovalSummary = ap => (ap
+      ? {
+          id: ap.id,
+          kind: ap.kind,
+          title: ap.title,
+          description: ap.description,
+          actionDigest: ap.actionDigest,
+          created: ap.created ?? null,
+          expiresAt: ap.expiresAt ?? null,
+          targetBranch: ap.payload?.targetBranch || null,
+          branch: ap.payload?.integrationBranch || ap.payload?.branch || null,
+          expectedHeadCommit: ap.payload?.expectedHeadCommit || null,
+          hardRedline: Boolean(ap.payload?.hardRedline),
         }
-      } else if (effectiveScope === 'conversation') {
-        if (!resolvedConvId || resolvedConvId !== targetConversationId) {
-          continue;
-        }
-        if (targetProjectRoot && (!normRunProjectRoot || normRunProjectRoot !== targetProjectRoot)) {
-          continue;
-        }
-      }
+      : null);
 
+    for (const entry of matchedEntries) {
+      const { run, runIdx, resolvedConvId, conv, rawRunProjectRoot, normRunProjectRoot } = entry;
       if (resolvedConvId && !firstMatchedRunByConv.has(resolvedConvId)) {
         firstMatchedRunByConv.set(resolvedConvId, run.id);
       }
@@ -4366,11 +4579,37 @@ export class TaskStore {
       const workId = (typeof run.work_id === 'string' && run.work_id.trim()) ? run.work_id.trim() : run.id;
       const deliveryRound = Number(run.delivery_round || 1);
       const parentRunId = run.parent_run_id ?? null;
+      const projectName = normRunProjectRoot
+        ? path.basename(normRunProjectRoot)
+        : (rawRunProjectRoot ? path.basename(rawRunProjectRoot) : '');
 
-      const runTasks = this.tasks(run.id);
-      const pendingApprovals = this.listApprovals(run.id).filter(ap => ap.decision === 'pending');
+      const runTasks = tasksByRunId.get(run.id) || [];
+      const rawApprovals = rawApprovalsByRunId.get(run.id) || [];
+      const pendingApprovals = pendingApprovalsByRunId.get(run.id) || [];
       const activeTests = this.listActiveTests(run.id);
-      const runDelivery = this.getDeliveryByRun(run.id, { includeEvidence: true });
+      const runWorkspaces = workspacesByRunId.get(run.id) || [];
+      const primaryWs = runWorkspaces.find(w => w.status === 'INTEGRATED' || w.status === 'COMPLETED') || runWorkspaces[0] || null;
+      const wsByTaskId = new Map(runWorkspaces.filter(w => w.taskId).map(w => [w.taskId, w]));
+
+      const rawDeliveryRow = deliveryRowByRunId.get(run.id) || null;
+      const runDelivery = rawDeliveryRow
+        ? this.#enrichDelivery(this.#formatDeliveryRow(rawDeliveryRow), {
+            artifacts: artifactsByRunId.get(run.id) || [],
+            workspaces: runWorkspaces,
+            tasks: runTasks,
+            rawApprovals,
+          })
+        : null;
+
+      const usageRec = usageByRunId.get(run.id);
+      const runUsage = usageRec
+        ? {
+            totalTokens: usageRec.hasKnownTokens ? usageRec.totalTokens : null,
+            costUsd: usageRec.hasKnownCost ? usageRec.costUsd : null,
+            hasUnknown: usageRec.hasUnknown,
+          }
+        : null;
+
       const waitingItems = this.#buildRoundWaitingItems({
         runId: run.id,
         tasks: runTasks,
@@ -4384,6 +4623,7 @@ export class TaskStore {
           title: conv?.title || run.goal || '未命名会话',
           manualTitle: Boolean(conv?.manual_title),
           projectRoot: rawRunProjectRoot,
+          projectName,
           runId: latestRunIdForConv,
           runStatus: run.status || null,
           goal: run.goal || conv?.title || '',
@@ -4401,20 +4641,10 @@ export class TaskStore {
       wg.minOrder = Math.min(wg.minOrder, runIdx);
 
       const primaryTask = runTasks.find(t => ['repair', 'execute'].includes(t.kind)) || runTasks[0] || null;
-      const pendingApSummary = pendingApprovals[0]
-        ? {
-            id: pendingApprovals[0].id,
-            kind: pendingApprovals[0].kind,
-            title: pendingApprovals[0].title,
-            description: pendingApprovals[0].description,
-            targetBranch: pendingApprovals[0].payload?.targetBranch || null,
-            branch: pendingApprovals[0].payload?.integrationBranch || pendingApprovals[0].payload?.branch || null,
-            expectedHeadCommit: pendingApprovals[0].payload?.expectedHeadCommit || null,
-          }
-        : null;
-
+      const pendingApSummary = toApprovalSummary(pendingApprovals[0] || null);
       const runAudit = auditByRunId.get(run.id) || null;
       const runHandoff = handoffByRunId.get(run.id) || null;
+
       wg.rounds.push({
         runId: run.id,
         workId,
@@ -4452,6 +4682,9 @@ export class TaskStore {
         conversationTitle: conv?.title || run.goal || '未关联会话',
         conversationManualTitle: Boolean(conv?.manual_title),
         projectRoot: rawRunProjectRoot,
+        projectName,
+        branch: runDelivery?.branch || primaryWs?.branch || null,
+        usage: runUsage,
         primaryTaskId: primaryTask?.taskId || null,
         tasks: runTasks.map(t => ({
           taskId: t.taskId,
@@ -4463,8 +4696,18 @@ export class TaskStore {
           agent: t.agent ?? null,
           agentId: t.agentId ?? null,
           objective: t.objective ?? '',
+          acceptance: t.acceptance ?? '',
+          dependsOn: Array.isArray(t.dependsOn) ? t.dependsOn : [],
+          retryCount: t.retryCount ?? 0,
+          maxRetries: t.maxRetries ?? this.policy.maxRetriesPerTask,
+          version: t.version ?? 1,
           waitingReason: t.waitingReason ?? null,
           latestTool: t.latestTool ?? null,
+          startedAt: t.startedAt ?? null,
+          endedAt: t.endedAt ?? null,
+          created: t.created ?? run.created ?? null,
+          updated: t.updated ?? run.updated ?? null,
+          branch: wsByTaskId.get(t.taskId)?.branch || primaryWs?.branch || null,
           result: t.result ? String(t.result).slice(0, 600) : null,
         })),
         pendingApproval: pendingApSummary,
@@ -4514,10 +4757,16 @@ export class TaskStore {
           runCreated: run.created || null,
           isLatestRun,
           planKey: task.planKey,
+          dependsOn: Array.isArray(task.dependsOn) ? task.dependsOn : [],
+          retryCount: task.retryCount ?? 0,
+          maxRetries: task.maxRetries ?? this.policy.maxRetriesPerTask,
+          version: task.version ?? 1,
           conversationId: resolvedConvId,
           conversationTitle: conv?.title || run.goal || '未关联会话',
           conversationManualTitle: Boolean(conv?.manual_title),
           projectRoot: rawRunProjectRoot,
+          projectName,
+          branch: wsByTaskId.get(task.taskId)?.branch || primaryWs?.branch || null,
           kind: task.kind,
           state: task.state,
           acceptanceState: task.acceptanceState,
@@ -4532,21 +4781,11 @@ export class TaskStore {
           latestTool: task.latestTool ?? null,
           activeTests,
           result: task.result ? String(task.result).slice(0, 600) : null,
-          created: task.created,
-          updated: task.updated,
+          created: task.created ?? run.created ?? null,
+          updated: task.updated ?? run.updated ?? null,
           startedAt: task.startedAt ?? null,
           endedAt: task.endedAt ?? null,
-          pendingApproval: matchedApproval
-            ? {
-                id: matchedApproval.id,
-                kind: matchedApproval.kind,
-                title: matchedApproval.title,
-                description: matchedApproval.description,
-                targetBranch: matchedApproval.payload?.targetBranch || null,
-                branch: matchedApproval.payload?.integrationBranch || matchedApproval.payload?.branch || null,
-                expectedHeadCommit: matchedApproval.payload?.expectedHeadCommit || null,
-              }
-            : null,
+          pendingApproval: toApprovalSummary(matchedApproval),
         });
       }
     }
@@ -4571,12 +4810,20 @@ export class TaskStore {
         const legacyFollowupAudits = orderedRounds.map(r => r.legacyAudit).filter(Boolean);
         const workflowSession = workflowSessionByWorkId.get(wg.workId) || null;
         const handoffs = handoffsByWorkId.get(wg.workId) || [];
+        const workProjectRoot = latestRound?.projectRoot || workflowSession?.projectRoot || null;
+        const workProjectName = latestRound?.projectName
+          || (workProjectRoot ? path.basename(normalizeProjectRootPath(workProjectRoot) || workProjectRoot) : '');
         return {
           workId: wg.workId,
           conversationId: latestRound?.conversationId || workflowSession?.conversationId || null,
           conversationTitle: latestRound?.conversationTitle || '未关联会话',
           conversationManualTitle: Boolean(latestRound?.conversationManualTitle),
-          projectRoot: latestRound?.projectRoot || workflowSession?.projectRoot || null,
+          projectRoot: workProjectRoot,
+          projectName: workProjectName,
+          branch: currentRoundDelivery?.branch || latestRound?.branch || null,
+          usage: latestRound?.usage || null,
+          created: orderedRounds[0]?.created || workflowSession?.created || null,
+          updated: latestRound?.updated || workflowSession?.updated || latestRound?.created || null,
           goal: orderedRounds[0]?.goal || workflowSession?.originalGoal || latestRound?.goal || '',
           workflowMode: workflowSession?.mode || latestRound?.workflowMode || null,
           workflowSession,
@@ -4657,6 +4904,8 @@ export class TaskStore {
       attemptNo: latestAttempt?.attempt_no ?? 0,
       startedAt: latestAttempt?.started ?? null,
       endedAt: latestAttempt?.ended ?? null,
+      created: row.created ?? null,
+      updated: row.updated ?? null,
       activity,
       latestTool,
     };
