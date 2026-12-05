@@ -613,6 +613,18 @@ function isDraftReplying(draft) {
   return Boolean(draft && (replyingConversations.has(draft.id) || draft.isReplying));
 }
 
+function clearConversationReplyingState(convId, draftObj = null) {
+  if (!convId) return;
+  replyingConversations.delete(convId);
+  replyingStartedAt.delete(convId);
+  liveTurnByConv.delete(convId);
+  const target = draftObj || drafts.find(d => d.id === convId) || null;
+  if (target) target.isReplying = false;
+  if (currentView === 'canvas' && conversationCanvas) {
+    conversationCanvas.updateLiveStream(convId, null);
+  }
+}
+
 function isConversationBusy(draft) {
   if (!draft) return false;
   if (isDraftReplying(draft)) return true;
@@ -1957,9 +1969,7 @@ async function createDelegatedTask({ goal, teamIds = null, mentions = [], projec
     persistDrafts();
     throw err;
   } finally {
-    replyingConversations.delete(draft.id);
-    replyingStartedAt.delete(draft.id);
-    draft.isReplying = false;
+    clearConversationReplyingState(draft.id, draft);
     scheduleSidebarRender();
     scheduleTaskBoardSidebarBadgeSync();
   }
@@ -5680,10 +5690,7 @@ async function sendMessageFromCanvas({ conversationId, text, forkFromMessageId =
         targetDraft.error = `${prefix}${msg.replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '')}`;
       }
     } finally {
-      replyingConversations.delete(targetDraft.id);
-      replyingStartedAt.delete(targetDraft.id);
-      liveTurnByConv.delete(targetDraft.id);
-      targetDraft.isReplying = false;
+      clearConversationReplyingState(targetDraft.id, targetDraft);
       if (!useFollowUp && !targetDraft.runId) {
         await refreshQueueState(targetDraft.id);
       }
@@ -5926,7 +5933,7 @@ function renderChatAnchors(draft) {
   }
 
   const anchors = workspaceNavApi
-    ? workspaceNavApi.buildChatAnchors(getEffectiveMessages(draft), getMessageRenderKey, liveTurnByConv.get(draft.id) || null)
+    ? workspaceNavApi.buildChatAnchors(getEffectiveMessages(draft), getMessageRenderKey, isDraftReplying(draft) ? (liveTurnByConv.get(draft.id) || null) : null)
     : [];
   if (anchors.length < 2) {
     hideChatAnchors();
@@ -9553,10 +9560,7 @@ async function stopConversationById(convId) {
   if (stopBtn && active === draft.id) stopBtn.disabled = true;
   try {
     const res = await window.desktop.stopConversation(draft.id);
-    replyingConversations.delete(draft.id);
-    replyingStartedAt.delete(draft.id);
-    liveTurnByConv.delete(draft.id);
-    draft.isReplying = false;
+    clearConversationReplyingState(draft.id, draft);
     if (res?.queue) draft.queue = res.queue;
     if (Array.isArray(res?.steers)) draft.steers = mergeSteersById(draft.steers, res.steers);
     if (res?.execution) draft.execution = res.execution;
@@ -9882,9 +9886,7 @@ async function submitComposerPrimaryAction() {
         ? msg.replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '')
         : `指令失败：${msg.replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '')}`;
     } finally {
-      replyingConversations.delete(draft.id);
-      replyingStartedAt.delete(draft.id);
-      draft.isReplying = false;
+      clearConversationReplyingState(draft.id, draft);
       persistDrafts();
       displayTeam();
       displayDrafts({ scrollToBottom: active === draft.id });
@@ -9982,9 +9984,7 @@ async function submitComposerPrimaryAction() {
       draft.error = `规划失败：${msg.replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '')}`;
     }
   } finally {
-    replyingConversations.delete(draft.id);
-    replyingStartedAt.delete(draft.id);
-    draft.isReplying = false;
+    clearConversationReplyingState(draft.id, draft);
     if (!draft.runId) {
       await refreshQueueState(draft.id);
     }
@@ -10450,13 +10450,12 @@ async function refreshAfterDeleteFailure(targetDraft, savedNavScrollTop) {
     const rec = historyRecords.find(r => r.id === targetDraft.id);
     if (rec) {
       if (typeof rec.isReplying === 'boolean') {
-        targetDraft.isReplying = rec.isReplying;
         if (rec.isReplying) {
+          targetDraft.isReplying = true;
           replyingConversations.add(targetDraft.id);
           if (!replyingStartedAt.has(targetDraft.id)) replyingStartedAt.set(targetDraft.id, Date.now());
         } else {
-          replyingConversations.delete(targetDraft.id);
-          replyingStartedAt.delete(targetDraft.id);
+          clearConversationReplyingState(targetDraft.id, targetDraft);
         }
       }
       if (!updatedFromDetail) {
@@ -10551,8 +10550,7 @@ async function deleteConversationFromSidebar(draft, anchorBtn = null) {
         draftVersionByConv.delete(draft.id);
         failedEnqueueByConv.delete(draft.id);
         inFlightEnqueueSubmitVersionByConv.delete(draft.id);
-        replyingConversations.delete(draft.id);
-        replyingStartedAt.delete(draft.id);
+        clearConversationReplyingState(draft.id, draft);
         steerConflictByConv.delete(draft.id);
         editingQueueItemByConv.delete(draft.id);
         if (inspectedRunOverride?.conversationId === draft.id) {
@@ -11160,8 +11158,7 @@ async function confirmRemoveProject(projectGroup, { moveToTrash = false } = {}) 
         const deletedIds = new Set(res?.deletedConversationIds || []);
         for (let i = drafts.length - 1; i >= 0; i--) {
           if (deletedIds.has(drafts[i].id) || drafts[i].projectRoot === projectGroup.projectRoot) {
-            replyingConversations.delete(drafts[i].id);
-            replyingStartedAt.delete(drafts[i].id);
+            clearConversationReplyingState(drafts[i].id, drafts[i]);
             drafts.splice(i, 1);
           }
         }
@@ -12526,6 +12523,10 @@ function resetLiveTurnDomSkeleton(box) {
   if (box._bodyMd && box._bodyMd.childNodes.length) box._bodyMd.replaceChildren();
   if (box._placeholderEl) box._placeholderEl.classList.add('hidden');
   if (box._cursorEl) box._cursorEl.classList.add('hidden');
+  if (box._elapsedEl) {
+    delete box._elapsedEl.dataset.elapsedStart;
+    box._elapsedEl.textContent = '';
+  }
   box._lastWorklogSig = '';
   box._lastStepsSig = '';
   box._lastThoughtText = '';
@@ -12542,9 +12543,9 @@ function renderLiveConversationTurn(draft) {
     return;
   }
 
-  const state = liveTurnByConv.get(draft.id);
   const replying = isDraftReplying(draft);
-  if (!state && !replying) {
+  if (!replying) {
+    liveTurnByConv.delete(draft.id);
     const wasVisible = !box.classList.contains('hidden');
     resetLiveTurnDomSkeleton(box);
     if (wasVisible && currentView === 'workspace' && active === draft.id) {
@@ -12553,6 +12554,7 @@ function renderLiveConversationTurn(draft) {
     return;
   }
 
+  const state = liveTurnByConv.get(draft.id);
   const effective = state || ensureLiveTurnState(draft.id);
   const scroller = el('timeline-scroll');
   const wasNearBottom = Boolean(
@@ -12726,13 +12728,12 @@ function applyHistoryRecords(records = []) {
     if (Array.isArray(record.messages)) draft.messages = record.messages;
     if (Array.isArray(record.plan)) draft.plan = record.plan;
     if (typeof record.isReplying === 'boolean') {
-      draft.isReplying = record.isReplying;
       if (record.isReplying) {
+        draft.isReplying = true;
         replyingConversations.add(draft.id);
         if (!replyingStartedAt.has(draft.id)) replyingStartedAt.set(draft.id, Date.now());
       } else {
-        replyingConversations.delete(draft.id);
-        replyingStartedAt.delete(draft.id);
+        clearConversationReplyingState(draft.id, draft);
       }
     }
     if (record.queue && typeof record.queue === 'object') draft.queue = record.queue;
@@ -13029,6 +13030,10 @@ window.desktop.onRuntimeEvent(evt => {
   }
 
   if (evt.type === 'conversation.stream' && evt.conversationId) {
+    const targetDraft = drafts.find(d => d.id === evt.conversationId);
+    if (!replyingConversations.has(evt.conversationId) && !targetDraft?.isReplying) {
+      return;
+    }
     applyLiveStreamEvent(evt);
     if (currentDraft()?.id === evt.conversationId) {
       scheduleLiveTurnRender();
@@ -13120,9 +13125,7 @@ window.desktop.onRuntimeEvent(evt => {
       if (!replyingStartedAt.has(evt.conversationId)) replyingStartedAt.set(evt.conversationId, Date.now());
       ensureLiveTurnState(evt.conversationId);
     } else {
-      replyingConversations.delete(evt.conversationId);
-      replyingStartedAt.delete(evt.conversationId);
-      liveTurnByConv.delete(evt.conversationId);
+      clearConversationReplyingState(evt.conversationId);
     }
     const targetDraft = drafts.find(d => d.id === evt.conversationId);
     if (targetDraft) {

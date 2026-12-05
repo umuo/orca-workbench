@@ -464,7 +464,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     }
 
     function emitConversationStream(conversationId, payload, runId = null) {
-      if (!conversationId || !payload || !mainWin || mainWin.isDestroyed()) return;
+      if (!conversationId || !payload || !activeDirectConversations.has(conversationId) || !mainWin || mainWin.isDestroyed()) return;
       mainWin.webContents.send('runtime:event', {
         schemaVersion: 1,
         eventId: randomUUID(),

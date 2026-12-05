@@ -5440,3 +5440,108 @@ test('Real Electron Workbench Next-Stage E2E: workbench next-stage features (emb
     await rm(projectDir, { recursive: true, force: true });
   }
 });
+
+test('Real Electron: early MENTION_AGENT_UNAVAILABLE clears live-turn banner and timer cleanly', { timeout: 60000 }, async () => {
+  const userDataDir = await mkdtemp(path.join(tmpdir(), 'orca-mention-err-ud-'));
+  const projectDir = await mkdtemp(path.join(tmpdir(), 'orca-mention-err-proj-'));
+  await writeFile(path.join(projectDir, 'README.md'), '# Mention Error E2E\n', 'utf8');
+
+  const seedStore = new TaskStore(path.join(userDataDir, 'super-agent.sqlite'));
+  seedStore.saveRole({
+    id: 'frontend',
+    name: '前端工程师',
+    description: '前端开发',
+    profileId: 'missing-codex-e2e',
+    instructions: '',
+    mode: 'workspace-write',
+  });
+  seedStore.db.close();
+
+  const port = await getFreePort();
+  const env = { ...process.env };
+  delete env.ELECTRON_RUN_AS_NODE;
+  env.SUPER_AGENT_E2E = '1';
+  env.SUPER_AGENT_USER_DATA = userDataDir;
+  env.SUPER_AGENT_PROJECT_ROOT = projectDir;
+
+  const child = spawn(electronBin, [`--remote-debugging-port=${port}`, repoRoot], {
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  let cdp = null;
+  try {
+    const target = await waitForPageTarget(port);
+    cdp = new CdpClient(target.webSocketDebuggerUrl);
+    await cdp.send('Runtime.enable');
+
+    const booted = await cdp.eval(`(async () => {
+      for (let i = 0; i < 120; i++) {
+        if (
+          document.readyState === 'complete' &&
+          window.desktop &&
+          document.getElementById('draft') &&
+          document.getElementById('assign')
+        ) {
+          return true;
+        }
+        await new Promise(r => setTimeout(r, 80));
+      }
+      return false;
+    })()`);
+    assert.equal(booted, true, 'Workbench failed to boot for early mention error E2E');
+
+    const res = await cdp.eval(`(async () => {
+      const draftEl = document.getElementById('draft');
+      const assignBtn = document.getElementById('assign');
+      draftEl.value = '@前端工程师 帮我写一个贪吃蛇';
+      draftEl.dispatchEvent(new Event('input', { bubbles: true }));
+      await new Promise(r => setTimeout(r, 50));
+      assignBtn.click();
+
+      let feedbackText = '';
+      for (let i = 0; i < 80; i++) {
+        const fb = document.getElementById('direct-feedback');
+        if (fb && !fb.classList.contains('hidden') && (fb.textContent || '').includes('禁止静默替换')) {
+          feedbackText = fb.textContent.trim();
+          break;
+        }
+        await new Promise(r => setTimeout(r, 50));
+      }
+
+      // Wait past the 1s live elapsed interval to verify no stale live turn keeps ticking
+      await new Promise(r => setTimeout(r, 1200));
+
+      const liveBox = document.getElementById('conversation-live-turn');
+      const elapsedEl = liveBox?.querySelector('.live-turn-elapsed');
+      const stopBtn = document.getElementById('btn-stop-turn');
+      return {
+        feedbackText,
+        liveTurnHidden: Boolean(liveBox && liveBox.classList.contains('hidden')),
+        liveElapsedHasAttr: Boolean(elapsedEl && elapsedEl.hasAttribute('data-elapsed-start')),
+        liveElapsedText: elapsedEl?.textContent?.trim() || '',
+        stopBtnHidden: Boolean(!stopBtn || stopBtn.classList.contains('hidden')),
+        assignBtnVisible: Boolean(assignBtn && !assignBtn.classList.contains('hidden')),
+        assignBtnDisabled: Boolean(assignBtn?.disabled),
+      };
+    })()`);
+
+    assert.match(res.feedbackText, /@前端工程师.*禁止静默替换/, `Expected role unavailable banner, got: ${res.feedbackText}`);
+    assert.equal(res.liveTurnHidden, true, '#conversation-live-turn must stay hidden after early error');
+    assert.equal(res.liveElapsedHasAttr, false, 'data-elapsed-start must be cleared after early error');
+    assert.equal(res.liveElapsedText, '', 'elapsed timer text must be cleared after early error');
+    assert.equal(res.stopBtnHidden, true, '#btn-stop-turn must be hidden when not replying');
+    assert.equal(res.assignBtnVisible, true, '#assign send button must remain visible');
+    assert.equal(res.assignBtnDisabled, false, '#assign send button must stay enabled with preserved draft text');
+
+    assert.deepEqual(cdp.exceptions, [], `Unexpected page exceptions: ${cdp.exceptions.join('; ')}`);
+    assert.deepEqual(cdp.consoleErrors, [], `Unexpected console errors: ${cdp.consoleErrors.join('; ')}`);
+  } finally {
+    cdp?.close();
+    try { child.kill('SIGTERM'); } catch {}
+    await new Promise(r => setTimeout(r, 400));
+    try { child.kill('SIGKILL'); } catch {}
+    await rm(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    await rm(projectDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
