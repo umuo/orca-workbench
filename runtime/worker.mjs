@@ -405,6 +405,7 @@ process.once('message', async ({
         answer: userAnswer,
         interactionMode: effectiveInteractionMode,
         mode,
+        isOrchestrationReview: allowUserQuestions === true && context?.kind === 'review',
       });
     }
     flush();

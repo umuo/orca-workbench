@@ -3,6 +3,8 @@ import { listAgents } from '../agents.mjs';
 import { resolveMentions, summarizeRolesForAgent } from './roles.mjs';
 import { runSteerableMastraSession, loadMastraCore } from './supervisor.mjs';
 import { isSerializableHttpModel, runMastraWorkerRequest } from './mastra-worker-host.mjs';
+import { DEFAULT_INTERACTION_MODE, normalizeInteractionMode } from './permission-policy.mjs';
+import { WORKFLOW_MODE_ORCHESTRATION } from './orchestration-directive.mjs';
 import {
   isAcpSupervisorModel,
   planWithAcpSupervisor,
@@ -197,6 +199,17 @@ export function validateAdditionalTasks(input, existingPlanKeys, team, options =
   const normalized = tasks.map(task => {
     const owner = team.find(a => a.id === task.agentId);
     if (!owner) throw new Error('Agent unavailable');
+    const kind = task.kind || 'execute';
+    if (options.orchestrationMode === true && kind === 'merge') {
+      const err = new Error('协作模式下禁止追加 merge 合并任务，合并需在验收后由人工发起审批');
+      err.code = 'ORCHESTRATION_PLAN_INVALID';
+      throw err;
+    }
+    if (options.enforceReadOnly === true && task.mode === 'workspace-write') {
+      const err = new Error('当前处于 Plan 仅规划模式，禁止追加 workspace-write 写入任务');
+      err.code = 'PLAN_MODE_WRITE_FORBIDDEN';
+      throw err;
+    }
     if (task.roleId && lockedRoleAgents.has(task.roleId)) {
       const expected = lockedRoleAgents.get(task.roleId);
       if (task.agentId !== expected) {
@@ -205,10 +218,17 @@ export function validateAdditionalTasks(input, existingPlanKeys, team, options =
     }
     visit(task);
     const role = task.roleId ? roleById.get(task.roleId) : null;
-    const mode = task.mode || role?.mode || 'read-only';
+    const mode = options.enforceReadOnly === true
+      ? 'read-only'
+      : (task.mode || role?.mode || 'read-only');
+    if (options.orchestrationMode === true && (kind === 'review' || kind === 'plan') && mode === 'workspace-write') {
+      const err = new Error(`协作模式下任务「${task.id}」的 kind 为 ${kind}，不允许使用 workspace-write 写入模式，必须为 read-only`);
+      err.code = 'ORCHESTRATION_PLAN_INVALID';
+      throw err;
+    }
     return {
       ...task,
-      kind: task.kind || 'execute',
+      kind,
       roleId: task.roleId ?? null,
       roleName: role?.name ?? null,
       mode,
@@ -216,6 +236,46 @@ export function validateAdditionalTasks(input, existingPlanKeys, team, options =
       task: task.objective,
     };
   });
+
+  if (Number.isInteger(options.maxTasksPerRun) && existingPlanKeys.length + normalized.length > options.maxTasksPerRun) {
+    const err = new Error(`追加后任务总数将超过单次运行上限（${existingPlanKeys.length + normalized.length}/${options.maxTasksPerRun}）`);
+    err.code = 'BUDGET_TASKS_EXCEEDED';
+    throw err;
+  }
+
+  if (options.orchestrationMode === true && options.requireReviewForWrites === true) {
+    const writeTasks = normalized.filter(t => t.kind !== 'review' && t.kind !== 'merge' && (t.mode === 'workspace-write' || t.kind === 'repair'));
+    if (writeTasks.length > 0) {
+      const normalizedById = new Map(normalized.map(t => [t.id, t]));
+      const readOnlyReviews = normalized.filter(t => t.kind === 'review' && t.mode === 'read-only');
+      const coveredByReview = new Set();
+      const collectAncestors = startId => {
+        const stack = [...(normalizedById.get(startId)?.dependsOn || [])];
+        while (stack.length > 0) {
+          const depId = stack.pop();
+          if (coveredByReview.has(depId)) continue;
+          coveredByReview.add(depId);
+          const depTask = normalizedById.get(depId);
+          if (depTask?.dependsOn?.length) {
+            for (const upstream of depTask.dependsOn) {
+              if (!coveredByReview.has(upstream)) stack.push(upstream);
+            }
+          }
+        }
+      };
+      for (const rev of readOnlyReviews) {
+        collectAncestors(rev.id);
+      }
+      const uncoveredWrites = writeTasks.filter(t => !coveredByReview.has(t.id));
+      if (uncoveredWrites.length > 0) {
+        const err = new Error(
+          `协作模式下追加的写入/返工任务（${uncoveredWrites.map(t => t.id).join('、')}）必须同时包含覆盖它们的下游只读独立审查任务（kind: "review", mode: "read-only"）。`,
+        );
+        err.code = 'ORCHESTRATION_PLAN_INVALID';
+        throw err;
+      }
+    }
+  }
 
   for (const m of resolvedMentions) {
     const matched = normalized.some(t =>
@@ -506,10 +566,20 @@ export async function followUpWithSession({
   let assistantReply = '';
 
   const existingKeys = run.tasks.map(t => t.planKey || t.id);
+  const isOrchestration = run?.workflowMode === WORKFLOW_MODE_ORCHESTRATION;
+  const isPlanOnly = normalizeInteractionMode(interactionMode, DEFAULT_INTERACTION_MODE) === 'plan';
+  const frozenTeamIds = team.map(a => a.id);
 
   const followUpHandlers = {
     add_tasks: async input => {
-      const validated = validateAdditionalTasks(input, existingKeys, team, { roles, resolvedMentions });
+      const validated = validateAdditionalTasks(input, existingKeys, team, {
+        roles,
+        resolvedMentions,
+        orchestrationMode: isOrchestration,
+        enforceReadOnly: isOrchestration && isPlanOnly,
+        requireReviewForWrites: isOrchestration,
+        maxTasksPerRun: store.policy?.maxTasksPerRun,
+      });
       const appended = store.appendTasksToRun(run.runId, validated);
       for (const t of appended) {
         existingKeys.push(t.planKey);
@@ -525,7 +595,10 @@ export async function followUpWithSession({
       return res;
     },
     request_review: async input => {
-      const res = await orchestrator.requestReview(run.runId, input);
+      const res = await orchestrator.requestReview(run.runId, {
+        ...(input || {}),
+        ...(isOrchestration ? { agents: team, allowedTeamIds: frozenTeamIds } : {}),
+      });
       reviewCreated = res.reviewTask;
       addedTasks.push(res.reviewTask);
       return { reviewTaskKey: res.reviewTask.planKey, state: res.reviewTask.state };

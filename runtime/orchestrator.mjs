@@ -8,8 +8,36 @@ import { runWorkspaceTests } from './test-runner.mjs';
 import { DuoWorkflowRunner } from './duo-workflow.mjs';
 import { defaultAcpComplianceGuard } from './acp-compliance.mjs';
 import { resolveAutopilotEnabled } from './permission-policy.mjs';
+import { WORKFLOW_MODE_ORCHESTRATION } from './orchestration-directive.mjs';
+import {
+  classifyReviewVerdict,
+  canRunMarkCompleted,
+  getUnpassedLeafReviewTasks,
+  resolveReviewedTaskIds,
+} from './review-outcome.mjs';
 
-const REVIEW_FAIL_RE = /\b(REVIEW_FAILED|REJECTED|REJECT|FAILED_REVIEW)\b|审查未通过|验收不通过/i;
+function allocateUniquePlanKey(existingKeys, rawBase) {
+  const base = String(rawBase || 'task')
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^[^a-z]+/, 't-')
+    .slice(0, 36);
+  if (!existingKeys.has(base)) {
+    existingKeys.add(base);
+    return base;
+  }
+  for (let i = 2; i < 100; i += 1) {
+    const suffix = `-${i}`;
+    const candidate = `${base.slice(0, 40 - suffix.length)}${suffix}`;
+    if (!existingKeys.has(candidate)) {
+      existingKeys.add(candidate);
+      return candidate;
+    }
+  }
+  const fallback = `t-${Date.now().toString(36).slice(-8)}`;
+  existingKeys.add(fallback);
+  return fallback;
+}
 
 export class Orchestrator {
   constructor(store, options = {}) {
@@ -43,13 +71,17 @@ export class Orchestrator {
 
   maybeAutoAcceptDelivery(runId, { autopilotMode, reason } = {}) {
     const run = this.store.getRun(runId);
+    if (run.workflowMode === WORKFLOW_MODE_ORCHESTRATION) {
+      return { autoAccepted: false, delivery: run.delivery || null, reason: 'ORCHESTRATION_MANUAL_DELIVERY_REQUIRED' };
+    }
     const enabled = this.isAutopilotForRun(run, { autopilotMode }) || Boolean(this.store.policy?.autoAcceptDelivery);
     if (!enabled) return { autoAccepted: false, delivery: run.delivery || null };
     if (
       run.delivery?.acceptanceStatus === 'pending' &&
       !run.approvals.some(a => a.decision === 'pending') &&
       run.tasks.length > 0 &&
-      run.tasks.every(t => t.state === 'SUCCEEDED')
+      run.tasks.every(t => t.state === 'SUCCEEDED') &&
+      getUnpassedLeafReviewTasks(run.tasks, run.workflowMode).length === 0
     ) {
       try {
         const res = this.store.acceptDeliveryAtomic({
@@ -187,7 +219,15 @@ export class Orchestrator {
 
   async dispatchAllReady(runId, options = {}) {
     const tasks = this.store.tasks(runId);
-    const ready = tasks.filter(t => t.state === 'READY' && t.kind !== 'merge');
+    const allowedTeamSet = Array.isArray(options.allowedTeamIds) && options.allowedTeamIds.length > 0
+      ? new Set(options.allowedTeamIds)
+      : null;
+    const ready = tasks.filter(t => (
+      t.state === 'READY'
+      && t.kind !== 'merge'
+      && (!allowedTeamSet || allowedTeamSet.has(t.agentId))
+      && !(options.enforceReadOnly === true && t.mode === 'workspace-write')
+    ));
     if (!ready.length) return [];
     const activeCount = this.store.db
       .prepare("SELECT count(*) AS n FROM sa_attempts WHERE state IN ('RUNNING','CANCEL_REQUESTED','WAITING_AGENT')")
@@ -251,21 +291,54 @@ export class Orchestrator {
   async requestReview(runId, options = {}) {
     const run = this.store.getRun(runId);
     const targetTasks = options.targetTaskIds?.length
-      ? options.targetTaskIds.map(id => this.store.get(id))
+      ? options.targetTaskIds.map(id => {
+          const t = this.store.get(id);
+          if (t.runId !== runId) {
+            const err = new Error(`Target task ${id} does not belong to run ${runId}`);
+            err.code = 'TASK_RUN_MISMATCH';
+            throw err;
+          }
+          return t;
+        })
       : run.tasks.filter(t => t.state === 'SUCCEEDED' && ['execute', 'repair'].includes(t.kind));
 
     if (!targetTasks.length) {
       throw new Error('NO_COMPLETED_TASKS_TO_REVIEW');
     }
 
-    const agents = options.agents ?? await this.getAgents();
+    const maxTasksPerRun = Number(this.store.policy?.maxTasksPerRun ?? 12);
+    if (run.tasks.length + 1 > maxTasksPerRun) {
+      const err = new Error(`任务数已达单次运行上限（${run.tasks.length}/${maxTasksPerRun}），无法继续创建审查任务`);
+      err.code = 'BUDGET_TASKS_EXCEEDED';
+      throw err;
+    }
+
+    const rawAgents = options.agents ?? await this.getAgents();
+    const allowedTeamSet = Array.isArray(options.allowedTeamIds) && options.allowedTeamIds.length > 0
+      ? new Set(options.allowedTeamIds)
+      : null;
+    if (allowedTeamSet && options.reviewerAgentId && !allowedTeamSet.has(options.reviewerAgentId)) {
+      const err = new Error(`Reviewer agent ${options.reviewerAgentId} is outside authorized team`);
+      err.code = 'TEAM_BOUNDARY_VIOLATION';
+      throw err;
+    }
+    const agents = allowedTeamSet
+      ? rawAgents.filter(a => allowedTeamSet.has(a.id))
+      : rawAgents;
     // Pick the reviewer by capability instead of a hard-coded role id, so custom review roles work.
     const reviewerRole = findRoleByCapability(this.store.listRoles(), 'review', {
       preferId: options.reviewerRoleId || null,
       preferAgentId: options.reviewerAgentId || null,
       agents,
     });
-    const reviewerAgentId = options.reviewerAgentId || reviewerRole?.profileId;
+    const authorIds = new Set(targetTasks.map(t => t.agentId).filter(Boolean));
+    const fallbackTeamReviewer = allowedTeamSet
+      ? (agents.find(a => a.canExecute && !authorIds.has(a.id)) || agents.find(a => a.canExecute))
+      : null;
+    const roleProfileAllowed = reviewerRole?.profileId && (!allowedTeamSet || allowedTeamSet.has(reviewerRole.profileId))
+      ? reviewerRole.profileId
+      : null;
+    const reviewerAgentId = options.reviewerAgentId || roleProfileAllowed || fallbackTeamReviewer?.id;
     const reviewerAgent = agents.find(a => a.id === reviewerAgentId && a.canExecute);
     if (!reviewerAgent) {
       const err = new Error(`Reviewer agent unavailable: ${reviewerAgentId}`);
@@ -376,23 +449,57 @@ export class Orchestrator {
   }
 
   /**
-   * Evaluate Reviewer output and either pass acceptance or create a bounded Repair task (T05).
+   * Evaluate Reviewer output and either pass acceptance, flag ambiguous review for manual handling,
+   * or create a bounded Repair task (and optional read-only re-review task) (T05).
    */
   evaluateReviewOutcome(reviewTaskId, options = {}) {
     const reviewTask = this.store.get(reviewTaskId);
     if (reviewTask.state !== 'SUCCEEDED') {
       throw new Error(`Review task has not finished cleanly (state: ${reviewTask.state})`);
     }
+    const run = this.store.getRun(reviewTask.runId);
+    const strictVerdict = options.strictVerdict !== undefined
+      ? Boolean(options.strictVerdict)
+      : run.workflowMode === WORKFLOW_MODE_ORCHESTRATION;
     const output = String(reviewTask.result ?? '');
-    const failed = REVIEW_FAIL_RE.test(output);
-    const reviewedTaskIds = reviewTask.reviewedTaskIds ?? [];
+    const classified = classifyReviewVerdict(output, { strict: strictVerdict });
+    const reviewedTaskIds = resolveReviewedTaskIds(reviewTask, run.tasks);
 
-    if (!failed) {
+    if (classified.verdict === 'passed') {
       this.store.setAcceptanceState(reviewTaskId, 'passed');
       for (const tid of reviewedTaskIds) {
         this.store.setAcceptanceState(tid, 'passed');
       }
-      return { passed: true, repairTask: null };
+      let runCompleted = false;
+      if (options.settleIfComplete === true) {
+        const latest = this.store.getRun(reviewTask.runId);
+        if (canRunMarkCompleted(latest)) {
+          this.store.setRunStatus(reviewTask.runId, 'COMPLETED');
+          runCompleted = true;
+        }
+      }
+      return {
+        passed: true,
+        verdict: 'passed',
+        ambiguous: false,
+        repairTask: null,
+        reReviewTask: null,
+        runCompleted,
+        runStatus: this.store.getRun(reviewTask.runId).status,
+      };
+    }
+
+    if (classified.verdict === 'ambiguous') {
+      return {
+        passed: false,
+        verdict: 'ambiguous',
+        ambiguous: true,
+        repairTask: null,
+        reReviewTask: null,
+        runCompleted: false,
+        runStatus: run.status,
+        reason: classified.reason || '审查结论不明确，未给出明确的通过或修改要求，请人工核查。',
+      };
     }
 
     this.store.setAcceptanceState(reviewTaskId, 'failed');
@@ -401,7 +508,90 @@ export class Orchestrator {
     }
 
     if (options.autoCreateRepair === false) {
-      return { passed: false, repairTask: null };
+      return {
+        passed: false,
+        verdict: 'changes_requested',
+        ambiguous: false,
+        repairTask: null,
+        reReviewTask: null,
+      };
+    }
+
+    // Idempotency guard: if rework was already created for this exact reviewTask, return it without duplicating.
+    const existingRepair = run.tasks.find(
+      t => t.kind === 'repair' && (t.parentId === reviewTask.taskId || (t.dependsOn || []).includes(reviewTask.planKey)),
+    ) || null;
+    if (existingRepair) {
+      const existingReReview = run.tasks.find(
+        t => t.kind === 'review' && (t.parentId === existingRepair.taskId || (t.dependsOn || []).includes(existingRepair.planKey)),
+      ) || null;
+      return {
+        passed: false,
+        verdict: 'changes_requested',
+        ambiguous: false,
+        repairTask: existingRepair,
+        reReviewTask: existingReReview,
+        round: run.repairRounds,
+        deduplicated: true,
+      };
+    }
+
+    const pickTargetTask = () => {
+      if (options.repairTargetTaskId) return this.store.get(options.repairTargetTaskId);
+      if (!reviewedTaskIds.length) return null;
+      const candidates = reviewedTaskIds.map(id => run.tasks.find(t => t.taskId === id)).filter(Boolean);
+      if (candidates.length === 1) return candidates[0];
+      // If reviewer explicitly named one of the reviewed planKeys, target that task.
+      const mentioned = candidates.find(t => t.planKey && output.includes(t.planKey));
+      if (mentioned) return mentioned;
+      // Otherwise prefer the latest repair/execute candidate (or first reviewed task).
+      return candidates.find(t => t.kind === 'repair') || candidates[0] || null;
+    };
+
+    const targetTask = pickTargetTask();
+    if (!targetTask) {
+      return {
+        passed: false,
+        verdict: 'changes_requested',
+        ambiguous: false,
+        repairTask: null,
+        reReviewTask: null,
+        reason: '未找到可定位的返工目标任务，请人工核查。',
+      };
+    }
+
+    const createReReview = options.createReReview === true;
+    const allowedTeamSet = Array.isArray(options.allowedTeamIds) && options.allowedTeamIds.length > 0
+      ? new Set(options.allowedTeamIds)
+      : null;
+    if (allowedTeamSet) {
+      if (!allowedTeamSet.has(targetTask.agentId) || (createReReview && !allowedTeamSet.has(reviewTask.agentId))) {
+        return {
+          passed: false,
+          verdict: 'changes_requested',
+          ambiguous: false,
+          repairTask: null,
+          reReviewTask: null,
+          teamViolation: true,
+          reason: '返工或复审成员不在原始授权团队范围内，已停止自动返工，请人工处理。',
+        };
+      }
+    }
+
+    // Enforce maxTasksPerRun BEFORE incrementing repairRounds so budget exhaustion never leaves partial rework.
+    const neededSlots = createReReview ? 2 : 1;
+    const maxTasksPerRun = Number(this.store.policy?.maxTasksPerRun ?? 12);
+    if (run.tasks.length + neededSlots > maxTasksPerRun) {
+      return {
+        passed: false,
+        verdict: 'changes_requested',
+        ambiguous: false,
+        repairTask: null,
+        reReviewTask: null,
+        budgetExhausted: true,
+        budgetCode: 'BUDGET_TASKS_EXCEEDED',
+        reason: `当前任务数已接近单次运行上限（${run.tasks.length}/${maxTasksPerRun}），无法继续创建返工与复审任务，请人工处理。`,
+      };
     }
 
     // Enforce bounded repair rounds (T05 / T11).
@@ -411,21 +601,26 @@ export class Orchestrator {
     } catch (err) {
       if (err.code === 'REPAIR_LIMIT_REACHED') {
         this.store.setRunStatus(reviewTask.runId, 'REPAIR_LIMIT_REACHED');
-        return { passed: false, repairTask: null, repairLimitReached: true };
+        const maxRounds = this.store.policy?.maxRepairRounds ?? 2;
+        return {
+          passed: false,
+          verdict: 'changes_requested',
+          ambiguous: false,
+          repairTask: null,
+          reReviewTask: null,
+          repairLimitReached: true,
+          runCompleted: false,
+          runStatus: 'REPAIR_LIMIT_REACHED',
+          reason: `已达到最大自动返工轮次上限（${maxRounds} 轮），请人工核查审查意见与工作区改动。`,
+        };
       }
       throw err;
     }
 
-    const targetTask = options.repairTargetTaskId
-      ? this.store.get(options.repairTargetTaskId)
-      : (reviewedTaskIds.length ? this.store.get(reviewedTaskIds[0]) : null);
-
-    if (!targetTask) {
-      return { passed: false, repairTask: null };
-    }
-
+    const existingKeys = new Set(run.tasks.map(t => t.planKey));
+    const repairPlanKey = allocateUniquePlanKey(existingKeys, `repair-${round}-${targetTask.planKey}`);
     const repairTask = this.store.addTaskToRun(reviewTask.runId, {
-      id: `repair-${round}-${targetTask.planKey}`.slice(0, 40),
+      id: repairPlanKey,
       agentId: targetTask.agentId,
       agent: targetTask.agent,
       roleId: targetTask.roleId,
@@ -440,7 +635,39 @@ export class Orchestrator {
       depth: 1,
     });
 
-    return { passed: false, repairTask, round };
+    let reReviewTask = null;
+    if (createReReview) {
+      const reReviewPlanKey = allocateUniquePlanKey(existingKeys, `re-review-${round}-${reviewTask.planKey}`);
+      const reReviewedIds = [...new Set([repairTask.taskId, ...reviewedTaskIds])];
+      reReviewTask = this.store.addTaskToRun(reviewTask.runId, {
+        id: reReviewPlanKey,
+        agentId: reviewTask.agentId,
+        agent: reviewTask.agent,
+        roleId: reviewTask.roleId,
+        roleName: reviewTask.roleName || '审查官',
+        kind: 'review',
+        mode: 'read-only',
+        objective: `第 ${round} 轮返工后独立只读复审 [${repairTask.planKey}] 及关联改动`,
+        task: `第 ${round} 轮独立只读复审 [${repairTask.planKey}]`,
+        acceptance: '核对返工修复与原始验收条件，明确输出 REVIEW_PASSED 或 REVIEW_FAILED 及剩余问题。',
+        acceptanceCriteria: Array.isArray(reviewTask.acceptanceCriteria) && reviewTask.acceptanceCriteria.length
+          ? reviewTask.acceptanceCriteria
+          : [targetTask.acceptance, '明确输出 REVIEW_PASSED 或 REVIEW_FAILED'],
+        dependsOn: [repairTask.planKey],
+        reviewedTaskIds: reReviewedIds,
+        parentId: repairTask.taskId,
+        depth: 1,
+      });
+    }
+
+    return {
+      passed: false,
+      verdict: 'changes_requested',
+      ambiguous: false,
+      repairTask,
+      reReviewTask,
+      round,
+    };
   }
 
   /**
@@ -595,10 +822,13 @@ export class Orchestrator {
       },
     });
 
-    const autopilot = this.isAutopilotForRun(run, options);
-    const requireMergeApproval = options.requireMergeApproval !== undefined
-      ? Boolean(options.requireMergeApproval)
-      : (autopilot ? false : this.store.policy?.requireMergeApproval !== false);
+    const isOrchestration = run.workflowMode === WORKFLOW_MODE_ORCHESTRATION;
+    const autopilot = isOrchestration ? false : this.isAutopilotForRun(run, options);
+    const requireMergeApproval = isOrchestration
+      ? true
+      : (options.requireMergeApproval !== undefined
+          ? Boolean(options.requireMergeApproval)
+          : (autopilot ? false : this.store.policy?.requireMergeApproval !== false));
 
     if (requireMergeApproval) {
       this.store.setRunStatus(runId, 'WAITING_APPROVAL');
@@ -1077,7 +1307,7 @@ export class Orchestrator {
     }
 
     const finalRun = this.store.getRun(runId);
-    if ((finalRun.status === 'ACTIVE' || finalRun.status === 'COMPLETED') && finalRun.tasks.length > 0 && finalRun.tasks.every(t => t.state === 'SUCCEEDED')) {
+    if ((finalRun.status === 'ACTIVE' && canRunMarkCompleted(finalRun)) || (finalRun.status === 'COMPLETED' && finalRun.tasks.length > 0 && finalRun.tasks.every(t => t.state === 'SUCCEEDED'))) {
       if (!finalRun.delivery) {
         this.store.ensureDeliveryForRun(runId);
       }

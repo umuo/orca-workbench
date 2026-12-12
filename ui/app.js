@@ -5093,6 +5093,30 @@ async function retryTaskAndRefresh(taskId, version, draft = null) {
   return res;
 }
 
+async function handleEvaluateReviewClick(evalBtn, taskId, draft = null) {
+  if (!evalBtn || !taskId) return;
+  evalBtn.disabled = true;
+  try {
+    const res = await window.desktop.evaluateReview(taskId);
+    if (res?.ambiguous) {
+      if (draft) draft.error = res.reason || '审查结论不明确，未自动通过或返工；请查看审查详情后人工处理。';
+      evalBtn.disabled = false;
+    } else if (res?.repairLimitReached) {
+      if (draft) draft.error = res.reason || '已达到最大返工轮次上限，请人工核查审查意见与工作区改动。';
+    } else if (res?.budgetExhausted || res?.teamViolation) {
+      if (draft) draft.error = res.reason || '无法自动创建返工任务，请人工核查处理。';
+      evalBtn.disabled = false;
+    } else if (res?.passed) {
+      if (draft) draft.error = '';
+    }
+  } catch (err) {
+    if (draft) draft.error = `评估失败：${err.message}`;
+    evalBtn.disabled = false;
+  }
+  await refreshActiveRun();
+  render();
+}
+
 async function handleRetryButtonClick(retryBtn, taskId, version, draft = null) {
   const prevLabel = retryBtn.textContent;
   retryBtn.disabled = true;
@@ -5149,12 +5173,7 @@ function buildTaskActions(item, draft, includeInspectBtn = false) {
     const evalBtn = document.createElement('button');
     evalBtn.className = 'btn-primary small';
     evalBtn.textContent = '应用审查结论';
-    evalBtn.onclick = async () => {
-      evalBtn.disabled = true;
-      try { await window.desktop.evaluateReview(item.taskId); }
-      catch (err) { draft.error = `评估失败：${err.message}`; }
-      await refreshActiveRun();
-    };
+    evalBtn.onclick = () => void handleEvaluateReviewClick(evalBtn, item.taskId, draft);
     actions.append(evalBtn);
   }
 
@@ -10821,6 +10840,11 @@ function syncPipelineHeaderAndControls(tasks, runId, runDetail, draft = null) {
     ? workspaces.some(w => (w.taskId && w.branch && w.status === 'COMPLETED') || w.status === 'INTEGRATED')
     : (completedExec > 0 && runStatus !== 'COMPLETED');
   const allTasksDone = tasks.length > 0 && doneCount === tasks.length;
+  const workflowMode = runDetail?.workflowMode || currentDraft()?.workflowMode || null;
+  const completionBlocker = window.SuperAgentSidebar?.getOrchestrationCompletionBlocker
+    ? window.SuperAgentSidebar.getOrchestrationCompletionBlocker(tasks, { workflowMode, runStatus })
+    : null;
+  const isRepairLimitReached = runStatus === 'REPAIR_LIMIT_REACHED';
   const hasNoRunnableWork = readyCount === 0 && blockedCount === 0 && runningCount === 0;
   const isPartialCancelled = !workflowRunning && hasNoRunnableWork && failedCount === 0 && cancelledCount > 0;
 
@@ -10832,7 +10856,8 @@ function syncPipelineHeaderAndControls(tasks, runId, runDetail, draft = null) {
   if (orb) {
     orb.className = 'pipeline-orb';
     if (runningCount > 0 || workflowRunning) orb.classList.add('running');
-    else if (hasPendingApproval || hasPendingQuestion) orb.classList.add('waiting');
+    else if (hasPendingApproval || hasPendingQuestion || isRepairLimitReached) orb.classList.add('waiting');
+    else if (completionBlocker && hasNoRunnableWork) orb.classList.add(completionBlocker.kind === 'review_failed' ? 'failed' : 'waiting');
     else if (isRunCompleted || allTasksDone) orb.classList.add('done');
     else if (failedCount > 0) orb.classList.add('failed');
     else if (isPartialCancelled || isRunCancelled) orb.classList.add(doneCount > 0 ? 'waiting' : 'muted');
@@ -10847,6 +10872,14 @@ function syncPipelineHeaderAndControls(tasks, runId, runDetail, draft = null) {
       titleEl.textContent = `等待用户答复 · ${doneCount}/${tasks.length}`;
     } else if (hasPendingApproval) {
       titleEl.textContent = `等待人工审批 · ${doneCount}/${tasks.length}`;
+    } else if (isRepairLimitReached) {
+      titleEl.textContent = `已达返工上限 · 待人工处理`;
+    } else if (completionBlocker && hasNoRunnableWork) {
+      titleEl.textContent = completionBlocker.kind === 'review_failed'
+        ? `独立审查未通过 · 待处理`
+        : (completionBlocker.kind === 'uncovered_write'
+            ? `改动待独立审查 · ${doneCount}/${tasks.length}`
+            : `审查结论待确认 · ${doneCount}/${tasks.length}`);
     } else if (isRunCompleted || allTasksDone) {
       titleEl.textContent = allTasksDone
         ? (isRunCompleted || hasMergedBranch ? `已完成 · ${tasks.length}/${tasks.length}` : `全部任务已完成 · ${tasks.length}/${tasks.length}`)
@@ -10874,6 +10907,14 @@ function syncPipelineHeaderAndControls(tasks, runId, runDetail, draft = null) {
       metaEl.textContent = `${flowLabel} · 主 Agent 正在分析进展并决定下一步…`;
     } else if (hasPendingApproval) {
       metaEl.textContent = `${flowLabel} · 请先在上方审批单确认后再继续`;
+    } else if (isRepairLimitReached) {
+      metaEl.textContent = `${flowLabel} · 自动返工已达上限，请核查审查意见后人工处理`;
+    } else if (completionBlocker && hasNoRunnableWork) {
+      metaEl.textContent = completionBlocker.kind === 'review_failed'
+        ? `${flowLabel} · 审查发现需修改项，未自动合并，请查看详情`
+        : (completionBlocker.kind === 'uncovered_write'
+            ? `${flowLabel} · 存在尚未通过独立审查的写入改动，请发起审查后核对`
+            : `${flowLabel} · 审查未给出明确结论，请查看详情后决定下一步`);
     } else if (isRunCompleted || allTasksDone) {
       if (deliveryStatus === 'accepted') {
         metaEl.textContent = `${flowLabel} · 已验收通过`;
@@ -10930,6 +10971,8 @@ function syncPipelineHeaderAndControls(tasks, runId, runDetail, draft = null) {
     autoDisabledReason = '当前运行已完成，无需再次执行';
   } else if (isRunCancelled) {
     autoDisabledReason = '当前运行已取消';
+  } else if (isRepairLimitReached) {
+    autoDisabledReason = '已达到自动修复轮次上限，请人工核查审查结论';
   } else if (hasPendingApproval) {
     autoDisabledReason = '存在待人工审批事项，请先处理审批';
   } else if (readyCount === 0 && failedCount > 0) {
@@ -11098,12 +11141,9 @@ function buildRowQuickAction(item, draft, runDetail) {
     evalBtn.type = 'button';
     evalBtn.className = 'btn-primary small pipeline-row-action';
     evalBtn.textContent = '应用审查';
-    evalBtn.onclick = async e => {
+    evalBtn.onclick = e => {
       e.stopPropagation();
-      evalBtn.disabled = true;
-      try { await window.desktop.evaluateReview(item.taskId); }
-      catch (err) { draft.error = `评估失败：${err.message}`; }
-      await refreshActiveRun();
+      void handleEvaluateReviewClick(evalBtn, item.taskId, draft);
     };
     return evalBtn;
   }

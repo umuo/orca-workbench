@@ -10,6 +10,8 @@ import { AppSettings, BUILTIN_DUO_PRESETS, sanitizeDuoPresets, toRuntimePolicy }
 import { TaskStore } from './runtime/task-store.mjs';
 import { Orchestrator } from './runtime/orchestrator.mjs';
 import { TurnQueueCoordinator } from './runtime/turn-queue.mjs';
+import { OrchestrationAutoSupervisor } from './runtime/orchestration-auto-supervisor.mjs';
+import { canRunMarkCompleted } from './runtime/review-outcome.mjs';
 import { isDuoWorkflowMode, WORKFLOW_MODE_DUO } from './runtime/duo-workflow.mjs';
 import { getActiveWorkerCount, shutdownAllWorkers, sessionPermissionGrants } from './runtime/executor.mjs';
 import { evictWarmAcpSession, shutdownAllWarmAcpSessions } from './runtime/acp-supervisor.mjs';
@@ -497,17 +499,22 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     }
     store.subscribe(emitRuntimeEvent);
 
+    let orchestrationAutoSupervisor = null;
+
     const reportedTaskResults = new Set();
     store.subscribe(evt => {
-      if (evt?.type !== 'task.updated' || evt?.payload?.state !== 'SUCCEEDED' || !evt.taskId) return;
-      if (reportedTaskResults.has(evt.taskId)) return;
+      if (evt?.type !== 'task.updated' || !evt.taskId) return;
+      const isTaskSucceeded = evt?.payload?.state === 'SUCCEEDED';
+      const isAcceptancePassed = evt?.payload?.acceptanceState === 'passed';
+      if (!isTaskSucceeded && !isAcceptancePassed) return;
       queueMicrotask(() => {
         try {
-          if (reportedTaskResults.has(evt.taskId)) return;
           const task = store.get(evt.taskId);
           const run = store.getRun(task.runId);
           if (!run?.conversationId) return;
           if (
+            isTaskSucceeded &&
+            !reportedTaskResults.has(evt.taskId) &&
             !isDuoWorkflowMode(run.workflowMode) &&
             task.kind === 'execute' &&
             typeof task.result === 'string' &&
@@ -536,11 +543,9 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
           }
           if (
             !isDuoWorkflowMode(run.workflowMode) &&
-            run.status === 'ACTIVE' &&
-            run.tasks.length > 0 &&
-            run.tasks.every(t => t.state === 'SUCCEEDED') &&
-            !run.approvals.some(a => a.decision === 'pending') &&
-            !(run.questions || []).some(q => q.status === 'pending')
+            !orchestrationAutoSupervisor?.isManagedActiveOrPending(run.runId) &&
+            !orchestrator.isWorkflowRunning(run.runId) &&
+            canRunMarkCompleted(run)
           ) {
             store.setRunStatus(run.runId, 'COMPLETED');
           }
@@ -817,11 +822,26 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     }
     await syncCoordinatorMeta();
 
+    orchestrationAutoSupervisor = new OrchestrationAutoSupervisor({
+      store,
+      orchestrator,
+      resolveModel: ({ agents } = {}) => settings.resolve(agents ? { agents } : undefined),
+      getAgents: () => listAgents(),
+      getTimeoutMs: () => currentSettings.taskTimeoutSec * 1000,
+      logger,
+    });
+
     const turnQueue = new TurnQueueCoordinator({
       store,
       orchestrator,
       resolveCoordinatorMeta: () => latestCoordinatorMeta,
       emitEvent: emitRuntimeEvent,
+      isAutoSupervisionPending: runId => orchestrationAutoSupervisor.isPendingWake(runId),
+      onTurnSettled: (conversationId, runId) => orchestrationAutoSupervisor.onTurnSettled(conversationId, runId),
+      onManualStop: ({ conversationId, runId }) => {
+        if (runId) orchestrationAutoSupervisor.onRunManuallyStopped(runId);
+        if (conversationId) orchestrationAutoSupervisor.onConversationStopped(conversationId);
+      },
       executeTurn: async ({ conversationId, item }) => {
         const allAgents = await listAgents();
         const team = item.team?.length
@@ -884,6 +904,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
         return { outcome: res?.cancelled ? 'cancelled' : 'succeeded', runId };
       },
     });
+    orchestrationAutoSupervisor.setTurnQueue(turnQueue);
 
     function handle(name, callback) {
       ipcMain.handle(name, async (event, ...args) => {
@@ -1224,6 +1245,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
 
     function stopAndDeleteConversation(conversationId) {
       if (typeof conversationId !== 'string' || !conversationId) throw new Error('Invalid conversationId');
+      try { orchestrationAutoSupervisor.onConversationStopped(conversationId); } catch {}
       try { turnQueue.stopConversation(conversationId, { silent: true }); } catch {}
       const ACTIVE_OR_PENDING_STATES = new Set([
         'CREATED', 'BLOCKED', 'READY', 'RUNNING', 'WAITING_APPROVAL', 'WAITING_AGENT', 'CANCEL_REQUESTED',
@@ -1692,11 +1714,12 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       activeDirectConversations,
       turnQueue,
       cancelRun: runId => {
+        orchestrationAutoSupervisor.onRunManuallyStopped(runId);
         turnQueue.onRunManuallyStopped(runId);
         return orchestrator.cancelRun(runId);
       },
       isWorkflowRunning: runId => {
-        if (!orchestrator.isWorkflowRunning(runId)) return false;
+        if (!orchestrator.isWorkflowRunning(runId) && !orchestrationAutoSupervisor.isPendingWake(runId)) return false;
         try {
           const st = store.getRun(runId)?.status;
           if (['CANCELLED', 'CANCELLING', 'COMPLETED'].includes(st)) return false;
@@ -1767,6 +1790,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     handle('queue:promote_to_steer', payload => turnQueue.promoteQueuedToSteer(payload || {}));
     handle('conversations:steer', payload => turnQueue.steerConversation(payload || {}));
     handle('conversations:stop', conversationId => {
+      orchestrationAutoSupervisor.onConversationStopped(conversationId);
       clearPendingDirectApprovalsForConversation(conversationId);
       evictWarmAcpSession(conversationId);
       return turnQueue.stopConversation(conversationId);
@@ -1775,6 +1799,17 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     function launchSupervisorLoop(runId, teamIds, opts = {}) {
       let run = null;
       try { run = store.getRun(runId); } catch {}
+      if (run?.workflowMode === WORKFLOW_MODE_ORCHESTRATION) {
+        const { promise: _promise, ...serializable } = orchestrationAutoSupervisor.startRun(runId, {
+          teamIds,
+          maxTurns: opts.maxTurns ?? 6,
+          autopilotMode: opts.autopilotMode,
+          runtimeMode: opts.runtimeMode,
+          interactionMode: opts.interactionMode,
+          model: opts.model ?? null,
+        });
+        return serializable;
+      }
       if (run && ['COMPLETED', 'CANCELLED', 'CANCELLING', 'REPAIR_LIMIT_REACHED'].includes(run.status)) {
         return { started: false, alreadyRunning: false, reason: 'run_settled', status: run.status, runId };
       }
@@ -2318,7 +2353,13 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
         turnHandle.updateRunId(emittedRunId);
         if (runId) {
           if (policy.shouldLaunchSupervisorLoop) {
-            launchSupervisorLoop(runId, team, { maxTurns: policy.supervisorMaxTurns, autopilotMode });
+            launchSupervisorLoop(runId, team, {
+              maxTurns: policy.supervisorMaxTurns,
+              autopilotMode,
+              runtimeMode,
+              interactionMode,
+              model,
+            });
           } else if (policy.shouldAutoDispatchReady) {
             void orchestrator.dispatchAllReady(runId).catch(() => {});
           }
@@ -2445,7 +2486,23 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       await orchestrator.dispatchTask(reviewTask.taskId);
       return { reviewTask: store.get(reviewTask.taskId), integration };
     });
-    handle('tasks:evaluate_review', reviewTaskId => orchestrator.evaluateReviewOutcome(reviewTaskId));
+    handle('tasks:evaluate_review', reviewTaskId => {
+      const reviewTask = store.get(reviewTaskId);
+      const preRun = store.getRun(reviewTask.runId);
+      const isOrchestration = preRun.workflowMode === WORKFLOW_MODE_ORCHESTRATION;
+      const isAutoSupervised = Boolean(orchestrationAutoSupervisor?.isManagedActiveOrPending(reviewTask.runId));
+      const canSettleManually = !isDuoWorkflowMode(preRun.workflowMode)
+        && !isAutoSupervised
+        && !orchestrator.isWorkflowRunning(reviewTask.runId);
+      const outcome = orchestrator.evaluateReviewOutcome(reviewTaskId, {
+        ...(isOrchestration ? { strictVerdict: true, createReReview: true } : {}),
+        settleIfComplete: canSettleManually,
+      });
+      return {
+        ...outcome,
+        runStatus: store.getRun(reviewTask.runId).status,
+      };
+    });
     handle('tasks:merge', (runId, targetBranch) =>
       orchestrator.requestMerge(runId, { targetBranch: typeof targetBranch === 'string' ? targetBranch : undefined })
     );
@@ -2596,6 +2653,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       notificationCoordinator.dispose();
       taskScheduler.dispose();
       terminalManager.disposeAll();
+      orchestrationAutoSupervisor.destroy();
       turnQueue.destroy();
       logger.info('app', 'Orca shutting down cleanly');
       try { store.db.close(); } catch {}

@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { logger } from './logger.mjs';
 import { isDuoWorkflowMode } from './duo-workflow.mjs';
+import { canRunMarkCompleted } from './review-outcome.mjs';
 
 const RUNNING_TASK_STATES = new Set(['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED']);
 const TERMINAL_BAD_RUN_STATUSES = new Set(['CANCELLED', 'CANCELLING', 'APPROVAL_REJECTED', 'REPAIR_LIMIT_REACHED']);
@@ -81,6 +82,9 @@ export class TurnQueueCoordinator {
     applyCheckpointSteers = null,
     resolveCoordinatorMeta = null,
     emitEvent = null,
+    isAutoSupervisionPending = null,
+    onTurnSettled = null,
+    onManualStop = null,
   }) {
     if (!store) throw new Error('TurnQueueCoordinator requires a TaskStore');
     this.store = store;
@@ -89,6 +93,9 @@ export class TurnQueueCoordinator {
     this.applyCheckpointSteers = applyCheckpointSteers;
     this.resolveCoordinatorMeta = resolveCoordinatorMeta;
     this.emitEvent = emitEvent;
+    this.isAutoSupervisionPending = typeof isAutoSupervisionPending === 'function' ? isAutoSupervisionPending : null;
+    this.onTurnSettled = typeof onTurnSettled === 'function' ? onTurnSettled : null;
+    this.onManualStop = typeof onManualStop === 'function' ? onManualStop : null;
 
     this.activeTurns = new Map();
     this.workflowLiveByConv = new Map();
@@ -203,7 +210,7 @@ export class TurnQueueCoordinator {
     const workflowLive = this.workflowLiveByConv.get(conversationId) || null;
     const workflowRunning = Boolean(
       latestRunId
-      && this.orchestrator?.isWorkflowRunning?.(latestRunId)
+      && (this.orchestrator?.isWorkflowRunning?.(latestRunId) || this.isAutoSupervisionPending?.(latestRunId))
       && !this.workflowAbortedByRun.has(latestRunId)
       && !['CANCELLED', 'CANCELLING', 'COMPLETED'].includes(run?.status),
     );
@@ -473,6 +480,7 @@ export class TurnQueueCoordinator {
         return;
       }
       if (outcome === 'succeeded') {
+        try { this.onTurnSettled?.(conversationId, effectiveRunId); } catch {}
         this.#scheduleSettleCheck(conversationId, effectiveRunId);
       }
     };
@@ -807,6 +815,10 @@ export class TurnQueueCoordinator {
         if (!isAckedOldRun) {
           this.#pauseQueueIfNonEmpty(convId, 'approval_rejected', '审批已拒绝，排队消息已暂停保留；确认后可手动恢复。');
         }
+      } else if (status === 'REPAIR_LIMIT_REACHED') {
+        if (!isAckedOldRun) {
+          this.#pauseQueueIfNonEmpty(convId, 'task_failed', '已达到最大自动修复轮次上限，排队消息已暂停保留；请核查后手动恢复。');
+        }
       } else if (status === 'COMPLETED') {
         const exec = this.getExecutionState(convId);
         const queue = this.store.getQueueState(convId);
@@ -899,11 +911,18 @@ export class TurnQueueCoordinator {
     const ignoreCheckRun = Boolean(checkRunId && ackRunId && checkRunId === ackRunId);
 
     if (checkRunId && !ignoreCheckRun) {
+      if (this.isAutoSupervisionPending?.(checkRunId)) {
+        return;
+      }
       let run = null;
       try { run = this.store.getRun(checkRunId); } catch {}
       if (run) {
         if (run.tasks.some(t => ['FAILED', 'INTERRUPTED'].includes(t.state))) {
           this.#pauseQueueIfNonEmpty(conversationId, 'task_failed', '当前运行存在失败或中断任务，排队消息已保留；请核查后手动恢复。');
+          return;
+        }
+        if (run.status === 'REPAIR_LIMIT_REACHED' && checkRunId === latestRunId) {
+          this.#pauseQueueIfNonEmpty(conversationId, 'task_failed', '已达到最大自动修复轮次上限，排队消息已暂停保留；请核查后手动恢复。');
           return;
         }
         if (TERMINAL_BAD_RUN_STATUSES.has(run.status) && checkRunId === latestRunId) {
@@ -915,6 +934,9 @@ export class TurnQueueCoordinator {
           return;
         }
         if (run.status === 'ACTIVE' && run.tasks.some(t => t.state === 'READY' || t.state === 'BLOCKED')) {
+          return;
+        }
+        if (run.status === 'ACTIVE' && run.tasks.length > 0 && !canRunMarkCompleted(run)) {
           return;
         }
       }
@@ -1540,6 +1562,7 @@ export class TurnQueueCoordinator {
     if (!convId) return;
     this.manualStopByConv.add(convId);
     this.workflowAbortedByRun.add(runId);
+    try { this.onManualStop?.({ conversationId: convId, runId }); } catch {}
 
     const activeTurn = this.activeTurns.get(convId);
     if (activeTurn) {
@@ -1562,6 +1585,7 @@ export class TurnQueueCoordinator {
   stopConversation(conversationId, { silent = false } = {}) {
     if (!conversationId || typeof conversationId !== 'string') throw new Error('INVALID_CONVERSATION_ID');
     this.manualStopByConv.add(conversationId);
+    try { this.onManualStop?.({ conversationId, runId: null }); } catch {}
 
     const activeTurn = this.activeTurns.get(conversationId) || null;
     if (activeTurn) {

@@ -27,6 +27,9 @@ const permissionAfterAnswer = args.has('--permission-after-answer');
 const writeFile = args.get('--write-file') || '';
 const traceFile = args.get('--trace-file') || '';
 const delayMs = Number(args.get('--delay') || 0);
+const reviewMode = args.get('--review-mode') || '';
+const fixedOutput = args.get('--fixed-output') || '';
+const failExit = args.has('--fail-exit');
 
 const lines = createInterface({ input: process.stdin });
 const send = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
@@ -214,6 +217,50 @@ lines.on('line', async line => {
           `// session=${sid}\n// turn=${turnCount}\nexport const answer = ${JSON.stringify(extractedAnswer || 'none')};\n`,
           'utf8',
         );
+      }
+
+      if (failExit) {
+        trace.turns.push({ turnNo: turnCount, sessionId: sid, prompt: rawPrompt, output: 'FORCED_FAIL' });
+        flushTrace();
+        send({ id, error: { code: -32001, message: 'Fixture simulated execution failure' } });
+        setTimeout(() => process.exit(1), 20);
+        return;
+      }
+
+      if (reviewMode) {
+        let parsedTask = {};
+        try {
+          const jsonStart = rawPrompt.indexOf('{');
+          if (jsonStart !== -1) parsedTask = JSON.parse(rawPrompt.slice(jsonStart));
+        } catch {}
+        let revOut = '';
+        if (reviewMode === 'pass') {
+          revOut = `REVIEW_PASSED: 已独立只读核查所有前置产物与验收标准 (${vendor})`;
+        } else if (reviewMode === 'always-fail') {
+          revOut = `REVIEW_FAILED: 仍存在未修复问题，请继续修改 (${vendor})`;
+        } else if (reviewMode === 'ambiguous') {
+          revOut = `已完成查看，整体结构大致可读，建议酌情关注命名与注释风格。`;
+        } else if (reviewMode === 'fail-if-unrepaired') {
+          const deps = Array.isArray(parsedTask.dependencies) ? parsedTask.dependencies : [];
+          const hasRepairDep = deps.some(d => String(d?.plan_key || '').startsWith('repair-'))
+            || /repair-\d+/.test(rawPrompt);
+          revOut = hasRepairDep
+            ? `REVIEW_PASSED: 复审确认返工修复已满足验收标准 (${vendor})`
+            : `REVIEW_FAILED: 首次审查发现缺少边界校验，请按原授权返工修复 (${vendor})`;
+        }
+        trace.turns.push({ turnNo: turnCount, sessionId: sid, prompt: rawPrompt, output: revOut });
+        flushTrace();
+        emitText(sid, revOut);
+        send({ id, result: { stopReason: 'end_turn' } });
+        return;
+      }
+
+      if (fixedOutput) {
+        trace.turns.push({ turnNo: turnCount, sessionId: sid, prompt: rawPrompt, output: fixedOutput });
+        flushTrace();
+        emitText(sid, fixedOutput);
+        send({ id, result: { stopReason: 'end_turn' } });
+        return;
       }
 
       const finalText = turnCount > 1

@@ -12,10 +12,15 @@ import {
   ORCHESTRATION_EMPTY_GOAL_MESSAGE,
   ORCHESTRATION_NO_EXECUTORS_MESSAGE,
   ORCHESTRATION_PLAN_REQUIRED_MESSAGE,
+  WORKFLOW_MODE_ORCHESTRATION,
   createOrchestrationError,
   parseSlashOrchestrationInput,
   buildOrchestrationCoordinatorGuidance,
 } from './orchestration-directive.mjs';
+import {
+  canRunMarkCompleted,
+  evaluatePendingOrchestrationReviews,
+} from './review-outcome.mjs';
 import {
   isAcpSupervisorModel,
   handleUserTurnWithAcp,
@@ -577,11 +582,11 @@ export async function handleUserTurn({
  * Build a concise, evidence-backed digest of the current Run for the Supervisor Loop
  * (hard evidence: task states, real artifacts, diffs, test results, conflicts, pending approvals).
  */
-export function buildEvidenceDigest(store, runId) {
+export function buildEvidenceDigest(store, runId, { turnUsed = null, maxTurns = null } = {}) {
   const run = store.getRun(runId);
   const taskLines = run.tasks.map(t => {
     const snippet = t.result ? ` result="${String(t.result).replace(/\s+/g, ' ').slice(0, 260)}"` : '';
-    return `- [${t.planKey}] taskId=${t.taskId} kind=${t.kind} owner=${t.agentId} state=${t.state} acceptance=${t.acceptanceState} deps=[${(t.dependsOn || []).join(',')}]${snippet}`;
+    return `- [${t.planKey}] taskId=${t.taskId} kind=${t.kind} mode=${t.mode || 'read-only'} owner=${t.agentId} state=${t.state} acceptance=${t.acceptanceState} deps=[${(t.dependsOn || []).join(',')}]${snippet}`;
   }).join('\n');
 
   const testArtifacts = run.artifacts.filter(a => a.kind === 'test_output').slice(-3);
@@ -599,9 +604,12 @@ export function buildEvidenceDigest(store, runId) {
   const memPrompt = run.projectRoot && typeof store.getEffectiveProjectMemoryPrompt === 'function'
     ? store.getEffectiveProjectMemoryPrompt(run.projectRoot)
     : '';
+  const turnBudgetNote = (Number.isInteger(turnUsed) && Number.isInteger(maxTurns))
+    ? ` | supervisorTurns=${turnUsed}/${maxTurns}`
+    : '';
 
   return [
-    `Run ${run.runId} | status=${run.status} | repairRounds=${run.repairRounds}/${store.policy.maxRepairRounds} | projectRoot=${run.projectRoot || 'none'}`,
+    `Run ${run.runId} | status=${run.status} | workflowMode=${run.workflowMode || 'default'} | repairRounds=${run.repairRounds}/${store.policy.maxRepairRounds}${turnBudgetNote} | projectRoot=${run.projectRoot || 'none'}`,
     `目标: ${run.goal}`,
     memPrompt ? `\n${memPrompt.slice(0, 2400)}` : '',
     `\n【任务状态】\n${taskLines || '(无)'}`,
@@ -625,59 +633,146 @@ export async function superviseRun({
   orchestrator,
   agents = null,
   maxTurns = 6,
+  turnOffset = 0,
   timeoutMs = 120000,
   autopilotMode = undefined,
+  runtimeMode = undefined,
+  interactionMode = undefined,
   onRegisterLive = null,
+  onReworkCreated = null,
 }) {
   if (!model) throw new Error('SUPERVISOR_MODEL_REQUIRED');
   const allAgents = agents ?? await listAgents();
-  const team = allAgents.filter(a => a.canExecute && (!teamIds || teamIds.includes(a.id)));
-  const roles = store.listRoles();
   const initialRun = store.getRun(runId);
+  const isOrchestration = initialRun.workflowMode === WORKFLOW_MODE_ORCHESTRATION;
+  const effectiveTeamIds = Array.isArray(teamIds) && teamIds.length > 0
+    ? teamIds
+    : (isOrchestration
+        ? [...new Set((initialRun.tasks || []).map(t => t.agentId).filter(Boolean))]
+        : null);
+  const team = allAgents.filter(a => a.canExecute && (!effectiveTeamIds || effectiveTeamIds.includes(a.id)));
+  const allowedTeamIds = team.map(a => a.id);
+  const allowedTeamSet = new Set(allowedTeamIds);
+  const effectiveAgents = isOrchestration ? team : allAgents;
+  const roles = store.listRoles();
   const resolvedAutopilot = typeof autopilotMode === 'boolean'
     ? autopilotMode
     : Boolean(orchestrator.isAutopilotForRun?.(initialRun));
+  const effectiveAutopilot = isOrchestration ? false : resolvedAutopilot;
+  const isPlanOnly = normalizeInteractionMode(interactionMode, DEFAULT_INTERACTION_MODE) === 'plan';
+  const safeTurnOffset = Math.max(0, Number.isInteger(turnOffset) ? turnOffset : 0);
 
   if (isAcpSupervisorModel(model)) {
     return superviseRunWithAcp({
       runId,
       model,
       team,
-      allAgents,
+      allAgents: effectiveAgents,
       roles,
       store,
       orchestrator,
       buildEvidenceDigest,
       validateAdditionalTasks,
       maxTurns,
+      turnOffset: safeTurnOffset,
       timeoutMs,
-      autopilotMode: resolvedAutopilot,
+      autopilotMode: effectiveAutopilot,
+      runtimeMode,
+      interactionMode,
       onRegisterLive,
+      onReworkCreated,
     });
   }
 
   let turns = 0;
   let lastSummary = '';
   let pausedForUserQuestion = false;
+  let waitingForRunningTasks = false;
+  let awaitingManualIntervention = false;
+  let manualInterventionReason = null;
+  let manualInterventionDetail = '';
+  let budgetExhausted = false;
+  const evaluatedAmbiguousIds = new Set();
 
-  while (turns < maxTurns) {
-    const run = store.getRun(runId);
-    if (['CANCELLED', 'CANCELLING', 'COMPLETED', 'REPAIR_LIMIT_REACHED'].includes(run.status)) {
+  const recordManualStop = info => {
+    if (!info) return;
+    awaitingManualIntervention = true;
+    manualInterventionReason = info.reason || 'manual_required';
+    manualInterventionDetail = info.detail || '';
+    if (info.reason === 'budget_exhausted' || info.reason === 'turn_budget_exhausted') {
+      budgetExhausted = true;
+    }
+  };
+
+  while (true) {
+    let run = store.getRun(runId);
+    if (['CANCELLED', 'CANCELLING', 'COMPLETED', 'REPAIR_LIMIT_REACHED', 'APPROVAL_REJECTED'].includes(run.status)) {
       break;
     }
-    if (run.approvals.some(a => a.decision === 'pending')) {
+    if (run.approvals.some(a => a.decision === 'pending') || run.tasks.some(t => t.state === 'WAITING_APPROVAL')) {
       break;
     }
+
+    if (isOrchestration) {
+      const preReview = evaluatePendingOrchestrationReviews({
+        store,
+        orchestrator,
+        runId,
+        allowedTeamIds,
+        evaluatedAmbiguousIds,
+        onReworkCreated,
+      });
+      if (preReview.manualIntervention) {
+        recordManualStop(preReview.manualIntervention);
+        break;
+      }
+      run = store.getRun(runId);
+      if (['CANCELLED', 'CANCELLING', 'COMPLETED', 'REPAIR_LIMIT_REACHED', 'APPROVAL_REJECTED'].includes(run.status)) {
+        break;
+      }
+      const hasPendingSteers = typeof store.hasPendingSteersForRun === 'function' && store.hasPendingSteersForRun(runId);
+      if (!effectiveAutopilot && !hasPendingSteers && canRunMarkCompleted(run)) {
+        break;
+      }
+    }
+
     const hasWaitingUserInput = Boolean(
       (run.questions || []).some(q => q.status === 'pending')
       || run.tasks.some(t => t.state === 'WAITING_USER_INPUT'),
     );
     const hasReadyNonMerge = run.tasks.some(t => t.state === 'READY' && t.kind !== 'merge');
+    const hasRunningTasks = run.tasks.some(t => ['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED'].includes(t.state));
+    const hasFailedOrInterrupted = run.tasks.some(t => ['FAILED', 'INTERRUPTED'].includes(t.state));
+
     if (hasWaitingUserInput && !hasReadyNonMerge) {
       pausedForUserQuestion = true;
       break;
     }
+    if (isOrchestration && hasRunningTasks && !hasReadyNonMerge) {
+      waitingForRunningTasks = true;
+      break;
+    }
+    if (isOrchestration && hasFailedOrInterrupted && !hasReadyNonMerge && !hasRunningTasks) {
+      const failedTask = run.tasks.find(t => ['FAILED', 'INTERRUPTED'].includes(t.state));
+      recordManualStop({
+        reason: 'task_failed',
+        detail: `子任务（${failedTask?.planKey || failedTask?.taskId || '未知'}）执行${failedTask?.state === 'INTERRUPTED' ? '中断' : '失败'}，自动监督已停止且不会自动重试或合并。请排查任务详情后决定是否手动重试。`,
+      });
+      break;
+    }
+
+    if (safeTurnOffset + turns >= maxTurns) {
+      if (isOrchestration && !canRunMarkCompleted(run)) {
+        recordManualStop({
+          reason: 'turn_budget_exhausted',
+          detail: `自动监督已达到轮次预算上限（${safeTurnOffset + turns}/${maxTurns} 轮），已停止继续派发且不会自动批准或合并。请核查当前任务状态与审查结果后人工处理。`,
+        });
+      }
+      break;
+    }
+
     turns++;
+    const effectiveTurnNo = safeTurnOffset + turns;
 
     const claimedSteers = typeof store.claimPendingSteersForRun === 'function'
       ? store.claimPendingSteersForRun(runId)
@@ -689,26 +784,101 @@ export async function superviseRun({
     let tookAction = false;
     let turnReply = '';
     const existingKeys = run.tasks.map(t => t.planKey);
+    const dispatchOptions = {
+      agents: effectiveAgents,
+      ...(runtimeMode !== undefined ? { runtimeMode } : {}),
+      ...(interactionMode !== undefined ? { interactionMode } : {}),
+      ...(isOrchestration ? { allowedTeamIds, enforceReadOnly: isPlanOnly } : {}),
+      autopilotMode: effectiveAutopilot,
+    };
+    const assertTaskInCurrentRun = tid => {
+      const t = store.get(tid);
+      if (t.runId !== runId) {
+        const err = new Error(`Task ${tid} does not belong to run ${runId}`);
+        err.code = 'TASK_RUN_MISMATCH';
+        throw err;
+      }
+      return t;
+    };
     const toolHandlers = {
       dispatch_parallel: async ({ taskIds }) => {
         tookAction = true;
-        const dispatched = taskIds?.length
-          ? await orchestrator.dispatchParallel(taskIds, { agents: allAgents })
-          : await orchestrator.dispatchAllReady(runId, { agents: allAgents });
-        if (!dispatched.length) return { dispatched: 0, settled: [] };
+        let dispatched;
+        if (taskIds?.length) {
+          const validIds = [];
+          for (const tid of taskIds) {
+            const t = assertTaskInCurrentRun(tid);
+            if (isOrchestration) {
+              if (t.kind === 'merge') {
+                const err = new Error('ORCHESTRATION_MERGE_FORBIDDEN: 协作模式下禁止派发合并任务');
+                err.code = 'ORCHESTRATION_MERGE_FORBIDDEN';
+                throw err;
+              }
+              if (allowedTeamSet.size > 0 && !allowedTeamSet.has(t.agentId)) {
+                const err = new Error(`TEAM_BOUNDARY_VIOLATION: 任务 ${t.planKey} 执行者 ${t.agentId} 超出冻结团队范围`);
+                err.code = 'TEAM_BOUNDARY_VIOLATION';
+                throw err;
+              }
+              if (isPlanOnly && t.mode === 'workspace-write') {
+                const err = new Error('PLAN_MODE_WRITE_FORBIDDEN: Plan 模式下禁止派发写入任务');
+                err.code = 'PLAN_MODE_WRITE_FORBIDDEN';
+                throw err;
+              }
+            }
+            if (t.state === 'READY') validIds.push(t.taskId);
+          }
+          dispatched = validIds.length ? await orchestrator.dispatchParallel(validIds, dispatchOptions) : [];
+        } else {
+          dispatched = await orchestrator.dispatchAllReady(runId, dispatchOptions);
+        }
+        if (!dispatched.length) return { dispatched: 0, settled: [], reviewEvaluations: [] };
         const settled = await orchestrator.awaitTasks(dispatched.map(d => d.taskId), { timeoutMs });
+        let reviewEvaluations = [];
+        if (isOrchestration) {
+          const revCheck = evaluatePendingOrchestrationReviews({
+            store,
+            orchestrator,
+            runId,
+            allowedTeamIds,
+            evaluatedAmbiguousIds,
+            onReworkCreated,
+          });
+          reviewEvaluations = revCheck.evaluations;
+          if (revCheck.manualIntervention) {
+            recordManualStop(revCheck.manualIntervention);
+          }
+        }
         return {
           dispatched: dispatched.length,
           settled: settled.map(t => ({
             taskId: t.taskId,
             planKey: t.planKey,
+            kind: t.kind,
             state: t.state,
+            acceptanceState: store.get(t.taskId).acceptanceState,
             result: String(t.result || '').slice(0, 400),
           })),
+          ...(reviewEvaluations.length
+            ? {
+                reviewEvaluations: reviewEvaluations.map(ev => ({
+                  taskId: ev.taskId,
+                  planKey: ev.planKey,
+                  verdict: ev.verdict,
+                  passed: ev.passed,
+                  ambiguous: Boolean(ev.ambiguous),
+                  repairTaskKey: ev.repairTask?.planKey ?? null,
+                  reReviewTaskKey: ev.reReviewTask?.planKey ?? null,
+                  repairLimitReached: Boolean(ev.repairLimitReached),
+                  budgetExhausted: Boolean(ev.budgetExhausted),
+                  reason: ev.reason || null,
+                })),
+              }
+            : {}),
         };
       },
       run_workspace_tests: async ({ command, taskId }) => {
         tookAction = true;
+        if (taskId) assertTaskInCurrentRun(taskId);
         const latestRun = store.getRun(runId);
         const ws = taskId
           ? latestRun.workspaces.find(w => w.taskId === taskId)
@@ -729,30 +899,66 @@ export async function superviseRun({
       },
       add_tasks: async input => {
         tookAction = true;
-        const validated = validateAdditionalTasks(input, existingKeys, team, { roles });
+        const validated = validateAdditionalTasks(input, existingKeys, team, {
+          roles,
+          orchestrationMode: isOrchestration,
+          enforceReadOnly: isOrchestration && isPlanOnly,
+          requireReviewForWrites: isOrchestration,
+          maxTasksPerRun: store.policy?.maxTasksPerRun,
+        });
         const appended = store.appendTasksToRun(runId, validated);
         for (const t of appended) existingKeys.push(t.planKey);
         return { added: appended.map(t => ({ taskId: t.taskId, planKey: t.planKey, state: t.state })) };
       },
       request_review: async input => {
         tookAction = true;
-        const { reviewTask, integration } = await orchestrator.requestReview(runId, { ...input, agents: allAgents });
-        await orchestrator.dispatchTask(reviewTask.taskId, { agents: allAgents });
+        const { reviewTask, integration } = await orchestrator.requestReview(runId, {
+          ...(input || {}),
+          agents: effectiveAgents,
+          ...(isOrchestration ? { allowedTeamIds } : {}),
+        });
+        await orchestrator.dispatchTask(reviewTask.taskId, dispatchOptions);
         const [settled] = await orchestrator.awaitTasks([reviewTask.taskId], { timeoutMs });
-        const outcome = settled.state === 'SUCCEEDED'
-          ? orchestrator.evaluateReviewOutcome(reviewTask.taskId, { autoCreateRepair: false })
-          : { passed: false, repairTask: null };
+        let outcome = { passed: false, verdict: 'failed', repairTask: null };
+        if (settled.state === 'SUCCEEDED') {
+          if (isOrchestration) {
+            const revCheck = evaluatePendingOrchestrationReviews({
+              store,
+              orchestrator,
+              runId,
+              allowedTeamIds,
+              evaluatedAmbiguousIds,
+              onReworkCreated,
+            });
+            outcome = revCheck.evaluations.find(e => e.taskId === reviewTask.taskId)
+              || orchestrator.evaluateReviewOutcome(reviewTask.taskId, { strictVerdict: true, autoCreateRepair: false });
+            if (revCheck.manualIntervention) {
+              recordManualStop(revCheck.manualIntervention);
+            }
+          } else {
+            outcome = orchestrator.evaluateReviewOutcome(reviewTask.taskId, { autoCreateRepair: false });
+          }
+        }
         return {
           reviewTaskKey: reviewTask.planKey,
           state: settled.state,
           passed: outcome.passed,
+          verdict: outcome.verdict || (outcome.passed ? 'passed' : 'changes_requested'),
+          ambiguous: Boolean(outcome.ambiguous),
+          repairTaskKey: outcome.repairTask?.planKey ?? null,
+          reReviewTaskKey: outcome.reReviewTask?.planKey ?? null,
           conflicts: integration?.conflicts ?? [],
           reviewResult: String(settled.result || '').slice(0, 600),
         };
       },
       request_merge: async ({ targetBranch }) => {
+        if (isOrchestration) {
+          const err = new Error('ORCHESTRATION_MERGE_FORBIDDEN: /orchestration 自动监督禁止自动批准或发起合并，请交由用户人工确认。');
+          err.code = 'ORCHESTRATION_MERGE_FORBIDDEN';
+          throw err;
+        }
         tookAction = true;
-        const res = await orchestrator.requestMerge(runId, { targetBranch, autopilotMode: resolvedAutopilot });
+        const res = await orchestrator.requestMerge(runId, { targetBranch, autopilotMode: effectiveAutopilot });
         if (res.autoMerged) {
           return {
             waitingApproval: false,
@@ -765,7 +971,7 @@ export async function superviseRun({
         return { waitingApproval: true, approvalId: res.approval.id, title: res.approval.title };
       },
       get_task_result: async ({ taskId }) => {
-        const t = store.get(taskId);
+        const t = assertTaskInCurrentRun(taskId);
         const arts = store.listArtifacts(runId, taskId).map(a => ({
           kind: a.kind, sha256: a.sha256.slice(0, 12), content: String(a.content || '').slice(0, 1200),
         }));
@@ -773,11 +979,13 @@ export async function superviseRun({
       },
     };
 
-    const digest = buildEvidenceDigest(store, runId) + steerNote;
+    const digest = buildEvidenceDigest(store, runId, { turnUsed: effectiveTurnNo, maxTurns }) + steerNote;
     if (isSerializableHttpModel(model)) {
       const outcome = await runMastraWorkerRequest('superviseTurn', {
         digest,
-        turnNo: turns,
+        turnNo: effectiveTurnNo,
+        autopilotMode: effectiveAutopilot,
+        isOrchestration,
         model,
         timeoutMs,
       }, {
@@ -809,15 +1017,24 @@ export async function superviseRun({
         request_review: createTool({
           id: 'request_review',
           description: 'Create and run an independent Reviewer task on completed tasks, returning its real review outcome.',
-          inputSchema: z.object({ objective: z.string().optional(), acceptance: z.string().optional() }),
+          inputSchema: z.object({
+            objective: z.string().optional(),
+            acceptance: z.string().optional(),
+            targetTaskIds: z.array(z.string()).optional(),
+            reviewerAgentId: z.string().optional(),
+          }),
           execute: toolHandlers.request_review,
         }),
-        request_merge: createTool({
-          id: 'request_merge',
-          description: 'Create an approval-gated Git merge request bound to actionDigest (never merges without user approval).',
-          inputSchema: z.object({ targetBranch: z.string().optional() }),
-          execute: toolHandlers.request_merge,
-        }),
+        ...(!isOrchestration
+          ? {
+              request_merge: createTool({
+                id: 'request_merge',
+                description: 'Create an approval-gated Git merge request bound to actionDigest (never merges without user approval).',
+                inputSchema: z.object({ targetBranch: z.string().optional() }),
+                execute: toolHandlers.request_merge,
+              }),
+            }
+          : {}),
         get_task_result: createTool({
           id: 'get_task_result',
           description: 'Inspect full output and artifacts of a specific task.',
@@ -833,20 +1050,22 @@ export async function superviseRun({
         instructions:
           '你是常驻 Orca 监督主循环（Loop(Model, Harness, Context(AgentRefs))）。\n' +
           '根据当前 Run 的真实状态与硬证据自主决定下一步：\n' +
-          '1. 有 READY 任务时，调用 dispatch_parallel 执行并等待结果。\n' +
+          '1. 有 READY 任务（包括已规划好的独立只读 review 或返工 repair 任务）时，优先调用 dispatch_parallel 执行并等待结果，不要重复创建同类任务。\n' +
           '2. 执行任务完成后，如有本地代码目录可调用 run_workspace_tests 获取真实测试证据；若测试失败，分析报错并调用 add_tasks 创建精准修复任务。\n' +
-          '3. 测试/产出就绪后调用 request_review 发起独立审查；若审查未通过，分析审查意见并调用 add_tasks 定向修复。\n' +
-          (resolvedAutopilot
-            ? '4. 【无人值守模式已开启】测试与审查通过且存在可合并 Git 分支时，请调用 request_merge 完成本地自动合并并归档交付（系统保护未提交改动且永不 git push），切勿停下来等待人工点击。\n'
-            : '4. 审查通过且存在可合并的 Git 分支时，调用 request_merge 生成合并审批单后停止等待用户批准。\n') +
-          '5. 若全部完成、等待审批或需要人工介入，不调用工具，直接用简洁中文汇报结论。',
+          '3. 若尚未规划独立审查任务，测试/产出就绪后调用 request_review 发起独立审查；注意 reviewer 进程成功（SUCCEEDED）不等于评审通过，必须以 acceptance=passed 为准。\n' +
+          (isOrchestration
+            ? '4. 【/orchestration 模式】严禁自动批准、自动合并或自动验收交付（即使全局开启了无人值守也不可合并）；审查通过后直接用简洁中文汇报结论即可。\n'
+            : (effectiveAutopilot
+                ? '4. 【无人值守模式已开启】测试与审查通过且存在可合并 Git 分支时，请调用 request_merge 完成本地自动合并并归档交付（系统保护未提交改动且永不 git push），切勿停下来等待人工点击。\n'
+                : '4. 审查通过且存在可合并的 Git 分支时，调用 request_merge 生成合并审批单后停止等待用户批准。\n')) +
+          '5. 若全部完成、等待审批、等待用户答复或需要人工介入，不调用工具，直接用简洁中文汇报结论。',
       });
 
       const controller = new AgentController({
-        id: `super-agent-loop-${turns}`,
+        id: `super-agent-loop-${effectiveTurnNo}`,
         agent: supervisor,
         tools,
-        storage: new InMemoryStore({ id: `loop-${turns}` }),
+        storage: new InMemoryStore({ id: `loop-${effectiveTurnNo}` }),
         maxSteps: 6,
         modes: [{ id: 'supervise', name: '监督编排', availableTools: Object.keys(tools) }],
       });
@@ -880,38 +1099,101 @@ export async function superviseRun({
           runId,
           role: 'assistant',
           content: lastSummary,
-          metadata: { kind: 'supervisor_turn', turn: turns },
+          metadata: { kind: 'supervisor_turn', turn: effectiveTurnNo },
         });
       }
     }
 
+    if (isOrchestration && !awaitingManualIntervention) {
+      const postReview = evaluatePendingOrchestrationReviews({
+        store,
+        orchestrator,
+        runId,
+        allowedTeamIds,
+        evaluatedAmbiguousIds,
+        onReworkCreated,
+      });
+      if (postReview.manualIntervention) {
+        recordManualStop(postReview.manualIntervention);
+      }
+    }
+    if (awaitingManualIntervention) break;
+
     const postTurnRun = store.getRun(runId);
+    if (['CANCELLED', 'CANCELLING', 'COMPLETED', 'REPAIR_LIMIT_REACHED', 'APPROVAL_REJECTED'].includes(postTurnRun.status)) {
+      break;
+    }
+    if (postTurnRun.approvals.some(a => a.decision === 'pending') || postTurnRun.tasks.some(t => t.state === 'WAITING_APPROVAL')) {
+      break;
+    }
+
     const postWaitingQuestion = Boolean(
       (postTurnRun.questions || []).some(q => q.status === 'pending')
       || postTurnRun.tasks.some(t => t.state === 'WAITING_USER_INPUT'),
     );
     const postHasReady = postTurnRun.tasks.some(t => t.state === 'READY' && t.kind !== 'merge');
+    const postHasRunning = postTurnRun.tasks.some(t => ['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED'].includes(t.state));
+    const postHasFailedOrInterrupted = postTurnRun.tasks.some(t => ['FAILED', 'INTERRUPTED'].includes(t.state));
+
     if (postWaitingQuestion && !postHasReady) {
       pausedForUserQuestion = true;
       break;
     }
+    if (isOrchestration && postHasRunning && !postHasReady) {
+      waitingForRunningTasks = true;
+      break;
+    }
+    if (isOrchestration && postHasFailedOrInterrupted && !postHasReady && !postHasRunning) {
+      const failedTask = postTurnRun.tasks.find(t => ['FAILED', 'INTERRUPTED'].includes(t.state));
+      recordManualStop({
+        reason: 'task_failed',
+        detail: `子任务（${failedTask?.planKey || failedTask?.taskId || '未知'}）执行${failedTask?.state === 'INTERRUPTED' ? '中断' : '失败'}，自动监督已停止且不会自动重试或合并。请排查任务详情后决定是否手动重试。`,
+      });
+      break;
+    }
 
     const hasMoreSteers = typeof store.hasPendingSteersForRun === 'function' && store.hasPendingSteersForRun(runId);
+    if (isOrchestration && !effectiveAutopilot && !hasMoreSteers && canRunMarkCompleted(postTurnRun)) {
+      break;
+    }
+    if (safeTurnOffset + turns >= maxTurns) {
+      if (isOrchestration && !canRunMarkCompleted(postTurnRun)) {
+        recordManualStop({
+          reason: 'turn_budget_exhausted',
+          detail: `自动监督已达到轮次预算上限（${safeTurnOffset + turns}/${maxTurns} 轮），已停止继续派发且不会自动批准或合并。请核查当前任务状态与审查结果后人工处理。`,
+        });
+      }
+      break;
+    }
     if (!tookAction && !hasMoreSteers) break;
   }
 
   const finalRun = store.getRun(runId);
   if (
-    finalRun.status === 'ACTIVE' &&
-    finalRun.tasks.length > 0 &&
-    finalRun.tasks.every(t => t.state === 'SUCCEEDED') &&
-    !finalRun.approvals.some(a => a.decision === 'pending') &&
-    !(finalRun.questions || []).some(q => q.status === 'pending')
+    !awaitingManualIntervention &&
+    !pausedForUserQuestion &&
+    !waitingForRunningTasks &&
+    !budgetExhausted &&
+    canRunMarkCompleted(finalRun)
   ) {
     store.setRunStatus(runId, 'COMPLETED');
   }
-  try {
-    orchestrator.maybeAutoAcceptDelivery?.(runId, { autopilotMode: resolvedAutopilot });
-  } catch {}
-  return { run: store.getRun(runId), turns, summary: lastSummary, pausedForUserQuestion };
+  const latestFinalRun = store.getRun(runId);
+  if (latestFinalRun.status === 'COMPLETED' && !isOrchestration) {
+    try {
+      orchestrator.maybeAutoAcceptDelivery?.(runId, { autopilotMode: effectiveAutopilot });
+    } catch {}
+  }
+  return {
+    run: store.getRun(runId),
+    turns,
+    totalTurns: safeTurnOffset + turns,
+    summary: lastSummary,
+    pausedForUserQuestion,
+    waitingForRunningTasks,
+    awaitingManualIntervention,
+    manualInterventionReason,
+    manualInterventionDetail,
+    budgetExhausted,
+  };
 }

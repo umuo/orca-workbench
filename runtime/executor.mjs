@@ -23,6 +23,7 @@ import {
   ORCHESTRATION_TASK_QUESTION_INSTRUCTION,
   TASK_QUESTION_ANSWER_MAX_LENGTH,
 } from './task-question-protocol.mjs';
+import { ORCHESTRATION_REVIEW_VERDICT_INSTRUCTION } from './review-outcome.mjs';
 import {
   DEFAULT_RUNTIME_MODE,
   DEFAULT_INTERACTION_MODE,
@@ -648,7 +649,11 @@ export async function dispatch(store, id, options = {}) {
   const projectRoot = options.projectRoot ?? runRow?.project_root ?? null;
   const isOrchestrationTask = runRow?.workflow_mode === WORKFLOW_MODE_ORCHESTRATION && task.kind !== 'merge';
   if (isOrchestrationTask) {
-    context.constraints = [...(context.constraints || []), ORCHESTRATION_TASK_QUESTION_INSTRUCTION];
+    context.constraints = [
+      ...(context.constraints || []),
+      ORCHESTRATION_TASK_QUESTION_INSTRUCTION,
+      ...(task.kind === 'review' ? [ORCHESTRATION_REVIEW_VERDICT_INSTRUCTION] : []),
+    ];
   }
 
   // Role personalisation (P2): per-role model / ACP config overrides and role Skills, taken from the
@@ -681,11 +686,13 @@ export async function dispatch(store, id, options = {}) {
     options.interactionMode ?? convModes.interactionMode ?? store.policy?.defaultInteractionMode,
     DEFAULT_INTERACTION_MODE,
   );
-  const effectiveAutopilot = resolveAutopilotEnabled({
-    explicit: options.autopilotMode,
-    conversationModes: convModes,
-    policy: store.policy,
-  });
+  const effectiveAutopilot = isOrchestrationTask
+    ? false
+    : resolveAutopilotEnabled({
+        explicit: options.autopilotMode,
+        conversationModes: convModes,
+        policy: store.policy,
+      });
   const resolvedRuntimeMode = (options.autoApprovePermissions === true || (effectiveAutopilot && resolvedInteractionMode !== 'plan'))
     ? 'full-access'
     : normalizeRuntimeMode(

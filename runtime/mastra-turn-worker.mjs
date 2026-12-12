@@ -383,8 +383,16 @@ async function runFollowUp(reqId, payload) {
 
 async function runSuperviseTurn(reqId, payload) {
   const { Agent, AgentController, InMemoryStore, createTool } = await loadMastraCore();
-  const { digest, turnNo = 1, model, timeoutMs = 120000 } = payload;
+  const {
+    digest,
+    turnNo = 1,
+    autopilotMode = false,
+    isOrchestration = false,
+    model,
+    timeoutMs = 120000,
+  } = payload;
 
+  const effectiveAutopilot = isOrchestration ? false : Boolean(autopilotMode);
   const tools = {
     dispatch_parallel: createTool({
       id: 'dispatch_parallel',
@@ -407,15 +415,24 @@ async function runSuperviseTurn(reqId, payload) {
     request_review: createTool({
       id: 'request_review',
       description: 'Create and run an independent Reviewer task on completed tasks, returning its real review outcome.',
-      inputSchema: z.object({ objective: z.string().optional(), acceptance: z.string().optional() }),
+      inputSchema: z.object({
+        objective: z.string().optional(),
+        acceptance: z.string().optional(),
+        targetTaskIds: z.array(z.string()).optional(),
+        reviewerAgentId: z.string().optional(),
+      }),
       execute: async input => callHostTool(reqId, 'request_review', input),
     }),
-    request_merge: createTool({
-      id: 'request_merge',
-      description: 'Create an approval-gated Git merge request bound to actionDigest (never merges without user approval).',
-      inputSchema: z.object({ targetBranch: z.string().optional() }),
-      execute: async input => callHostTool(reqId, 'request_merge', input),
-    }),
+    ...(!isOrchestration
+      ? {
+          request_merge: createTool({
+            id: 'request_merge',
+            description: 'Create an approval-gated Git merge request bound to actionDigest (never merges without user approval).',
+            inputSchema: z.object({ targetBranch: z.string().optional() }),
+            execute: async input => callHostTool(reqId, 'request_merge', input),
+          }),
+        }
+      : {}),
     get_task_result: createTool({
       id: 'get_task_result',
       description: 'Inspect full output and artifacts of a specific task.',
@@ -431,11 +448,15 @@ async function runSuperviseTurn(reqId, payload) {
     instructions:
       '你是常驻 Orca 监督主循环（Loop(Model, Harness, Context(AgentRefs))）。\n' +
       '根据当前 Run 的真实状态与硬证据自主决定下一步：\n' +
-      '1. 有 READY 任务时，调用 dispatch_parallel 执行并等待结果。\n' +
+      '1. 有 READY 任务（包括已规划好的独立只读 review 或返工 repair 任务）时，优先调用 dispatch_parallel 执行并等待结果，不要重复创建同类任务。\n' +
       '2. 执行任务完成后，如有本地代码目录可调用 run_workspace_tests 获取真实测试证据；若测试失败，分析报错并调用 add_tasks 创建精准修复任务。\n' +
-      '3. 测试/产出就绪后调用 request_review 发起独立审查；若审查未通过，分析审查意见并调用 add_tasks 定向修复。\n' +
-      '4. 审查通过且存在可合并的 Git 分支时，调用 request_merge 生成合并审批单后停止等待用户批准。\n' +
-      '5. 若全部完成、等待审批或需要人工介入，不调用工具，直接用简洁中文汇报结论。',
+      '3. 若尚未规划独立审查任务，测试/产出就绪后调用 request_review 发起独立审查；注意 reviewer 进程成功（SUCCEEDED）不等于评审通过，必须以 acceptance=passed 为准。\n' +
+      (isOrchestration
+        ? '4. 【/orchestration 模式】严禁自动批准、自动合并或自动验收交付（即使全局开启了无人值守也不可合并）；审查通过后直接用简洁中文汇报结论即可。\n'
+        : (effectiveAutopilot
+            ? '4. 【无人值守模式已开启】测试与审查通过且存在可合并 Git 分支时，请调用 request_merge 完成本地自动合并并验收（系统保护未提交改动且永不 git push），切勿停下来等待人工点击。\n'
+            : '4. 审查通过且存在可合并的 Git 分支时，调用 request_merge 生成合并审批单后停止等待用户批准。\n')) +
+      '5. 若全部完成、等待审批、等待用户答复或需要人工介入，不调用工具，直接用简洁中文汇报结论。',
   });
 
   const controller = new AgentController({

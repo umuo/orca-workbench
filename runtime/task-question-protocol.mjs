@@ -1,4 +1,5 @@
 import { redactText } from './policy.mjs';
+import { ORCHESTRATION_REVIEW_VERDICT_INSTRUCTION } from './review-outcome.mjs';
 
 export const TASK_QUESTION_PROTOCOL_TYPE = 'orca_task_question';
 export const TASK_QUESTION_PROTOCOL_VERSION = 1;
@@ -105,6 +106,7 @@ export function buildTaskQuestionContinuationPrompt({
   answer,
   interactionMode = 'default',
   mode = 'read-only',
+  isOrchestrationReview = false,
 } = {}) {
   const safeQuestion = redactText(String(question ?? '')).trim();
   const safeContext = context ? redactText(String(context)).trim() : '';
@@ -121,6 +123,9 @@ export function buildTaskQuestionContinuationPrompt({
   ];
   if (interactionMode === 'plan' || mode === 'read-only') {
     lines.push('【边界提醒】当前仍处于只读 / Plan 约束内，严禁修改文件、写入磁盘或执行写命令。');
+  }
+  if (isOrchestrationReview) {
+    lines.push(ORCHESTRATION_REVIEW_VERDICT_INSTRUCTION);
   }
   return lines.join('\n');
 }

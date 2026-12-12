@@ -275,6 +275,125 @@
     return null;
   }
 
+  function isWriteOrRepairTask(task) {
+    if (!task) return false;
+    if (task.kind === 'review' || task.kind === 'merge') return false;
+    return task.mode === 'workspace-write' || task.kind === 'repair';
+  }
+
+  function isPassedReadOnlyReviewTask(task, workflowMode) {
+    if (!task || task.kind !== 'review' || task.state !== 'SUCCEEDED' || task.acceptanceState !== 'passed') {
+      return false;
+    }
+    if (workflowMode === 'orchestration') return task.mode === 'read-only';
+    return task.mode !== 'workspace-write';
+  }
+
+  function collectCoveredAncestorIds(startTask, tasks) {
+    const byKey = new Map();
+    const byId = new Map();
+    for (const t of tasks) {
+      if (!t) continue;
+      if (t.planKey) byKey.set(t.planKey, t);
+      if (t.taskId) byId.set(t.taskId, t);
+    }
+    const covered = new Set();
+    const stack = [];
+    const push = t => {
+      if (!t) return;
+      const key = t.taskId || t.planKey;
+      if (!key || key === (startTask?.taskId || startTask?.planKey) || covered.has(key)) return;
+      covered.add(key);
+      if (t.taskId) covered.add(t.taskId);
+      if (t.planKey) covered.add(`key:${t.planKey}`);
+      stack.push(t);
+    };
+    for (const dep of startTask?.dependsOn || []) push(byKey.get(dep));
+    if (startTask?.kind === 'review') {
+      for (const tid of startTask?.reviewedTaskIds || []) push(byId.get(tid));
+    }
+    if (startTask?.parentId) push(byId.get(startTask.parentId));
+    while (stack.length > 0) {
+      const cur = stack.pop();
+      for (const dep of cur?.dependsOn || []) push(byKey.get(dep));
+      if (cur?.kind === 'review') {
+        for (const tid of cur?.reviewedTaskIds || []) push(byId.get(tid));
+      }
+      if (cur?.parentId) push(byId.get(cur.parentId));
+    }
+    return covered;
+  }
+
+  function isReviewSuperseded(reviewTask, tasks, workflowMode) {
+    if (!reviewTask || reviewTask.kind !== 'review') return false;
+    const revIndex = tasks.indexOf(reviewTask);
+    const revKey = reviewTask.taskId || (reviewTask.planKey ? `key:${reviewTask.planKey}` : null);
+    const revAncestors = collectCoveredAncestorIds(reviewTask, tasks);
+    const revWriteTargets = tasks.filter(t => isWriteOrRepairTask(t) && (
+      (t.taskId && revAncestors.has(t.taskId)) || (t.planKey && revAncestors.has(`key:${t.planKey}`))
+    ));
+    const derivedRepairs = tasks.filter(t => t?.kind === 'repair' && (
+      (reviewTask.taskId && t.parentId === reviewTask.taskId)
+      || (reviewTask.planKey && (t.dependsOn || []).includes(reviewTask.planKey))
+    ));
+
+    for (let i = 0; i < tasks.length; i += 1) {
+      const cand = tasks[i];
+      if (!cand || cand === reviewTask) continue;
+      if (!isPassedReadOnlyReviewTask(cand, workflowMode)) continue;
+      const candCovered = collectCoveredAncestorIds(cand, tasks);
+      if (revKey && candCovered.has(revKey)) return true;
+      if (i > revIndex && revWriteTargets.length > 0) {
+        const coversTargets = revWriteTargets.every(w => (w.taskId && candCovered.has(w.taskId)) || (w.planKey && candCovered.has(`key:${w.planKey}`)));
+        const coversRepairs = derivedRepairs.every(r => (r.taskId && candCovered.has(r.taskId)) || (r.planKey && candCovered.has(`key:${r.planKey}`)));
+        if (coversTargets && coversRepairs) return true;
+      }
+    }
+    return false;
+  }
+
+  function getOrchestrationCompletionBlocker(tasks, { workflowMode = null, runStatus = null } = {}) {
+    if (!Array.isArray(tasks) || tasks.length === 0) return null;
+    if (runStatus === 'COMPLETED' || runStatus === 'CANCELLED' || runStatus === 'CANCELLING') return null;
+
+    // 1. Any unsuperseded unpassed review (an ordinary downstream report never clears a failed review).
+    const reviews = tasks.filter(t => t?.kind === 'review');
+    for (let i = reviews.length - 1; i >= 0; i -= 1) {
+      const rev = reviews[i];
+      if (!rev || rev.state !== 'SUCCEEDED') continue;
+      if (isReviewSuperseded(rev, tasks, workflowMode)) continue;
+      if (!isPassedReadOnlyReviewTask(rev, workflowMode)) {
+        return {
+          kind: rev.acceptanceState === 'failed' ? 'review_failed' : 'review_pending',
+          task: rev,
+        };
+      }
+    }
+
+    // 2. For native /orchestration runs, every write/repair task must be covered by a passed read-only review.
+    if (workflowMode === 'orchestration') {
+      const writeTasks = tasks.filter(isWriteOrRepairTask);
+      if (writeTasks.length > 0) {
+        const passedReviews = tasks.filter(t => isPassedReadOnlyReviewTask(t, workflowMode));
+        const covered = new Set();
+        for (const rev of passedReviews) {
+          for (const key of collectCoveredAncestorIds(rev, tasks)) covered.add(key);
+        }
+        const uncovered = writeTasks.filter(w => !(
+          (w.taskId && covered.has(w.taskId)) || (w.planKey && covered.has(`key:${w.planKey}`))
+        ));
+        if (uncovered.length > 0) {
+          return {
+            kind: 'uncovered_write',
+            tasks: uncovered,
+            task: uncovered[0],
+          };
+        }
+      }
+    }
+    return null;
+  }
+
   function deriveThreadState(draft, { replyingIds = new Set() } = {}) {
     const plan = Array.isArray(draft?.plan) ? draft.plan : [];
     const approvals = Array.isArray(draft?.approvals) ? draft.approvals : [];
@@ -460,6 +579,45 @@
         dot: 'waiting',
         badge: '待验收',
         badgeTone: 'warn',
+        hasTasks: plan.length > 0,
+        runningCount: 0,
+        pendingApprovalCount: 0,
+      };
+    }
+
+    if (draft?.runStatus === 'REPAIR_LIMIT_REACHED') {
+      return {
+        group: 'attention',
+        title,
+        subtitle: withQueueSuffix('已达返工上限 · 请人工查看审查意见', queuedCount),
+        dot: 'waiting',
+        badge: '需处理',
+        badgeTone: 'warn',
+        hasTasks: plan.length > 0,
+        runningCount: 0,
+        pendingApprovalCount: 0,
+      };
+    }
+
+    const completionBlocker = getOrchestrationCompletionBlocker(plan, {
+      workflowMode: draft?.workflowMode || null,
+      runStatus: draft?.runStatus || null,
+    });
+    if (completionBlocker && readyQueuedCount === 0 && runningTasks.length === 0) {
+      const isFailed = completionBlocker.kind === 'review_failed';
+      const isUncovered = completionBlocker.kind === 'uncovered_write';
+      return {
+        group: 'attention',
+        title,
+        subtitle: withQueueSuffix(
+          isFailed
+            ? '独立审查未通过 · 待处理'
+            : (isUncovered ? '改动尚未完成独立审查 · 待处理' : '审查结论待确认 · 请查看详情'),
+          queuedCount,
+        ),
+        dot: isFailed ? 'failed' : 'waiting',
+        badge: isFailed ? '审查未通过' : (isUncovered ? '待审查' : '待确认'),
+        badgeTone: isFailed ? 'danger' : 'warn',
         hasTasks: plan.length > 0,
         runningCount: 0,
         pendingApprovalCount: 0,
@@ -1237,6 +1395,50 @@
       };
     }
 
+    if (runStatus === 'REPAIR_LIMIT_REACHED') {
+      return {
+        owner: '待人工处理',
+        ownerKey: 'run:repair_limit_reached',
+        roundNo,
+        headline: totalTasks > 1 ? `已达返工上限 · 请人工查看审查意见 · ${totalTasks} 个任务` : '已达返工上限 · 请人工查看审查意见',
+        dotCls: 'roster-dot waiting',
+        pillText: '待人工处理',
+        pillTone: 'warn',
+        stopLabel: '',
+        stopTitle: '',
+        canStop: false,
+        cta: null,
+        totalTasks,
+      };
+    }
+
+    const completionBlocker = getOrchestrationCompletionBlocker(tasks, {
+      workflowMode: runDetail?.workflowMode || draft?.workflowMode || null,
+      runStatus,
+    });
+    if (completionBlocker && readyTasks.length === 0 && runningTasks.length === 0) {
+      const isFailed = completionBlocker.kind === 'review_failed';
+      const isUncovered = completionBlocker.kind === 'uncovered_write';
+      return {
+        owner: isFailed ? '审查未通过' : (isUncovered ? '待独立审查' : '待人工确认'),
+        ownerKey: `blocker:${completionBlocker.kind}:${completionBlocker.task?.taskId || completionBlocker.task?.planKey || 'rev'}`,
+        roundNo,
+        headline: isFailed
+          ? '独立审查未通过 · 请查看审查意见后人工处理'
+          : (isUncovered
+              ? '存在尚未通过独立审查的写入改动 · 请发起审查或人工核查'
+              : '独立审查结论待确认 · 请查看审查详情'),
+        dotCls: isFailed ? 'roster-dot failed' : 'roster-dot waiting',
+        pillText: isFailed ? '审查未通过' : (isUncovered ? '待审查' : '待人工确认'),
+        pillTone: isFailed ? 'danger' : 'warn',
+        stopLabel: '',
+        stopTitle: '',
+        canStop: false,
+        cta: null,
+        totalTasks,
+      };
+    }
+
     if (deliveryStatus === 'accepted' || runStatus === 'COMPLETED' || (totalTasks > 0 && doneTasks.length === totalTasks)) {
       const allSucceeded = totalTasks > 0 && doneTasks.length === totalTasks;
       const headline = allSucceeded
@@ -1323,6 +1525,7 @@
     deriveThreadTitle,
     deriveTaskActionLabel,
     deriveTaskActionVerb,
+    getOrchestrationCompletionBlocker,
     deriveThreadState,
     deriveLiveRunProgress,
     deriveProjectFolderName,
