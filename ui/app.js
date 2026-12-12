@@ -1694,11 +1694,25 @@ el('composer-team-pill').onclick = () => {
 };
 
 // ===== Right Inspector Tabs (Default: File Changes) =====
+let activeInspectorTab = 'changes';
+
+function syncInspectorTabRovingFocus(focusedTabId = activeInspectorTab) {
+  for (const b of document.querySelectorAll('.inspector-tabs .ins-tab')) {
+    b.tabIndex = b.dataset.tab === focusedTabId ? 0 : -1;
+  }
+}
+
 function switchInspectorTab(tab) {
+  const prevTab = activeInspectorTab;
+  if (prevTab === 'files' && tab !== 'files') {
+    projectFileBrowser?.onTabHidden?.();
+  }
+  activeInspectorTab = tab;
   for (const b of document.querySelectorAll('.ins-tab')) {
     const isCurrent = b.dataset.tab === tab;
     b.classList.toggle('active', isCurrent);
     b.setAttribute('aria-selected', String(isCurrent));
+    b.tabIndex = isCurrent ? 0 : -1;
   }
   for (const id of ['changes', 'files', 'terminal', 'agents', 'events']) {
     el('ins-' + id).classList.toggle('hidden', id !== tab);
@@ -1706,13 +1720,54 @@ function switchInspectorTab(tab) {
   if (tab === 'terminal') {
     void terminalPanel?.onTabShown?.();
   } else {
+    terminalPanel?.onTabHidden?.();
     terminalPanel?.toggleWide?.(false);
   }
-  if (tab === 'files') void loadProjectTree();
+  if (tab === 'files') {
+    if (typeof projectFileBrowser?.onTabShown === 'function') {
+      void projectFileBrowser.onTabShown();
+    } else {
+      void loadProjectTree();
+    }
+  }
 }
 
 for (const btn of document.querySelectorAll('.ins-tab')) {
   btn.onclick = () => switchInspectorTab(btn.dataset.tab);
+}
+
+const inspectorTabList = document.querySelector('.inspector-tabs');
+if (inspectorTabList) {
+  inspectorTabList.addEventListener('keydown', e => {
+    const tabs = [...inspectorTabList.querySelectorAll('.ins-tab')];
+    if (!tabs.length) return;
+    const currentIdx = tabs.indexOf(document.activeElement);
+    if (currentIdx < 0) return;
+    let nextIdx = -1;
+    if (e.key === 'ArrowRight') nextIdx = (currentIdx + 1) % tabs.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (currentIdx - 1 + tabs.length) % tabs.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = tabs.length - 1;
+    else if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      const targetTab = tabs[currentIdx]?.dataset?.tab;
+      if (targetTab) switchInspectorTab(targetTab);
+      return;
+    } else {
+      return;
+    }
+    e.preventDefault();
+    const targetBtn = tabs[nextIdx];
+    if (targetBtn) {
+      syncInspectorTabRovingFocus(targetBtn.dataset.tab);
+      targetBtn.focus();
+    }
+  });
+  inspectorTabList.addEventListener('focusout', e => {
+    if (!inspectorTabList.contains(e.relatedTarget)) {
+      syncInspectorTabRovingFocus(activeInspectorTab);
+    }
+  });
 }
 
 const workspaceNavApi = typeof window.OrcaWorkspaceNav === 'object' && window.OrcaWorkspaceNav
@@ -1770,6 +1825,7 @@ if (el('collapse-sidebar')) el('collapse-sidebar').onclick = () => showSidebar(f
 if (el('toggle-sidebar')) el('toggle-sidebar').onclick = () => showSidebar(document.body.classList.contains('sidebar-collapsed'));
 
 let terminalPanel = null;
+let projectFileBrowser = null;
 
 function showInspector(open, persist = true) {
   el('inspector').hidden = !open;
@@ -1778,9 +1834,13 @@ function showInspector(open, persist = true) {
   if (persist) localStorage.setItem('super-agent.inspectorOpen', String(Boolean(open)));
   applySidebarWidth(null);
   if (!open) {
+    terminalPanel?.onTabHidden?.();
     terminalPanel?.toggleWide?.(false);
+    projectFileBrowser?.onTabHidden?.();
   } else if (el('ins-terminal') && !el('ins-terminal').classList.contains('hidden')) {
     void terminalPanel?.onTabShown?.();
+  } else if (el('ins-files') && !el('ins-files').classList.contains('hidden')) {
+    void projectFileBrowser?.onTabShown?.();
   }
   if (currentView === 'workspace' && chatAnchors.length) {
     requestAnimationFrame(() => scheduleChatAnchorActiveSync());
@@ -1931,8 +1991,11 @@ function getProjectDisplayName(dirPath) {
 }
 
 // ===== Project & File Changes / Diff Viewer (Right Panel Default) =====
+let gitWorkbench = null;
+
 function renderProjectInfo(info) {
   projectInfo = info;
+  gitWorkbench?.setProjectRoot?.(info?.rootPath || '');
   const folderName = info?.rootPath ? getProjectDisplayName(info.rootPath) : '暂无项目';
   if (el('project-name')) el('project-name').textContent = folderName;
   if (el('crumb-project')) el('crumb-project').textContent = folderName;
@@ -1977,7 +2040,7 @@ function copyToClipboard(text, btn) {
   }
 }
 
-const gitWorkbench = window.createGitWorkbench({
+gitWorkbench = window.createGitWorkbench({
   el,
   desktop: window.desktop,
   copyToClipboard: (txt, btn) => copyToClipboard(txt, btn),
@@ -2030,6 +2093,9 @@ const gitWorkbench = window.createGitWorkbench({
     });
   },
 });
+if (projectInfo?.rootPath) {
+  gitWorkbench.setProjectRoot?.(projectInfo.rootPath);
+}
 
 function renderUnifiedDiff(title, diffText) {
   return gitWorkbench.renderUnifiedDiff(title, diffText);
@@ -2044,7 +2110,7 @@ function refreshProjectChanges() {
 }
 
 // ===== Right Panel Read-Only Project File Tree & Viewer =====
-const projectFileBrowser = window.createProjectFileBrowser({
+projectFileBrowser = window.createProjectFileBrowser({
   el,
   desktop: window.desktop,
   showInspector,
@@ -19135,12 +19201,20 @@ chatContext = window.createChatContextTools({
 });
 
 document.addEventListener('orca:send-to-terminal', async e => {
-  const command = e?.detail?.command || '';
-  if (!command) return;
+  const command = typeof e?.detail?.command === 'string' ? e.detail.command : '';
+  if (!command.trim()) return;
   showInspector(true);
   switchInspectorTab('terminal');
-  await terminalPanel?.prefillCommand?.(command);
-  showSaveStatus('已填入项目终端，确认后按回车执行', { duration: 2000 });
+  const res = await terminalPanel?.prefillCommand?.(command);
+  if (res?.status === 'prefilled') {
+    showSaveStatus('已填入项目终端，确认后按回车执行', { duration: 2200 });
+  } else if (res?.status === 'preview_multiline') {
+    showSaveStatus('多行脚本已在终端区展示原文，未写入终端', { duration: 2800 });
+  } else if (res?.status === 'blocked_control') {
+    showSaveStatus('命令含控制字符，已阻止写入终端', { duration: 2800 });
+  } else if (res?.status === 'failed') {
+    showSaveStatus('填入项目终端失败，请重试', { duration: 2400 });
+  }
 });
 
 async function triggerExportConversationMarkdown() {

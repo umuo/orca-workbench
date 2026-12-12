@@ -43,10 +43,230 @@
     let pendingHunkDiscardKey = '';
     let pendingRemoveWorktreePath = '';
     let pendingPushConfirm = false;
+    let pendingPushContext = null; // { projectRoot, branch, remoteName }
     let branchPopoverOpen = false;
     let statusTimer = null;
     let reviewComments = [];
     let activeCommentEditor = null;
+    let diffRequestSeq = 0;
+    let changesRequestSeq = 0;
+    let prRequestSeq = 0;
+    let worktreesRequestSeq = 0;
+    let genMsgRequestSeq = 0;
+    let workbenchEpoch = 0;
+    let projectSwitchEpoch = 0;
+    let projectRootInitialized = false;
+    let currentProjectRoot = '';
+    let lastFilesDataSig = '';
+    let lastFilesRenderSig = '';
+    let lastDiffRenderSig = '';
+    let lastWorktreesRenderSig = '';
+    let lastPrRenderSig = '';
+    let lastActionStatusTone = '';
+    const drawerUserOpen = new Map(); // drawerKey -> boolean
+    const MAX_PROJECT_CACHE = 50;
+    const commitMsgByProject = new Map(); // projectRoot -> string
+    const reviewCommentsByProject = new Map(); // projectRoot -> Array<comment>
+
+    function setBoundedMapEntry(map, key, value) {
+      if (!key) return;
+      if (map.has(key)) map.delete(key);
+      map.set(key, value);
+      while (map.size > MAX_PROJECT_CACHE) {
+        const oldestKey = map.keys().next().value;
+        if (oldestKey === undefined) break;
+        map.delete(oldestKey);
+      }
+    }
+
+    function persistCurrentCommitDraft(projectKey = currentProjectRoot) {
+      if (!projectKey) return;
+      const msgEl = el('git-commit-msg');
+      const val = msgEl ? String(msgEl.value || '') : '';
+      if (val.trim()) setBoundedMapEntry(commitMsgByProject, projectKey, val);
+      else commitMsgByProject.delete(projectKey);
+    }
+
+    function persistCurrentReviewComments(projectKey = currentProjectRoot) {
+      if (!projectKey) return;
+      if (reviewComments.length) {
+        setBoundedMapEntry(reviewCommentsByProject, projectKey, reviewComments.map(c => ({ ...c })));
+      } else {
+        reviewCommentsByProject.delete(projectKey);
+      }
+    }
+
+    function isPendingPushContextValid(data) {
+      if (!pendingPushConfirm || !pendingPushContext) return false;
+      if (!data?.isGit || !data?.hasRemote) return false;
+      const remoteName = data.remoteName || 'origin';
+      return (
+        pendingPushContext.projectRoot === currentProjectRoot
+        && pendingPushContext.branch === (data.branch || '')
+        && pendingPushContext.remoteName === remoteName
+      );
+    }
+
+    function revokePushConfirm() {
+      pendingPushConfirm = false;
+      pendingPushContext = null;
+    }
+
+    function setProjectRoot(nextProjectRoot) {
+      const nextKey = typeof nextProjectRoot === 'string' ? nextProjectRoot.trim().replace(/\/+$/, '') : '';
+      if (!projectRootInitialized) {
+        projectRootInitialized = true;
+        currentProjectRoot = nextKey;
+        persistCurrentCommitDraft(nextKey);
+        persistCurrentReviewComments(nextKey);
+        return;
+      }
+      if (nextKey === currentProjectRoot) return;
+
+      // Save outgoing project's commit draft and review comments before switching
+      if (currentProjectRoot) {
+        persistCurrentCommitDraft(currentProjectRoot);
+        persistCurrentReviewComments(currentProjectRoot);
+      }
+
+      // Advance epoch & invalidate every in-flight async request and transient risk confirmation
+      currentProjectRoot = nextKey;
+      projectSwitchEpoch += 1;
+      workbenchEpoch += 1;
+      diffRequestSeq += 1;
+      changesRequestSeq += 1;
+      prRequestSeq += 1;
+      worktreesRequestSeq += 1;
+      genMsgRequestSeq += 1;
+
+      pendingDiscardKey = '';
+      pendingHunkDiscardKey = '';
+      pendingRemoveWorktreePath = '';
+      revokePushConfirm();
+      branchPopoverOpen = false;
+
+      lastData = null;
+      lastPrData = null;
+      lastWorktreesData = null;
+      prLoading = false;
+      lastFilesDataSig = '';
+      lastFilesRenderSig = '';
+      lastDiffRenderSig = '';
+      lastWorktreesRenderSig = '';
+      lastPrRenderSig = '';
+
+      // Restore incoming project's isolated state (never carry over outgoing project data)
+      const savedComments = nextKey ? reviewCommentsByProject.get(nextKey) : null;
+      reviewComments = Array.isArray(savedComments) ? savedComments.map(c => ({ ...c })) : [];
+      const msgEl = el('git-commit-msg');
+      if (msgEl) {
+        msgEl.value = (nextKey && commitMsgByProject.get(nextKey)) || '';
+      }
+
+      clearSelection();
+      setActionStatus('');
+      syncReviewBar();
+
+      // Immediately clear stale list/actions/PR/worktree DOM so outgoing project cannot be clicked before new data loads
+      const pop = el('branch-popover');
+      if (pop) pop.classList.add('hidden');
+      const listEl = el('changed-files-list');
+      if (listEl) {
+        const loading = document.createElement('div');
+        loading.className = 'diff-empty';
+        loading.textContent = nextKey ? '正在读取工作区变更…' : '当前目录不是 Git 仓库，切换至 Git 项目即可使用变更审查与提交工作台。';
+        listEl.replaceChildren(loading);
+      }
+      const wtBox = el('project-worktrees-box');
+      const wtList = el('project-worktrees-list');
+      if (wtBox) wtBox.classList.add('hidden');
+      if (wtList && wtList.childNodes.length) wtList.replaceChildren();
+      const prBody = el('git-pr-body');
+      if (prBody && prBody.childNodes.length) prBody.replaceChildren();
+      const pushConfirmRow = el('git-push-confirm-row');
+      if (pushConfirmRow) pushConfirmRow.classList.add('hidden');
+      const pushConfirmBtn = el('git-push-confirm-btn');
+      if (pushConfirmBtn) pushConfirmBtn.disabled = false;
+      const branchBtn = el('diff-branch-btn');
+      if (branchBtn) {
+        branchBtn.classList.remove('hidden');
+        branchBtn.disabled = true;
+      }
+      const branchLabel = el('diff-branch');
+      if (branchLabel) {
+        branchLabel.textContent = nextKey ? '读取中…' : '非 Git 目录';
+      }
+      const aheadBadge = el('diff-ahead-badge');
+      if (aheadBadge) {
+        aheadBadge.textContent = '';
+        aheadBadge.classList.add('hidden');
+      }
+      const commitBtn = el('git-commit-btn');
+      if (commitBtn) commitBtn.disabled = true;
+      const pushBtn = el('git-push-btn');
+      if (pushBtn) pushBtn.disabled = true;
+      const genBtn = el('git-gen-msg-btn');
+      if (genBtn) genBtn.disabled = true;
+      const prRefreshBtn = el('git-pr-refresh-btn');
+      if (prRefreshBtn) prRefreshBtn.disabled = false;
+    }
+
+    function normalizeStatusMeta(rawStatus) {
+      const code = String(rawStatus || 'M').trim().toUpperCase();
+      if (code === 'A') return { code: 'A', cls: 'A', badge: '增', label: '新增 (A)' };
+      if (code === 'D') return { code: 'D', cls: 'D', badge: '删', label: '已删除 (D)' };
+      if (code === 'R' || code === 'C') return { code: 'R', cls: 'R', badge: '移', label: '重命名 (R)' };
+      if (code === '?' || code === 'U') return { code: 'U', cls: 'U', badge: '新', label: '未跟踪 (?)' };
+      return { code: 'M', cls: 'M', badge: '改', label: '已修改 (M)' };
+    }
+
+    function syncDrawerElement(boxId, toggleId, pillId, { drawerKey, autoOpen = false, summaryText = '', pillTone = '' } = {}) {
+      const box = el(boxId);
+      const toggle = el(toggleId);
+      const pill = el(pillId);
+      if (!box) return;
+      const userPref = drawerUserOpen.get(drawerKey);
+      const isOpen = autoOpen ? true : Boolean(userPref);
+      box.classList.toggle('is-collapsed', !isOpen);
+      if (toggle) toggle.setAttribute('aria-expanded', String(isOpen));
+      if (pill) {
+        if (summaryText) {
+          if (pill.textContent !== summaryText) pill.textContent = summaryText;
+          const nextCls = `changes-drawer-pill${pillTone ? ` is-${pillTone}` : ''}`;
+          if (pill.className !== nextCls) pill.className = nextCls;
+        } else if (!pill.classList.contains('hidden')) {
+          pill.textContent = '';
+          pill.className = 'changes-drawer-pill hidden';
+        }
+      }
+    }
+
+    function toggleDrawer(drawerKey, boxId, toggleId) {
+      const box = el(boxId);
+      const toggle = el(toggleId);
+      if (!box) return;
+      const nextOpen = box.classList.contains('is-collapsed');
+      drawerUserOpen.set(drawerKey, nextOpen);
+      box.classList.toggle('is-collapsed', !nextOpen);
+      if (toggle) toggle.setAttribute('aria-expanded', String(nextOpen));
+    }
+
+    function syncRunWorktreesDrawer() {
+      const wsList = el('ws-list');
+      if (!wsList) return;
+      const cards = [...wsList.children];
+      const count = cards.length;
+      const hasRisk = cards.some(node => {
+        const txt = String(node.textContent || '');
+        return /FAILED|CONFLICT|冲突|失败/i.test(txt) || Boolean(node.querySelector('.danger, .is-failed, .is-conflict'));
+      });
+      syncDrawerElement('run-worktrees-box', 'run-worktrees-toggle', 'run-worktrees-summary-pill', {
+        drawerKey: 'run-worktrees',
+        autoOpen: hasRisk,
+        summaryText: count > 0 ? (hasRisk ? `${count} · 需核查` : `${count}`) : '',
+        pillTone: hasRisk ? 'danger' : '',
+      });
+    }
 
     function syncReviewBar() {
       const bar = el('diff-review-bar');
@@ -63,8 +283,17 @@
 
     function openInlineCommentEditor(filePath, lineNumber, side) {
       if (!filePath || !Number.isInteger(lineNumber) || lineNumber <= 0) return;
-      activeCommentEditor = { filePath, lineNumber, side: side === 'old' ? 'old' : 'new' };
-      renderUnifiedDiff(lastDiffTitle, lastDiffText, lastDiffMeta);
+      const sameEditor = activeCommentEditor
+        && activeCommentEditor.filePath === filePath
+        && Number(activeCommentEditor.lineNumber) === lineNumber
+        && activeCommentEditor.side === (side === 'old' ? 'old' : 'new');
+      activeCommentEditor = {
+        filePath,
+        lineNumber,
+        side: side === 'old' ? 'old' : 'new',
+        draftText: sameEditor ? (activeCommentEditor.draftText || '') : '',
+      };
+      renderUnifiedDiffInternal(lastDiffTitle, lastDiffText, lastDiffMeta, { preserveViewport: true });
       requestAnimationFrame(() => {
         const input = el('diff-viewer-body')?.querySelector('.diff-comment-input');
         input?.focus();
@@ -82,6 +311,14 @@
       const ta = document.createElement('textarea');
       ta.className = 'diff-comment-input';
       ta.placeholder = `对 ${filePath}#L${lineNumber} 添加审阅意见（⌘↵ 添加，Esc 取消）…`;
+      if (activeCommentEditor && typeof activeCommentEditor.draftText === 'string') {
+        ta.value = activeCommentEditor.draftText;
+      }
+      ta.addEventListener('input', () => {
+        if (activeCommentEditor) {
+          activeCommentEditor.draftText = ta.value;
+        }
+      });
 
       const foot = document.createElement('div');
       foot.className = 'diff-comment-editor-foot';
@@ -97,7 +334,7 @@
       cancelBtn.textContent = '取消';
       cancelBtn.onclick = () => {
         activeCommentEditor = null;
-        renderUnifiedDiff(lastDiffTitle, lastDiffText, lastDiffMeta);
+        renderUnifiedDiffInternal(lastDiffTitle, lastDiffText, lastDiffMeta, { preserveViewport: true });
       };
 
       const submitBtn = document.createElement('button');
@@ -115,9 +352,10 @@
           side,
           text,
         });
+        persistCurrentReviewComments();
         activeCommentEditor = null;
         syncReviewBar();
-        renderUnifiedDiff(lastDiffTitle, lastDiffText, lastDiffMeta);
+        renderUnifiedDiffInternal(lastDiffTitle, lastDiffText, lastDiffMeta, { preserveViewport: true });
       };
       submitBtn.onclick = doSubmit;
       ta.addEventListener('keydown', e => {
@@ -166,8 +404,9 @@
         delBtn.textContent = '删除';
         delBtn.onclick = () => {
           reviewComments = reviewComments.filter(item => item.id !== c.id);
+          persistCurrentReviewComments();
           syncReviewBar();
-          renderUnifiedDiff(lastDiffTitle, lastDiffText, lastDiffMeta);
+          renderUnifiedDiffInternal(lastDiffTitle, lastDiffText, lastDiffMeta, { preserveViewport: true });
         };
 
         card.append(main, delBtn);
@@ -211,8 +450,14 @@
 
     async function runHunkAction(hunkIndex, action) {
       if (typeof desktop.applyProjectHunk !== 'function') return;
+      if (!lastDiffMeta.isWorkingTree || !lastDiffMeta.filePath) return;
       const targetFile = lastDiffMeta.filePath;
       const targetScope = lastDiffMeta.scope || 'unstaged';
+      const targetTitle = lastDiffTitle;
+      const targetMeta = { ...lastDiffMeta };
+      const actionDiscardKey = `${targetFile}:${targetScope}:${hunkIndex}`;
+      const reqSeq = diffRequestSeq;
+      const reqEpoch = workbenchEpoch;
       setActionStatus('执行中…');
       try {
         const res = await desktop.applyProjectHunk({
@@ -221,23 +466,49 @@
           hunkIndex,
           action,
         });
-        pendingHunkDiscardKey = '';
+        if (reqEpoch !== workbenchEpoch) return;
+        if (pendingHunkDiscardKey === actionDiscardKey) {
+          pendingHunkDiscardKey = '';
+        }
         const okMsg = action === 'stage'
           ? '✓ 已暂存代码块'
           : action === 'unstage'
             ? '已取消暂存代码块'
             : '✓ 已撤销代码块修改';
-        setActionStatus(okMsg, 'ok');
-        await refreshProjectChanges();
-        if (res?.diff && String(res.diff).trim()) {
-          renderUnifiedDiff(lastDiffTitle, res.diff, lastDiffMeta);
-        } else {
-          clearSelection();
+        const stillSameTarget = (
+          reqSeq === diffRequestSeq
+          && reqEpoch === workbenchEpoch
+          && selectedFile?.path === targetFile
+          && (!selectedFile?.scope || selectedFile.scope === targetScope)
+        );
+        if (stillSameTarget) {
+          setActionStatus(okMsg, 'ok');
         }
-        if (action === 'discard' && typeof onAfterWorkspaceMutate === 'function') {
+        await refreshProjectChanges();
+        const stillSameAfterRefresh = (
+          reqSeq === diffRequestSeq
+          && reqEpoch === workbenchEpoch
+          && selectedFile?.path === targetFile
+          && (!selectedFile?.scope || selectedFile.scope === targetScope)
+        );
+        if (stillSameAfterRefresh) {
+          if (res?.diff && String(res.diff).trim()) {
+            renderUnifiedDiffInternal(targetTitle, res.diff, targetMeta, { preserveViewport: true });
+          } else {
+            clearSelection();
+          }
+        }
+        if (action === 'discard' && reqEpoch === workbenchEpoch && typeof onAfterWorkspaceMutate === 'function') {
           await onAfterWorkspaceMutate();
         }
       } catch (err) {
+        if (reqEpoch !== workbenchEpoch) return;
+        const stillSameOnError = (
+          reqSeq === diffRequestSeq
+          && selectedFile?.path === targetFile
+          && (!selectedFile?.scope || selectedFile.scope === targetScope)
+        );
+        if (!stillSameOnError) return;
         const msg = String(err?.message || err || '代码块操作失败').replace(/^Error:\s*/i, '');
         setActionStatus(msg, 'err');
       }
@@ -280,7 +551,7 @@
           discardBtn.onclick = () => {
             if (!isConfirming) {
               pendingHunkDiscardKey = discardKey;
-              renderUnifiedDiff(lastDiffTitle, lastDiffText, lastDiffMeta);
+              renderUnifiedDiffInternal(lastDiffTitle, lastDiffText, lastDiffMeta, { preserveViewport: true });
               return;
             }
             void runHunkAction(hunkIndex, 'discard');
@@ -324,13 +595,18 @@
       const box = el('git-action-status');
       if (!box) return;
       clearTimeout(statusTimer);
+      lastActionStatusTone = text ? tone : '';
       box.textContent = text || '';
       box.className = 'git-action-status' + (tone ? ` is-${tone}` : '');
       box.classList.toggle('hidden', !text);
+      if (text && tone === 'err' && lastData?.isGit) {
+        syncCommitAndPushBox(lastData);
+      }
       if (text && tone === 'ok') {
         statusTimer = setTimeout(() => {
           if (box.textContent === text) {
             box.textContent = '';
+            lastActionStatusTone = '';
             box.classList.add('hidden');
           }
         }, 3200);
@@ -593,26 +869,89 @@
       }));
     }
 
-    function renderUnifiedDiff(title, diffText, meta = null) {
-      lastDiffTitle = title || '';
-      lastDiffText = diffText || '';
-      if (meta && typeof meta === 'object') {
-        lastDiffMeta = {
+    function syncDiffViewerHeader(title, meta) {
+      const pathEl = el('diff-viewer-path');
+      const scopeEl = el('diff-viewer-scope');
+      const copyBtn = el('diff-viewer-copy');
+      if (pathEl) {
+        const cleanPath = String(meta?.filePath || title || '').replace(/\s+\[已暂存\]$/, '');
+        if (pathEl.textContent !== (title || '')) pathEl.textContent = title || '';
+        const fullTitle = meta?.scope === 'staged'
+          ? `${cleanPath}（已暂存差异）`
+          : (meta?.scope === 'unstaged' ? `${cleanPath}（未暂存差异）` : cleanPath);
+        if (pathEl.title !== fullTitle) pathEl.title = fullTitle;
+      }
+      if (scopeEl) {
+        if (meta?.isWorkingTree && meta?.scope === 'staged') {
+          scopeEl.textContent = '已暂存';
+          scopeEl.className = 'diff-viewer-scope is-staged';
+        } else if (meta?.isWorkingTree && meta?.scope === 'unstaged') {
+          scopeEl.textContent = meta?.isUntracked ? '未跟踪' : '未暂存';
+          scopeEl.className = 'diff-viewer-scope is-unstaged';
+        } else {
+          scopeEl.textContent = '';
+          scopeEl.className = 'diff-viewer-scope hidden';
+        }
+      }
+      if (copyBtn) {
+        copyBtn.disabled = !String(lastDiffText || '').trim();
+      }
+    }
+
+    function renderUnifiedDiffInternal(title, diffText, meta = null, { preserveViewport = false, force = false } = {}) {
+      const nextMeta = (meta && typeof meta === 'object')
+        ? {
           isWorkingTree: Boolean(meta.isWorkingTree),
           filePath: meta.filePath || '',
           scope: meta.scope || null,
           isUntracked: Boolean(meta.isUntracked),
-        };
-      } else {
-        lastDiffMeta = { isWorkingTree: false, filePath: '', scope: null, isUntracked: false };
-      }
-      const pathEl = el('diff-viewer-path');
-      const bodyEl = el('diff-viewer-body');
-      const boxEl = el('diff-viewer-box');
-      if (!pathEl || !bodyEl || !boxEl) return;
+        }
+        : { isWorkingTree: false, filePath: '', scope: null, isUntracked: false };
 
-      pathEl.textContent = lastDiffTitle;
+      const boxEl = el('diff-viewer-box');
+      const bodyEl = el('diff-viewer-body');
+      const paneEl = el('ins-changes');
+      if (!boxEl || !bodyEl) return;
+
+      const prevScrollTop = preserveViewport ? bodyEl.scrollTop : 0;
+      const prevScrollLeft = preserveViewport ? bodyEl.scrollLeft : 0;
+      const activeInput = bodyEl.querySelector('.diff-comment-input');
+      const hadInputFocus = Boolean(activeInput && document.activeElement === activeInput);
+      const prevSelStart = hadInputFocus ? activeInput.selectionStart : null;
+      const prevSelEnd = hadInputFocus ? activeInput.selectionEnd : null;
+      if (activeInput && activeCommentEditor) {
+        activeCommentEditor.draftText = activeInput.value;
+      }
+
+      const nextTitle = title || '';
+      const nextText = diffText || '';
+      const commentsForFile = reviewComments.filter(c => !nextMeta.filePath || c.filePath === nextMeta.filePath);
+      const renderSig = JSON.stringify([
+        nextTitle,
+        nextText,
+        nextMeta.isWorkingTree,
+        nextMeta.filePath,
+        nextMeta.scope,
+        nextMeta.isUntracked,
+        diffMode,
+        pendingHunkDiscardKey,
+        commentsForFile.map(c => [c.id, c.lineNumber, c.side, c.text]),
+        activeCommentEditor ? [activeCommentEditor.filePath, activeCommentEditor.lineNumber, activeCommentEditor.side] : null,
+      ]);
+
+      lastDiffTitle = nextTitle;
+      lastDiffText = nextText;
+      lastDiffMeta = nextMeta;
+
+      syncDiffViewerHeader(lastDiffTitle, lastDiffMeta);
       syncReviewBar();
+
+      if (!force && renderSig === lastDiffRenderSig && !boxEl.classList.contains('hidden') && bodyEl.childNodes.length > 0) {
+        if (paneEl) paneEl.classList.add('has-open-diff');
+        return;
+      }
+      lastDiffRenderSig = renderSig;
+
       const trimmed = lastDiffText.trim();
       if (!trimmed) {
         syncDiffModeButtons(false);
@@ -621,6 +960,7 @@
         empty.textContent = '暂无可展示的文本差异';
         bodyEl.replaceChildren(empty);
         boxEl.classList.remove('hidden');
+        if (paneEl) paneEl.classList.add('has-open-diff');
         return;
       }
 
@@ -629,6 +969,7 @@
       if (!parsedFiles.length) {
         renderPlainDiffFallback(bodyEl, lastDiffText);
         boxEl.classList.remove('hidden');
+        if (paneEl) paneEl.classList.add('has-open-diff');
         return;
       }
 
@@ -649,6 +990,7 @@
         if (banner) {
           banner.className = 'diff-file-banner';
           banner.textContent = fileName;
+          banner.title = fileName;
         }
         const table = document.createElement('table');
         table.className = `diff-table ${diffMode === 'split' ? 'is-split' : 'is-unified'}`;
@@ -738,67 +1080,178 @@
 
       bodyEl.replaceChildren(frag);
       boxEl.classList.remove('hidden');
+      if (paneEl) paneEl.classList.add('has-open-diff');
+
+      if (preserveViewport) {
+        bodyEl.scrollTop = prevScrollTop;
+        bodyEl.scrollLeft = prevScrollLeft;
+      } else {
+        bodyEl.scrollTop = 0;
+        bodyEl.scrollLeft = 0;
+      }
+      if (hadInputFocus) {
+        const nextInput = bodyEl.querySelector('.diff-comment-input');
+        if (nextInput) {
+          nextInput.focus({ preventScroll: true });
+          if (prevSelStart !== null && prevSelEnd !== null) {
+            try { nextInput.setSelectionRange(prevSelStart, prevSelEnd); } catch {}
+          }
+        }
+      }
+    }
+
+    function renderUnifiedDiff(title, diffText, meta = null) {
+      // External callers (e.g. Run artifact diff) supersede any in-flight working-tree file diff request
+      if (!meta || !meta.isWorkingTree) {
+        diffRequestSeq += 1;
+        selectedFile = null;
+        syncSelectedRowHighlight();
+      }
+      renderUnifiedDiffInternal(title, diffText, meta, { preserveViewport: false });
+    }
+
+    function syncSelectedRowHighlight() {
+      const listEl = el('changed-files-list');
+      if (!listEl) return;
+      for (const node of listEl.querySelectorAll('.file-change-row')) {
+        const isMatch = Boolean(
+          selectedFile
+          && node.dataset.path === selectedFile.path
+          && (!selectedFile.scope || node.dataset.scope === selectedFile.scope),
+        );
+        node.classList.toggle('selected', isMatch);
+        if (isMatch) node.setAttribute('aria-current', 'true');
+        else node.removeAttribute('aria-current');
+      }
+    }
+
+    function renderDiffLoadingState(filePath, scope) {
+      const boxEl = el('diff-viewer-box');
+      const bodyEl = el('diff-viewer-body');
+      const paneEl = el('ins-changes');
+      if (!boxEl || !bodyEl) return;
+      const scopeLabel = scope === 'staged' ? ' [已暂存]' : '';
+      lastDiffTitle = `${filePath}${scopeLabel}`;
+      lastDiffText = '';
+      lastDiffMeta = { isWorkingTree: false, filePath: '', scope: null, isUntracked: false };
+      lastDiffRenderSig = '';
+      syncDiffViewerHeader(lastDiffTitle, { isWorkingTree: true, filePath, scope, isUntracked: false });
+      syncDiffModeButtons(false);
+      syncReviewBar();
+      const loading = document.createElement('div');
+      loading.className = 'diff-empty diff-loading';
+      loading.textContent = `正在读取 ${filePath} 差异…`;
+      bodyEl.replaceChildren(loading);
+      boxEl.classList.remove('hidden');
+      if (paneEl) paneEl.classList.add('has-open-diff');
     }
 
     async function openFileDiff(filePath, rowEl, scope = null) {
       const resolvedScope = scope || rowEl?.dataset?.scope || null;
+      const isSameActive = Boolean(
+        lastDiffMeta.isWorkingTree
+        && lastDiffMeta.filePath === filePath
+        && lastDiffMeta.scope === resolvedScope
+        && lastDiffText,
+      );
       selectedFile = { path: filePath, scope: resolvedScope };
-      pendingHunkDiscardKey = '';
-      activeCommentEditor = null;
-      const listEl = el('changed-files-list');
-      if (listEl) {
-        for (const node of listEl.querySelectorAll('.file-change-row')) {
-          const samePath = node.dataset.path === filePath;
-          const sameScope = !resolvedScope || node.dataset.scope === resolvedScope;
-          node.classList.toggle('selected', samePath && sameScope);
-        }
+      const reqSeq = ++diffRequestSeq;
+      const reqEpoch = workbenchEpoch;
+      if (!isSameActive) {
+        pendingHunkDiscardKey = '';
+        activeCommentEditor = null;
+        renderDiffLoadingState(filePath, resolvedScope);
       }
+      syncSelectedRowHighlight();
+
       try {
         const opts = resolvedScope ? { scope: resolvedScope } : undefined;
         const res = await desktop.projectFileDiff(filePath, opts);
-        const fileEntry = (lastData?.files || []).find(f => f.path === (res?.path || filePath));
+        if (
+          reqSeq !== diffRequestSeq
+          || reqEpoch !== workbenchEpoch
+          || !selectedFile
+          || selectedFile.path !== filePath
+          || selectedFile.scope !== resolvedScope
+        ) {
+          return;
+        }
+        const resolvedPath = res?.path || filePath;
+        const fileEntry = (lastData?.files || []).find(f => f.path === resolvedPath);
         const isUntracked = Boolean(fileEntry && (fileEntry.status === 'U' || fileEntry.status === '?'));
         const scopeLabel = resolvedScope === 'staged' ? ' [已暂存]' : '';
-        renderUnifiedDiff(`${res?.path || filePath}${scopeLabel}`, res?.diff || '', {
+        renderUnifiedDiffInternal(`${resolvedPath}${scopeLabel}`, res?.diff || '', {
           isWorkingTree: true,
-          filePath: res?.path || filePath,
+          filePath: resolvedPath,
           scope: resolvedScope,
           isUntracked,
-        });
-      } catch {
-        renderUnifiedDiff(filePath, '读取差异失败', { isWorkingTree: false });
+        }, { preserveViewport: isSameActive });
+      } catch (err) {
+        if (
+          reqSeq !== diffRequestSeq
+          || reqEpoch !== workbenchEpoch
+          || !selectedFile
+          || selectedFile.path !== filePath
+          || selectedFile.scope !== resolvedScope
+        ) {
+          return;
+        }
+        const reason = String(err?.message || '').replace(/^Error:\s*/i, '').trim();
+        const scopeLabel = resolvedScope === 'staged' ? ' [已暂存]' : '';
+        renderUnifiedDiffInternal(
+          `${filePath}${scopeLabel}`,
+          reason ? `读取差异失败：${reason}` : '读取差异失败',
+          { isWorkingTree: false, filePath: '', scope: null, isUntracked: false },
+          { preserveViewport: false, force: true },
+        );
       }
     }
 
     function clearSelection() {
+      diffRequestSeq += 1;
       selectedFile = null;
       lastDiffTitle = '';
       lastDiffText = '';
       lastDiffMeta = { isWorkingTree: false, filePath: '', scope: null, isUntracked: false };
+      lastDiffRenderSig = '';
       pendingHunkDiscardKey = '';
       activeCommentEditor = null;
       const box = el('diff-viewer-box');
       if (box) box.classList.add('hidden');
-      const listEl = el('changed-files-list');
-      if (listEl) {
-        for (const row of listEl.querySelectorAll('.file-change-row')) {
-          row.classList.remove('selected');
-        }
+      const body = el('diff-viewer-body');
+      if (body && body.childNodes.length) body.replaceChildren();
+      const titleEl = el('diff-viewer-path');
+      if (titleEl) {
+        titleEl.textContent = '';
+        titleEl.title = '';
       }
+      const scopeEl = el('diff-viewer-scope');
+      if (scopeEl) {
+        scopeEl.textContent = '';
+        scopeEl.className = 'diff-viewer-scope hidden';
+      }
+      const paneEl = el('ins-changes');
+      if (paneEl) paneEl.classList.remove('has-open-diff');
+      syncSelectedRowHighlight();
     }
 
     async function runGitAction(fn, { okMessage = '', refreshTree = false } = {}) {
+      const reqEpoch = workbenchEpoch;
+      const reqProjectEpoch = projectSwitchEpoch;
       setActionStatus('执行中…');
       try {
         const res = await fn();
+        if (reqEpoch !== workbenchEpoch || reqProjectEpoch !== projectSwitchEpoch) return null;
         if (okMessage) setActionStatus(okMessage, 'ok');
         else setActionStatus('');
         await refreshProjectChanges();
+        if (reqProjectEpoch !== projectSwitchEpoch) return null;
         if (refreshTree && typeof onAfterWorkspaceMutate === 'function') {
           await onAfterWorkspaceMutate();
         }
         return res;
       } catch (err) {
+        if (reqEpoch !== workbenchEpoch || reqProjectEpoch !== projectSwitchEpoch) return null;
         const msg = String(err?.message || err || '操作失败').replace(/^Error:\s*/i, '');
         setActionStatus(msg, 'err');
         return null;
@@ -812,10 +1265,16 @@
       const popoverEl = el('branch-popover');
 
       if (branchLabelEl) {
-        branchLabelEl.textContent = data?.isGit ? `⎇ ${data.branch || 'HEAD'}` : '非 Git 目录';
+        const branchText = data?.isGit ? (data.branch || 'HEAD') : '非 Git 目录';
+        if (branchLabelEl.textContent !== branchText) branchLabelEl.textContent = branchText;
       }
       if (branchBtnEl) {
+        branchBtnEl.classList.remove('hidden');
         branchBtnEl.disabled = !data?.isGit;
+        const btnTitle = data?.isGit
+          ? `当前分支：${data.branch || 'HEAD'}（点击切换或新建分支）`
+          : '当前目录不是 Git 仓库';
+        if (branchBtnEl.title !== btnTitle) branchBtnEl.title = btnTitle;
       }
       if (aheadBadge) {
         if (data?.isGit && data.hasRemote && (data.ahead > 0 || data.behind > 0)) {
@@ -914,7 +1373,7 @@
       popoverEl.classList.remove('hidden');
     }
 
-    function buildFileRow(file, scope) {
+    function buildFileRow(file, scope, dualScopePaths) {
       const isSelected = Boolean(
         selectedFile
         && selectedFile.path === file.path
@@ -922,22 +1381,33 @@
       );
       const rowKey = `${scope}:${file.path}`;
       const isConfirmingDiscard = scope === 'unstaged' && pendingDiscardKey === rowKey;
+      const isDualScope = Boolean(dualScopePaths && dualScopePaths.has(file.path));
 
       const wrap = document.createElement('div');
-      wrap.className = 'git-file-item';
-
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'file-change-row' + (isSelected ? ' selected' : '');
-      btn.dataset.path = file.path;
-      btn.dataset.scope = scope;
+      wrap.className = `git-file-item is-scope-${scope}`;
+      wrap.dataset.rowKey = rowKey;
 
       const statusText = scope === 'staged'
         ? (file.indexStatus || file.status || 'M')
         : (file.worktreeStatus || file.status || 'M');
+      const statusMeta = normalizeStatusMeta(statusText);
+      const scopeLabel = scope === 'staged' ? '已暂存' : '未暂存';
+
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `file-change-row status-${statusMeta.cls.toLowerCase()}` + (isSelected ? ' selected' : '');
+      btn.dataset.path = file.path;
+      btn.dataset.scope = scope;
+      btn.dataset.statusCode = statusMeta.code;
+      btn.title = `${scopeLabel} · ${statusMeta.label} · ${file.path}`;
+      if (isSelected) btn.setAttribute('aria-current', 'true');
+
       const st = document.createElement('span');
-      st.className = `file-status ${statusText === '?' ? '?' : statusText}`;
-      st.textContent = statusText;
+      st.className = `file-status ${statusMeta.cls}`;
+      st.dataset.statusCode = statusMeta.code;
+      st.textContent = statusMeta.badge;
+      st.title = statusMeta.label;
+      st.setAttribute('aria-label', statusMeta.label);
 
       const parts = file.path.split('/');
       const name = parts.pop();
@@ -945,14 +1415,24 @@
 
       const pWrap = document.createElement('span');
       pWrap.className = 'file-path-wrap';
+      const nameLine = document.createElement('span');
+      nameLine.className = 'file-name-line';
       const nEl = document.createElement('span');
       nEl.className = 'file-name';
       nEl.textContent = name;
-      pWrap.append(nEl);
+      nameLine.append(nEl);
+      if (isDualScope) {
+        const scopeTag = document.createElement('span');
+        scopeTag.className = `file-scope-tag is-${scope}`;
+        scopeTag.textContent = scope === 'staged' ? '暂存' : '工作区';
+        nameLine.append(scopeTag);
+      }
+      pWrap.append(nameLine);
       if (dir) {
         const dEl = document.createElement('span');
         dEl.className = 'file-dir';
         dEl.textContent = dir;
+        dEl.title = file.path;
         pWrap.append(dEl);
       }
 
@@ -988,7 +1468,9 @@
         const unstageBtn = document.createElement('button');
         unstageBtn.type = 'button';
         unstageBtn.className = 'git-mini-btn';
-        unstageBtn.title = '取消暂存该文件';
+        unstageBtn.dataset.fileAction = 'unstage';
+        unstageBtn.title = `取消暂存 ${name}`;
+        unstageBtn.setAttribute('aria-label', `取消暂存 ${name}`);
         unstageBtn.append(createSvgIcon([{ d: 'M3 8h10' }]));
         unstageBtn.onclick = e => {
           e.stopPropagation();
@@ -1002,7 +1484,9 @@
         const stageBtn = document.createElement('button');
         stageBtn.type = 'button';
         stageBtn.className = 'git-mini-btn';
-        stageBtn.title = '暂存该文件';
+        stageBtn.dataset.fileAction = 'stage';
+        stageBtn.title = `暂存 ${name}`;
+        stageBtn.setAttribute('aria-label', `暂存 ${name}`);
         stageBtn.append(createSvgIcon([{ d: 'M8 3v10M3 8h10' }]));
         stageBtn.onclick = e => {
           e.stopPropagation();
@@ -1016,7 +1500,9 @@
         const discardBtn = document.createElement('button');
         discardBtn.type = 'button';
         discardBtn.className = 'git-mini-btn danger';
-        discardBtn.title = file.status === '?' ? '删除未跟踪文件' : '丢弃工作区修改';
+        discardBtn.dataset.fileAction = 'discard';
+        discardBtn.title = file.status === '?' ? `删除未跟踪文件 ${name}` : `丢弃工作区修改 ${name}`;
+        discardBtn.setAttribute('aria-label', discardBtn.title);
         discardBtn.append(createSvgIcon([
           { d: 'M4.5 3.5 2 6l2.5 2.5' },
           { d: 'M2.5 6H9a3.5 3.5 0 1 1 0 7H6' },
@@ -1024,7 +1510,7 @@
         discardBtn.onclick = e => {
           e.stopPropagation();
           pendingDiscardKey = rowKey;
-          renderFilesList(lastData);
+          renderFilesList(lastData, { force: true });
         };
 
         actions.append(stageBtn, discardBtn);
@@ -1042,7 +1528,8 @@
         yesBtn.className = 'text-btn danger';
         yesBtn.textContent = '确认丢弃';
         yesBtn.onclick = async () => {
-          pendingDiscardKey = '';
+          const reqEpoch = workbenchEpoch;
+          if (pendingDiscardKey === rowKey) pendingDiscardKey = '';
           if (selectedFile?.path === file.path && selectedFile?.scope === 'unstaged') {
             clearSelection();
           }
@@ -1050,14 +1537,15 @@
             () => desktop.discardProjectFile(file.path),
             { okMessage: `已还原 ${name}`, refreshTree: true },
           );
+          if (reqEpoch !== workbenchEpoch) return;
         };
         const noBtn = document.createElement('button');
         noBtn.type = 'button';
         noBtn.className = 'text-btn';
         noBtn.textContent = '取消';
         noBtn.onclick = () => {
-          pendingDiscardKey = '';
-          renderFilesList(lastData);
+          if (pendingDiscardKey === rowKey) pendingDiscardKey = '';
+          renderFilesList(lastData, { force: true });
         };
         confirmBar.append(tip, yesBtn, noBtn);
         wrap.append(confirmBar);
@@ -1066,15 +1554,21 @@
       return wrap;
     }
 
-    function renderGroupSection({ title, scope, files, batchLabel, onBatch }) {
+    function renderGroupSection({ title, scope, files, batchLabel, onBatch, dualScopePaths }) {
       const sec = document.createElement('div');
-      sec.className = 'git-group-section';
+      sec.className = `git-group-section is-scope-${scope}`;
+      sec.dataset.scope = scope;
 
       const head = document.createElement('div');
       head.className = 'git-group-head';
       const left = document.createElement('span');
       left.className = 'git-group-title';
-      left.textContent = `${title} (${files.length})`;
+      const marker = document.createElement('span');
+      marker.className = `git-group-marker is-${scope}`;
+      marker.setAttribute('aria-hidden', 'true');
+      const labelEl = document.createElement('span');
+      labelEl.textContent = `${title} (${files.length})`;
+      left.append(marker, labelEl);
 
       const batchBtn = document.createElement('button');
       batchBtn.type = 'button';
@@ -1088,15 +1582,89 @@
       const items = document.createElement('div');
       items.className = 'git-group-items';
       for (const file of files) {
-        items.append(buildFileRow(file, scope));
+        items.append(buildFileRow(file, scope, dualScopePaths));
       }
       sec.append(items);
       return sec;
     }
 
-    function renderFilesList(data) {
+    function computeFilesDataSig(data) {
+      if (!data?.isGit) return 'non-git';
+      const files = Array.isArray(data.files) ? data.files : [];
+      return JSON.stringify(files.map(f => [
+        f.path,
+        f.status,
+        f.indexStatus,
+        f.worktreeStatus,
+        Boolean(f.staged),
+        Boolean(f.unstaged),
+        f.stagedAdditions ?? f.additions ?? 0,
+        f.stagedDeletions ?? f.deletions ?? 0,
+        f.unstagedAdditions ?? f.additions ?? 0,
+        f.unstagedDeletions ?? f.deletions ?? 0,
+      ]));
+    }
+
+    function captureFilesListFocus(listEl) {
+      const active = document.activeElement;
+      if (!active || !listEl || !listEl.contains(active)) return null;
+      const item = active.closest('.git-file-item');
+      if (item?.dataset?.rowKey) {
+        const action = active.dataset?.fileAction || (active.classList.contains('file-change-row') ? 'row' : '');
+        return { kind: 'item', rowKey: item.dataset.rowKey, action };
+      }
+      const sec = active.closest('.git-group-section');
+      if (sec?.dataset?.scope && active.tagName === 'BUTTON') {
+        return { kind: 'batch', scope: sec.dataset.scope };
+      }
+      return null;
+    }
+
+    function restoreFilesListFocus(listEl, snap) {
+      if (!snap || !listEl) return;
+      let target = null;
+      if (snap.kind === 'item') {
+        const item = [...listEl.querySelectorAll('.git-file-item')].find(n => n.dataset.rowKey === snap.rowKey);
+        if (item) {
+          target = snap.action === 'row'
+            ? item.querySelector('.file-change-row')
+            : item.querySelector(`[data-file-action="${snap.action}"]`);
+        }
+      } else if (snap.kind === 'batch') {
+        const sec = [...listEl.querySelectorAll('.git-group-section')].find(n => n.dataset.scope === snap.scope);
+        target = sec?.querySelector('.git-group-head button') || null;
+      }
+      if (target) {
+        try { target.focus({ preventScroll: true }); } catch {}
+      }
+    }
+
+    function renderFilesList(data, { force = false } = {}) {
       const listEl = el('changed-files-list');
       if (!listEl) return;
+
+      if (pendingDiscardKey) {
+        const filesCheck = data?.isGit && Array.isArray(data.files) ? data.files : [];
+        const hasSplit = filesCheck.some(f => typeof f.staged === 'boolean' || typeof f.unstaged === 'boolean');
+        const stillExists = filesCheck.some(f => (
+          `unstaged:${f.path}` === pendingDiscardKey && (!hasSplit || f.unstaged || !f.staged)
+        ));
+        if (!stillExists) pendingDiscardKey = '';
+      }
+
+      const dataSig = computeFilesDataSig(data);
+      const renderSig = `${dataSig}|discard:${pendingDiscardKey}`;
+
+      if (!force && renderSig === lastFilesRenderSig && listEl.childNodes.length > 0) {
+        // Identical data refresh: preserve DOM nodes, focus, and scrollTop completely
+        syncSelectedRowHighlight();
+        return;
+      }
+
+      const prevScrollTop = listEl.scrollTop;
+      const focusSnap = captureFilesListFocus(listEl);
+      lastFilesDataSig = dataSig;
+      lastFilesRenderSig = renderSig;
 
       if (!data?.isGit) {
         const msg = document.createElement('div');
@@ -1118,6 +1686,8 @@
       const hasSplitFlags = files.some(f => typeof f.staged === 'boolean' || typeof f.unstaged === 'boolean');
       const stagedFiles = hasSplitFlags ? files.filter(f => f.staged) : [];
       const unstagedFiles = hasSplitFlags ? files.filter(f => f.unstaged || !f.staged) : files;
+      const stagedSet = new Set(stagedFiles.map(f => f.path));
+      const dualScopePaths = new Set(unstagedFiles.filter(f => stagedSet.has(f.path)).map(f => f.path));
 
       const sections = [];
       if (stagedFiles.length > 0) {
@@ -1126,6 +1696,7 @@
           scope: 'staged',
           files: stagedFiles,
           batchLabel: '全部取消暂存',
+          dualScopePaths,
           onBatch: () => runGitAction(
             () => desktop.unstageProjectFiles({ all: true }),
             { okMessage: '已取消全部暂存' },
@@ -1138,6 +1709,7 @@
           scope: 'unstaged',
           files: unstagedFiles,
           batchLabel: '全部暂存',
+          dualScopePaths,
           onBatch: () => runGitAction(
             () => desktop.stageProjectFiles({ all: true }),
             { okMessage: '✓ 已暂存全部变更' },
@@ -1146,6 +1718,8 @@
       }
 
       listEl.replaceChildren(...sections);
+      listEl.scrollTop = prevScrollTop;
+      restoreFilesListFocus(listEl, focusSnap);
     }
 
     function syncCommitAndPushBox(data) {
@@ -1153,8 +1727,12 @@
       if (!box) return;
       box.classList.toggle('hidden', !data?.isGit);
       if (!data?.isGit) {
-        pendingPushConfirm = false;
+        revokePushConfirm();
         return;
+      }
+
+      if (pendingPushConfirm && !isPendingPushContextValid(data)) {
+        revokePushConfirm();
       }
 
       const files = Array.isArray(data.files) ? data.files : [];
@@ -1205,6 +1783,22 @@
       if (pushConfirmLabel && data.hasRemote) {
         pushConfirmLabel.textContent = `确认将当前分支推送至 ${data.remoteName || 'origin'}/${data.branch}？`;
       }
+
+      const summaryParts = [];
+      if (stagedCount > 0) summaryParts.push(`已暂存 ${stagedCount}`);
+      else if (unstagedCount > 0) summaryParts.push(`待提交 ${unstagedCount}`);
+      if (data.hasRemote && data.ahead > 0) summaryParts.push(`↑${data.ahead}`);
+      const autoOpenCommit = Boolean(
+        (pendingPushConfirm && data.hasRemote)
+        || msgText.length > 0
+        || lastActionStatusTone === 'err',
+      );
+      syncDrawerElement('git-commit-box', 'git-commit-toggle', 'git-commit-summary-pill', {
+        drawerKey: 'commit',
+        autoOpen: autoOpenCommit,
+        summaryText: pendingPushConfirm && data.hasRemote ? '待确认推送' : summaryParts.join(' · '),
+        pillTone: pendingPushConfirm && data.hasRemote ? 'warn' : '',
+      });
     }
 
     function renderPrBox(prData, gitData) {
@@ -1216,21 +1810,12 @@
       const isGit = Boolean(gitData?.isGit);
       box.classList.toggle('hidden', !isGit);
       if (!isGit) {
+        lastPrRenderSig = '';
         body.replaceChildren();
         return;
       }
 
       if (refreshBtn) refreshBtn.disabled = prLoading;
-
-      const nodes = [];
-      if (prLoading && !prData) {
-        const loadingNote = document.createElement('div');
-        loadingNote.className = 'pr-muted-note';
-        loadingNote.textContent = '正在检测分支 PR 与 CI 状态…';
-        nodes.push(loadingNote);
-        body.replaceChildren(...nodes);
-        return;
-      }
 
       const data = prData || {
         isGit: true,
@@ -1243,6 +1828,74 @@
         compareUrl: null,
         error: null,
       };
+
+      const prHasFailure = Boolean(data.pr && data.pr.failedChecksCount > 0);
+      const prNeedsReviewAction = Boolean(data.pr && ['CHANGES_REQUESTED', 'REVIEW_REQUIRED'].includes(data.pr.reviewDecision));
+      const prHasWarn = Boolean(data.error || prNeedsReviewAction);
+      let prSummaryText = '';
+      let prSummaryTone = '';
+      if (prLoading && !prData) {
+        prSummaryText = '检测中';
+      } else if (data.pr) {
+        prSummaryText = prHasFailure
+          ? `#${data.pr.number} · ${data.pr.failedChecksCount} 失败`
+          : (prNeedsReviewAction
+            ? `#${data.pr.number} · ${data.pr.reviewDecision === 'CHANGES_REQUESTED' ? '需修改' : '待评审'}`
+            : `#${data.pr.number} ${data.pr.isDraft ? '草稿' : (data.pr.state || 'OPEN')}`);
+        prSummaryTone = prHasFailure ? 'danger' : (prNeedsReviewAction ? 'warn' : '');
+      } else if (data.error) {
+        prSummaryText = '检查异常';
+        prSummaryTone = 'warn';
+      } else if (!data.hasRemote) {
+        prSummaryText = '无远端';
+      } else if (data.branch && data.branch !== 'HEAD' && data.branch !== data.baseBranch) {
+        prSummaryText = data.commitsAheadOfBase > 0 ? `领先 ${data.commitsAheadOfBase} 提交` : '可发起 PR';
+      } else {
+        prSummaryText = data.branch || '基础分支';
+      }
+
+      syncDrawerElement('git-pr-box', 'git-pr-toggle', 'git-pr-summary-pill', {
+        drawerKey: 'pr',
+        autoOpen: prHasFailure || prHasWarn,
+        summaryText: prSummaryText,
+        pillTone: prSummaryTone,
+      });
+
+      const prSig = JSON.stringify([
+        prLoading && !prData,
+        data.branch || '',
+        data.baseBranch || '',
+        Boolean(data.hasRemote),
+        Boolean(data.hasGh),
+        Number(data.commitsAheadOfBase || 0),
+        data.compareUrl || '',
+        data.error || '',
+        data.pr ? [
+          data.pr.number,
+          data.pr.title,
+          data.pr.state,
+          Boolean(data.pr.isDraft),
+          data.pr.reviewDecision || '',
+          data.pr.passingChecksCount || 0,
+          data.pr.failedChecksCount || 0,
+          data.pr.pendingChecksCount || 0,
+          (data.pr.checks || []).map(c => [c.name, c.state, c.workflow || '', c.link || '']),
+        ] : null,
+      ]);
+      if (prSig === lastPrRenderSig && body.childNodes.length > 0) {
+        return;
+      }
+      lastPrRenderSig = prSig;
+
+      const nodes = [];
+      if (prLoading && !prData) {
+        const loadingNote = document.createElement('div');
+        loadingNote.className = 'pr-muted-note';
+        loadingNote.textContent = '正在检测分支 PR 与 CI 状态…';
+        nodes.push(loadingNote);
+        body.replaceChildren(...nodes);
+        return;
+      }
 
       if (data.error) {
         const errNote = document.createElement('div');
@@ -1352,13 +2005,15 @@
           fixBtn.className = 'text-btn accent';
           fixBtn.textContent = '让主 Agent 修复失败 CI';
           fixBtn.onclick = async () => {
+            const reqEpoch = workbenchEpoch;
             fixBtn.disabled = true;
             try {
               const logsRes = await desktop.getPrFailedCiLogs?.({ prNumber: pr.number });
+              if (reqEpoch !== workbenchEpoch) return;
               const logText = logsRes?.ok && logsRes.text ? logsRes.text : '';
               onFixCiInComposer({ pr, logText });
             } finally {
-              fixBtn.disabled = false;
+              if (reqEpoch === workbenchEpoch) fixBtn.disabled = false;
             }
           };
           actions.append(fixBtn);
@@ -1428,6 +2083,7 @@
       createBtn.className = 'text-btn accent';
       createBtn.textContent = data.hasGh ? '创建 PR' : '在浏览器创建 PR ↗';
       createBtn.onclick = async () => {
+        const reqEpoch = workbenchEpoch;
         const title = titleInput.value.trim();
         if (!title) {
           setActionStatus('请先填写 PR 标题', 'err');
@@ -1442,20 +2098,25 @@
             base: data.baseBranch,
             draft: draftCheck.checked,
           });
+          if (reqEpoch !== workbenchEpoch) return;
           if (res?.mode === 'compare_url' && res.url && typeof desktop.openExternalUrl === 'function') {
             await desktop.openExternalUrl(res.url);
+            if (reqEpoch !== workbenchEpoch) return;
             setActionStatus(res.message || '已在浏览器打开 PR 发起页', 'ok');
           } else if (res?.ok && res.url) {
             setActionStatus(`✓ 已创建 PR：${res.url}`, 'ok');
-            lastPrData = res.status || (await desktop.getPrStatus?.());
+            const freshStatus = res.status || (await desktop.getPrStatus?.());
+            if (reqEpoch !== workbenchEpoch) return;
+            lastPrData = freshStatus;
             renderPrBox(lastPrData, lastData);
           } else if (res?.error) {
             setActionStatus(res.error, 'err');
           }
         } catch (err) {
+          if (reqEpoch !== workbenchEpoch) return;
           setActionStatus(String(err?.message || '创建 PR 失败'), 'err');
         } finally {
-          createBtn.disabled = false;
+          if (reqEpoch === workbenchEpoch) createBtn.disabled = false;
         }
       };
 
@@ -1475,165 +2136,254 @@
 
     async function refreshPrWorkbench() {
       if (typeof desktop.getPrStatus !== 'function') return;
+      const reqSeq = ++prRequestSeq;
+      const reqEpoch = workbenchEpoch;
       prLoading = true;
       renderPrBox(lastPrData, lastData);
       try {
-        lastPrData = await desktop.getPrStatus();
+        const res = await desktop.getPrStatus();
+        if (reqSeq !== prRequestSeq || reqEpoch !== workbenchEpoch) return;
+        lastPrData = res;
       } catch {
+        if (reqSeq !== prRequestSeq || reqEpoch !== workbenchEpoch) return;
         lastPrData = null;
       } finally {
+        if (reqSeq !== prRequestSeq || reqEpoch !== workbenchEpoch) return;
         prLoading = false;
         renderPrBox(lastPrData, lastData);
       }
+    }
+
+    function renderWorktreesList(res, { force = false } = {}) {
+      const box = el('project-worktrees-box');
+      const listEl = el('project-worktrees-list');
+      if (!box || !listEl) return;
+      const secondary = Array.isArray(res?.worktrees) ? res.worktrees.filter(w => !w.isMain) : [];
+      if (!res?.isGit || !secondary.length) {
+        pendingRemoveWorktreePath = '';
+        lastWorktreesRenderSig = '';
+        listEl.replaceChildren();
+        box.classList.add('hidden');
+        return;
+      }
+      if (pendingRemoveWorktreePath && !secondary.some(w => w.path === pendingRemoveWorktreePath)) {
+        pendingRemoveWorktreePath = '';
+      }
+      box.classList.remove('hidden');
+      const dirtyCount = secondary.filter(w => w.dirtyCount > 0 || !w.exists).length;
+      syncDrawerElement('project-worktrees-box', 'project-worktrees-toggle', 'project-worktrees-summary-pill', {
+        drawerKey: 'project-worktrees',
+        autoOpen: Boolean(pendingRemoveWorktreePath),
+        summaryText: dirtyCount > 0 ? `${secondary.length} 个 · ${dirtyCount} 需关注` : `${secondary.length} 个`,
+        pillTone: dirtyCount > 0 ? 'warn' : '',
+      });
+
+      const wtSig = JSON.stringify([
+        pendingRemoveWorktreePath,
+        secondary.map(w => [w.path, w.branch || '', w.head || '', Boolean(w.isOrcaManaged), Boolean(w.exists), Number(w.dirtyCount || 0)]),
+      ]);
+      if (!force && wtSig === lastWorktreesRenderSig && listEl.childNodes.length > 0) {
+        return;
+      }
+      lastWorktreesRenderSig = wtSig;
+
+      listEl.replaceChildren(...secondary.map(wt => {
+        const row = document.createElement('div');
+        row.className = 'wt-row';
+
+        const main = document.createElement('div');
+        main.className = 'wt-main';
+
+        const head = document.createElement('div');
+        head.className = 'wt-head';
+        const branchEl = document.createElement('span');
+        branchEl.className = 'wt-branch';
+        branchEl.textContent = wt.branch || (wt.head ? `HEAD ${wt.head.slice(0, 7)}` : 'detached');
+        branchEl.title = branchEl.textContent;
+        head.append(branchEl);
+
+        if (wt.isOrcaManaged) {
+          const tag = document.createElement('span');
+          tag.className = 'wt-badge';
+          tag.textContent = 'Orca';
+          head.append(tag);
+        }
+        const stateBadge = document.createElement('span');
+        stateBadge.className = 'wt-badge ' + (wt.dirtyCount > 0 ? 'is-dirty' : (wt.exists ? 'is-clean' : ''));
+        stateBadge.textContent = !wt.exists
+          ? '目录缺失'
+          : (wt.dirtyCount > 0 ? `${wt.dirtyCount} 项未提交` : '干净');
+        head.append(stateBadge);
+
+        const pathEl = document.createElement('div');
+        pathEl.className = 'wt-path';
+        pathEl.textContent = wt.path;
+        pathEl.title = wt.path;
+
+        main.append(head, pathEl);
+
+        const actions = document.createElement('div');
+        actions.className = 'wt-actions';
+        if (wt.exists && typeof onOpenWorktreeTerminal === 'function') {
+          const termBtn = document.createElement('button');
+          termBtn.type = 'button';
+          termBtn.className = 'text-btn';
+          termBtn.textContent = '终端';
+          termBtn.title = `在 ${wt.path} 中打开终端`;
+          termBtn.onclick = () => onOpenWorktreeTerminal(wt);
+          actions.append(termBtn);
+        }
+
+        if (typeof desktop.removeProjectWorktree === 'function') {
+          const confirming = pendingRemoveWorktreePath === wt.path;
+          const rmBtn = document.createElement('button');
+          rmBtn.type = 'button';
+          rmBtn.className = 'text-btn danger';
+          rmBtn.textContent = confirming ? '确认移除?' : '移除';
+          rmBtn.title = wt.dirtyCount > 0
+            ? '该 Worktree 有未提交改动，移除将清理其工作目录'
+            : '移除该 Git Worktree 并清理引用';
+          rmBtn.onclick = async () => {
+            if (!confirming) {
+              pendingRemoveWorktreePath = wt.path;
+              renderWorktreesList(lastWorktreesData, { force: true });
+              return;
+            }
+            const reqEpoch = workbenchEpoch;
+            if (pendingRemoveWorktreePath === wt.path) pendingRemoveWorktreePath = '';
+            rmBtn.disabled = true;
+            try {
+              await desktop.removeProjectWorktree(wt.path);
+              if (reqEpoch !== workbenchEpoch) return;
+              setActionStatus(`已移除 Worktree ${wt.branch || ''}`.trim(), 'ok');
+              await refreshProjectChanges();
+            } catch (err) {
+              if (reqEpoch !== workbenchEpoch) return;
+              setActionStatus(String(err?.message || '移除 Worktree 失败').replace(/^Error:\s*/i, ''), 'err');
+            } finally {
+              if (reqEpoch === workbenchEpoch) rmBtn.disabled = false;
+            }
+          };
+          actions.append(rmBtn);
+        }
+
+        row.append(main, actions);
+        return row;
+      }));
     }
 
     async function refreshProjectWorktrees() {
       const box = el('project-worktrees-box');
       const listEl = el('project-worktrees-list');
       if (!box || !listEl || typeof desktop.listProjectWorktrees !== 'function') return;
+      const reqSeq = ++worktreesRequestSeq;
+      const reqEpoch = workbenchEpoch;
       try {
         const res = await desktop.listProjectWorktrees();
+        if (reqSeq !== worktreesRequestSeq || reqEpoch !== workbenchEpoch) return;
         lastWorktreesData = res;
-        const secondary = Array.isArray(res?.worktrees) ? res.worktrees.filter(w => !w.isMain) : [];
-        if (!res?.isGit || !secondary.length) {
-          pendingRemoveWorktreePath = '';
-          listEl.replaceChildren();
-          box.classList.add('hidden');
-          return;
-        }
-        box.classList.remove('hidden');
-        listEl.replaceChildren(...secondary.map(wt => {
-          const row = document.createElement('div');
-          row.className = 'wt-row';
-
-          const main = document.createElement('div');
-          main.className = 'wt-main';
-
-          const head = document.createElement('div');
-          head.className = 'wt-head';
-          const branchEl = document.createElement('span');
-          branchEl.className = 'wt-branch';
-          branchEl.textContent = wt.branch || (wt.head ? `HEAD ${wt.head.slice(0, 7)}` : 'detached');
-          head.append(branchEl);
-
-          if (wt.isOrcaManaged) {
-            const tag = document.createElement('span');
-            tag.className = 'wt-badge';
-            tag.textContent = 'Orca';
-            head.append(tag);
-          }
-          const stateBadge = document.createElement('span');
-          stateBadge.className = 'wt-badge ' + (wt.dirtyCount > 0 ? 'is-dirty' : (wt.exists ? 'is-clean' : ''));
-          stateBadge.textContent = !wt.exists
-            ? '目录缺失'
-            : (wt.dirtyCount > 0 ? `${wt.dirtyCount} 项未提交` : '干净');
-          head.append(stateBadge);
-
-          const pathEl = document.createElement('div');
-          pathEl.className = 'wt-path';
-          pathEl.textContent = wt.path;
-          pathEl.title = wt.path;
-
-          main.append(head, pathEl);
-
-          const actions = document.createElement('div');
-          actions.className = 'wt-actions';
-          if (wt.exists && typeof onOpenWorktreeTerminal === 'function') {
-            const termBtn = document.createElement('button');
-            termBtn.type = 'button';
-            termBtn.className = 'text-btn';
-            termBtn.textContent = '终端';
-            termBtn.title = `在 ${wt.path} 中打开终端`;
-            termBtn.onclick = () => onOpenWorktreeTerminal(wt);
-            actions.append(termBtn);
-          }
-
-          if (typeof desktop.removeProjectWorktree === 'function') {
-            const confirming = pendingRemoveWorktreePath === wt.path;
-            const rmBtn = document.createElement('button');
-            rmBtn.type = 'button';
-            rmBtn.className = 'text-btn danger';
-            rmBtn.textContent = confirming ? '确认移除?' : '移除';
-            rmBtn.title = wt.dirtyCount > 0
-              ? '该 Worktree 有未提交改动，移除将清理其工作目录'
-              : '移除该 Git Worktree 并清理引用';
-            rmBtn.onclick = async () => {
-              if (!confirming) {
-                pendingRemoveWorktreePath = wt.path;
-                renderWorktreesOnly(lastWorktreesData);
-                return;
-              }
-              pendingRemoveWorktreePath = '';
-              rmBtn.disabled = true;
-              try {
-                await desktop.removeProjectWorktree(wt.path);
-                setActionStatus(`已移除 Worktree ${wt.branch || ''}`.trim(), 'ok');
-                await refreshProjectChanges();
-              } catch (err) {
-                setActionStatus(String(err?.message || '移除 Worktree 失败').replace(/^Error:\s*/i, ''), 'err');
-              } finally {
-                rmBtn.disabled = false;
-              }
-            };
-            actions.append(rmBtn);
-          }
-
-          row.append(main, actions);
-          return row;
-        }));
+        renderWorktreesList(res);
       } catch {
+        if (reqSeq !== worktreesRequestSeq || reqEpoch !== workbenchEpoch) return;
         box.classList.add('hidden');
       }
-    }
-
-    function renderWorktreesOnly(res) {
-      const box = el('project-worktrees-box');
-      const listEl = el('project-worktrees-list');
-      if (!box || !listEl || !res) return;
-      const secondary = Array.isArray(res?.worktrees) ? res.worktrees.filter(w => !w.isMain) : [];
-      if (!res?.isGit || !secondary.length) {
-        box.classList.add('hidden');
-        listEl.replaceChildren();
-        return;
-      }
-      // Re-run via cached state without duplicating DOM builders
-      void refreshProjectWorktrees();
     }
 
     async function refreshProjectChanges() {
+      const reqSeq = ++changesRequestSeq;
+      const reqEpoch = workbenchEpoch;
+      prRequestSeq += 1;
+      worktreesRequestSeq += 1;
       try {
         const data = await desktop.projectChanges();
+        if (reqSeq !== changesRequestSeq || reqEpoch !== workbenchEpoch) return;
+
+        const prevData = lastData;
+        const switchedToNonGit = Boolean(prevData?.isGit && !data?.isGit);
+        const prevBranch = prevData?.isGit ? String(prevData.branch || '').trim() : '';
+        const nextBranch = data?.isGit ? String(data.branch || '').trim() : '';
+        const branchChanged = Boolean(
+          prevData?.isGit
+          && data?.isGit
+          && prevBranch
+          && nextBranch
+          && prevBranch !== nextBranch,
+        );
         lastData = data;
+
+        if (branchChanged) {
+          workbenchEpoch += 1;
+          prRequestSeq += 1;
+          worktreesRequestSeq += 1;
+          genMsgRequestSeq += 1;
+          pendingDiscardKey = '';
+          pendingHunkDiscardKey = '';
+          pendingRemoveWorktreePath = '';
+          revokePushConfirm();
+          branchPopoverOpen = false;
+          lastPrData = null;
+          lastPrRenderSig = '';
+          lastFilesDataSig = '';
+          lastFilesRenderSig = '';
+          lastWorktreesRenderSig = '';
+          clearSelection();
+          if (lastWorktreesData) {
+            renderWorktreesList(lastWorktreesData, { force: true });
+          }
+        }
+
         const count = data?.files?.length || 0;
 
         renderBranchHeaderAndPopover(data);
 
         const countEl = el('changed-file-count');
-        if (countEl) countEl.textContent = `${count} 个文件`;
+        const nextCountText = `${count} 个文件`;
+        if (countEl && countEl.textContent !== nextCountText) countEl.textContent = nextCountText;
 
         const badge = el('topbar-diff-count');
         if (badge) {
-          badge.textContent = String(count);
+          const nextBadge = String(count);
+          if (badge.textContent !== nextBadge) badge.textContent = nextBadge;
           badge.classList.toggle('hidden', count === 0);
         }
 
         const statsWrap = el('diff-stats');
         if (statsWrap) {
-          statsWrap.replaceChildren();
-          if ((data?.totalAdditions || 0) > 0 || (data?.totalDeletions || 0) > 0) {
-            const addSpan = document.createElement('span');
-            addSpan.className = 'stat-add';
-            addSpan.textContent = `+${data.totalAdditions}`;
-            const delSpan = document.createElement('span');
-            delSpan.className = 'stat-del';
-            delSpan.textContent = `-${data.totalDeletions}`;
-            statsWrap.append(addSpan, delSpan);
+          const nextStatsSig = `${data?.totalAdditions || 0}:${data?.totalDeletions || 0}`;
+          if (statsWrap.dataset.statsSig !== nextStatsSig) {
+            statsWrap.dataset.statsSig = nextStatsSig;
+            statsWrap.replaceChildren();
+            if ((data?.totalAdditions || 0) > 0 || (data?.totalDeletions || 0) > 0) {
+              const addSpan = document.createElement('span');
+              addSpan.className = 'stat-add';
+              addSpan.textContent = `+${data.totalAdditions}`;
+              const delSpan = document.createElement('span');
+              delSpan.className = 'stat-del';
+              delSpan.textContent = `-${data.totalDeletions}`;
+              statsWrap.append(addSpan, delSpan);
+            }
           }
+        }
+
+        if (!data?.isGit) {
+          if (switchedToNonGit || selectedFile || (el('diff-viewer-box') && !el('diff-viewer-box').classList.contains('hidden'))) {
+            workbenchEpoch += 1;
+            clearSelection();
+          }
+          lastPrData = null;
+          lastWorktreesData = null;
+          lastPrRenderSig = '';
+          lastWorktreesRenderSig = '';
+          pendingDiscardKey = '';
+          pendingHunkDiscardKey = '';
+          revokePushConfirm();
+          pendingRemoveWorktreePath = '';
         }
 
         renderFilesList(data);
         syncCommitAndPushBox(data);
         renderPrBox(lastPrData, data);
+        syncRunWorktreesDrawer();
         if (data?.isGit) {
           void refreshPrWorkbench();
           void refreshProjectWorktrees();
@@ -1643,12 +2393,20 @@
         }
 
         if (selectedFile?.path && data?.isGit) {
-          const exists = (data.files || []).some(f => f.path === selectedFile.path);
-          if (!exists && el('diff-viewer-box') && !el('diff-viewer-box').classList.contains('hidden')) {
+          const matchEntry = (data.files || []).find(f => f.path === selectedFile.path);
+          const scopeStillExists = Boolean(matchEntry && (
+            !selectedFile.scope
+            || (selectedFile.scope === 'staged'
+              ? Boolean(matchEntry.staged)
+              : Boolean(matchEntry.unstaged || !matchEntry.staged))
+          ));
+          if (!scopeStillExists && el('diff-viewer-box') && !el('diff-viewer-box').classList.contains('hidden')) {
             clearSelection();
           }
         }
-      } catch {}
+      } catch {
+        if (reqSeq !== changesRequestSeq || reqEpoch !== workbenchEpoch) return;
+      }
     }
 
     function wireDomEvents() {
@@ -1661,29 +2419,43 @@
         if (!reviewComments.length) return;
         const snapshot = reviewComments.slice();
         reviewComments = [];
+        persistCurrentReviewComments();
         activeCommentEditor = null;
         syncReviewBar();
-        if (lastDiffText) renderUnifiedDiff(lastDiffTitle, lastDiffText, lastDiffMeta);
+        if (lastDiffText) renderUnifiedDiffInternal(lastDiffTitle, lastDiffText, lastDiffMeta, { preserveViewport: true });
         onSendReviewComments?.(snapshot);
       });
       el('diff-clear-review-btn')?.addEventListener('click', () => {
         reviewComments = [];
+        persistCurrentReviewComments();
         activeCommentEditor = null;
         syncReviewBar();
-        if (lastDiffText) renderUnifiedDiff(lastDiffTitle, lastDiffText, lastDiffMeta);
+        if (lastDiffText) renderUnifiedDiffInternal(lastDiffTitle, lastDiffText, lastDiffMeta, { preserveViewport: true });
       });
       el('refresh-worktrees-btn')?.addEventListener('click', () => {
         pendingRemoveWorktreePath = '';
         void refreshProjectWorktrees();
       });
 
+      el('git-commit-toggle')?.addEventListener('click', () => toggleDrawer('commit', 'git-commit-box', 'git-commit-toggle'));
+      el('git-pr-toggle')?.addEventListener('click', () => toggleDrawer('pr', 'git-pr-box', 'git-pr-toggle'));
+      el('run-worktrees-toggle')?.addEventListener('click', () => toggleDrawer('run-worktrees', 'run-worktrees-box', 'run-worktrees-toggle'));
+      el('project-worktrees-toggle')?.addEventListener('click', () => toggleDrawer('project-worktrees', 'project-worktrees-box', 'project-worktrees-toggle'));
+
+      const wsListEl = el('ws-list');
+      if (wsListEl && typeof MutationObserver === 'function') {
+        const wsObserver = new MutationObserver(() => syncRunWorktreesDrawer());
+        wsObserver.observe(wsListEl, { childList: true });
+        syncRunWorktreesDrawer();
+      }
+
       el('diff-mode-unified')?.addEventListener('click', () => {
         saveDiffMode('unified');
-        renderUnifiedDiff(lastDiffTitle, lastDiffText, lastDiffMeta);
+        if (lastDiffText) renderUnifiedDiffInternal(lastDiffTitle, lastDiffText, lastDiffMeta, { preserveViewport: true });
       });
       el('diff-mode-split')?.addEventListener('click', () => {
         saveDiffMode('split');
-        renderUnifiedDiff(lastDiffTitle, lastDiffText, lastDiffMeta);
+        if (lastDiffText) renderUnifiedDiffInternal(lastDiffTitle, lastDiffText, lastDiffMeta, { preserveViewport: true });
       });
 
       el('diff-branch-btn')?.addEventListener('click', e => {
@@ -1706,29 +2478,48 @@
       });
 
       el('git-commit-msg')?.addEventListener('input', () => {
+        persistCurrentCommitDraft();
         syncCommitAndPushBox(lastData);
       });
 
       el('git-gen-msg-btn')?.addEventListener('click', async () => {
+        if (!lastData?.isGit) return;
+        const reqSeq = ++genMsgRequestSeq;
+        const reqEpoch = workbenchEpoch;
+        const targetRoot = currentProjectRoot;
+        drawerUserOpen.set('commit', true);
+        syncCommitAndPushBox(lastData);
         const btn = el('git-gen-msg-btn');
         if (btn) btn.disabled = true;
         try {
           const stagedCount = Number(lastData?.stagedCount || 0);
           const res = await desktop.generateCommitMessage({ onlyStaged: stagedCount > 0 });
+          if (reqSeq !== genMsgRequestSeq || reqEpoch !== workbenchEpoch || targetRoot !== currentProjectRoot) {
+            return;
+          }
           const msgEl = el('git-commit-msg');
           if (msgEl && res?.message) {
             msgEl.value = res.message;
+            persistCurrentCommitDraft(targetRoot);
             msgEl.focus();
             syncCommitAndPushBox(lastData);
           }
         } catch (err) {
+          if (reqSeq !== genMsgRequestSeq || reqEpoch !== workbenchEpoch || targetRoot !== currentProjectRoot) {
+            return;
+          }
           setActionStatus(String(err?.message || '生成说明失败'), 'err');
         } finally {
-          syncCommitAndPushBox(lastData);
+          if (reqSeq === genMsgRequestSeq && reqEpoch === workbenchEpoch && targetRoot === currentProjectRoot) {
+            syncCommitAndPushBox(lastData);
+          }
         }
       });
 
       el('git-commit-btn')?.addEventListener('click', async () => {
+        if (!lastData?.isGit) return;
+        const reqEpoch = workbenchEpoch;
+        const targetRoot = currentProjectRoot;
         const msgEl = el('git-commit-msg');
         const message = String(msgEl?.value || '').trim();
         if (!message) return;
@@ -1743,39 +2534,60 @@
             refreshTree: true,
           },
         );
-        if (res?.ok && msgEl) {
-          msgEl.value = '';
-          clearSelection();
-          syncCommitAndPushBox(lastData);
+        if (res?.ok) {
+          if (targetRoot) commitMsgByProject.delete(targetRoot);
+          if (reqEpoch === workbenchEpoch && targetRoot === currentProjectRoot && msgEl) {
+            msgEl.value = '';
+            clearSelection();
+            syncCommitAndPushBox(lastData);
+          }
         }
       });
 
       el('git-push-btn')?.addEventListener('click', () => {
-        if (!lastData?.hasRemote) return;
-        pendingPushConfirm = !pendingPushConfirm;
+        if (!lastData?.isGit || !lastData?.hasRemote) return;
+        if (pendingPushConfirm) {
+          revokePushConfirm();
+        } else {
+          pendingPushConfirm = true;
+          pendingPushContext = {
+            projectRoot: currentProjectRoot,
+            branch: lastData.branch || '',
+            remoteName: lastData.remoteName || 'origin',
+          };
+        }
         syncCommitAndPushBox(lastData);
       });
 
       el('git-push-cancel-btn')?.addEventListener('click', () => {
-        pendingPushConfirm = false;
+        revokePushConfirm();
         syncCommitAndPushBox(lastData);
       });
 
       el('git-push-confirm-btn')?.addEventListener('click', async () => {
-        pendingPushConfirm = false;
+        if (!isPendingPushContextValid(lastData)) {
+          revokePushConfirm();
+          syncCommitAndPushBox(lastData);
+          return;
+        }
+        const reqEpoch = workbenchEpoch;
+        const targetBranch = lastData?.branch || '';
+        const targetRemote = lastData?.remoteName || 'origin';
+        revokePushConfirm();
         syncCommitAndPushBox(lastData);
         const btn = el('git-push-confirm-btn');
         if (btn) btn.disabled = true;
         try {
           const res = await runGitAction(
             () => desktop.pushProjectBranch(),
-            { okMessage: `✓ 已推送至远端 ${lastData?.remoteName || 'origin'}/${lastData?.branch || ''}` },
+            { okMessage: `✓ 已推送至远端 ${targetRemote}/${targetBranch}` },
           );
+          if (reqEpoch !== workbenchEpoch) return;
           if (res?.ok && res.branch) {
             setActionStatus(`✓ 已推送 ${res.remote || 'origin'}/${res.branch}`, 'ok');
           }
         } finally {
-          if (btn) btn.disabled = false;
+          if (reqEpoch === workbenchEpoch && btn) btn.disabled = false;
         }
       });
 
@@ -1787,6 +2599,8 @@
     wireDomEvents();
 
     return {
+      setProjectRoot,
+      getProjectRoot: () => currentProjectRoot,
       refreshProjectChanges,
       refreshProjectWorktrees,
       refreshPrWorkbench,
@@ -1796,7 +2610,7 @@
       getDiffMode: () => diffMode,
       setDiffMode: mode => {
         saveDiffMode(mode);
-        if (lastDiffText) renderUnifiedDiff(lastDiffTitle, lastDiffText, lastDiffMeta);
+        if (lastDiffText) renderUnifiedDiffInternal(lastDiffTitle, lastDiffText, lastDiffMeta, { preserveViewport: true });
       },
       getLastDiffText: () => lastDiffText,
       getLastChangesCount: () => Number(lastData?.files?.length || 0),

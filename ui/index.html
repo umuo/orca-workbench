@@ -1581,12 +1581,12 @@
       aria-valuenow="380"
       tabindex="0"
     ></div>
-    <header class="inspector-tabs" role="tablist">
-      <button class="ins-tab active" data-tab="changes" role="tab" aria-selected="true">文件变更</button>
-      <button class="ins-tab" data-tab="files" role="tab" aria-selected="false">文件</button>
-      <button class="ins-tab" data-tab="terminal" role="tab" aria-selected="false">终端</button>
-      <button class="ins-tab" data-tab="agents" role="tab" aria-selected="false">团队</button>
-      <button class="ins-tab" data-tab="events" role="tab" aria-selected="false">事件</button>
+    <header class="inspector-tabs" role="tablist" aria-label="检查器面板">
+      <button type="button" class="ins-tab active" data-tab="changes" role="tab" aria-selected="true" aria-controls="ins-changes" tabindex="0">文件变更</button>
+      <button type="button" class="ins-tab" data-tab="files" role="tab" aria-selected="false" aria-controls="ins-files" tabindex="-1">文件</button>
+      <button type="button" class="ins-tab" data-tab="terminal" role="tab" aria-selected="false" aria-controls="ins-terminal" tabindex="-1">终端</button>
+      <button type="button" class="ins-tab" data-tab="agents" role="tab" aria-selected="false" aria-controls="ins-agents" tabindex="-1">团队</button>
+      <button type="button" class="ins-tab" data-tab="events" role="tab" aria-selected="false" aria-controls="ins-events" tabindex="-1">事件</button>
     </header>
 
     <div class="inspector-body">
@@ -1596,84 +1596,43 @@
           <div class="changes-summary">
             <div class="branch-picker-wrap">
               <button id="diff-branch-btn" type="button" class="diff-branch-btn" title="切换或新建 Git 分支">
-                <span id="diff-branch" class="mono-tag">⎇ --</span>
+                <svg class="ico changes-branch-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3Zm0 6.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3Zm6-4.5a1.5 1.5 0 1 0 0 3 1.5 1.5 0 0 0 0-3ZM5 6.5V10m0-1.5c0 1.4 1.2 2 3 2h1.5A1.5 1.5 0 0 0 11 9V8.5"/></svg>
+                <span id="diff-branch" class="mono-tag">--</span>
                 <span id="diff-ahead-badge" class="diff-ahead-badge hidden"></span>
-                <svg class="ico" viewBox="0 0 16 16"><path d="m4.5 6 3.5 3.5L11.5 6"/></svg>
+                <svg class="ico changes-caret-ico" viewBox="0 0 16 16" aria-hidden="true"><path d="m4.5 6 3.5 3.5L11.5 6"/></svg>
               </button>
               <div id="branch-popover" class="branch-popover hidden"></div>
             </div>
             <span id="diff-stats" class="diff-stats-inline"></span>
           </div>
-          <div class="btn-row">
-            <button id="run-tests-btn" class="text-btn" title="运行当前项目测试">运行测试</button>
-            <button id="refresh-changes" class="text-btn" title="刷新文件变更">↻ 刷新</button>
+          <div class="btn-row changes-header-actions">
+            <button id="run-tests-btn" type="button" class="text-btn" title="运行当前项目测试">运行测试</button>
+            <button id="refresh-changes" type="button" class="text-btn changes-icon-btn" title="刷新文件变更" aria-label="刷新文件变更">
+              <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.4-3.5M13 3v2.5h-2.5"/></svg>
+              <span>刷新</span>
+            </button>
           </div>
         </div>
 
-        <!-- Active Run Worktree / Integration Diffs (when present) -->
-        <div id="run-worktrees-box" class="diff-section hidden">
-          <div class="diff-section-title">
-            <span>Run 隔离 Worktree 与产物</span>
-            <button id="btn-cleanup-worktrees" type="button" class="text-btn hidden" title="清理已完成 Worktree（保留失败/冲突现场）">清理已完成</button>
-          </div>
-          <div id="ws-list" class="stack-list"></div>
-        </div>
-
-        <!-- Project Active Git Worktrees Manager -->
-        <div id="project-worktrees-box" class="diff-section hidden">
-          <div class="diff-section-title">
-            <span>项目活跃 Worktree</span>
-            <button id="refresh-worktrees-btn" type="button" class="text-btn" title="刷新项目 Git Worktree 列表">↻ 刷新</button>
-          </div>
-          <div id="project-worktrees-list" class="stack-list"></div>
-        </div>
-
-        <!-- Changed Files List -->
-        <div class="diff-section">
+        <!-- Primary 1: Changed Files List (always first screen) -->
+        <div class="diff-section changes-files-section">
           <div class="diff-section-title">
             <span>工作区变更文件</span>
-            <span id="changed-file-count" class="muted">0</span>
+            <span id="changed-file-count" class="muted">0 个文件</span>
           </div>
           <div id="changed-files-list" class="changed-files-list">
             <div class="diff-empty">工作区暂无文件变更</div>
           </div>
         </div>
 
-        <!-- Git Commit & Explicit Push Workbench -->
-        <div id="git-commit-box" class="git-commit-box hidden">
-          <div class="diff-section-title">
-            <span>本地提交与远端交付</span>
-            <button id="git-gen-msg-btn" type="button" class="text-btn" title="根据改动文件自动生成提交说明">生成说明</button>
-          </div>
-          <textarea id="git-commit-msg" class="git-commit-msg" rows="2" placeholder="输入提交说明，如：feat: 优化任务面板与提交流程"></textarea>
-          <div class="git-commit-actions">
-            <button id="git-commit-btn" type="button" class="text-btn accent" disabled>本地提交</button>
-            <button id="git-push-btn" type="button" class="text-btn" disabled>推送远端</button>
-          </div>
-          <div id="git-push-confirm-row" class="git-push-confirm-row hidden">
-            <span id="git-push-confirm-label">确认推送至远端？</span>
-            <div class="btn-row">
-              <button id="git-push-confirm-btn" type="button" class="text-btn danger">确认推送</button>
-              <button id="git-push-cancel-btn" type="button" class="text-btn">取消</button>
-            </div>
-          </div>
-          <div id="git-action-status" class="git-action-status hidden"></div>
-        </div>
-
-        <!-- PR & CI Delivery Card -->
-        <div id="git-pr-box" class="git-pr-box hidden">
-          <div class="diff-section-title">
-            <span>PR 与 CI 交付</span>
-            <button id="git-pr-refresh-btn" type="button" class="text-btn" title="刷新 PR 与 CI 检查状态">↻ 检查 PR</button>
-          </div>
-          <div id="git-pr-body" class="git-pr-body"></div>
-        </div>
-
-        <!-- Unified / Split Diff Preview -->
+        <!-- Primary 2: Unified / Split Diff Preview (immediately below file list) -->
         <div id="diff-viewer-box" class="diff-viewer-box hidden">
           <div class="diff-viewer-head">
-            <strong id="diff-viewer-path"></strong>
-            <div class="btn-row">
+            <div class="diff-viewer-title-wrap">
+              <strong id="diff-viewer-path"></strong>
+              <span id="diff-viewer-scope" class="diff-viewer-scope hidden"></span>
+            </div>
+            <div class="btn-row diff-viewer-tools">
               <div id="diff-mode-switch" class="diff-mode-switch hidden" role="group" aria-label="Diff 视图模式">
                 <button id="diff-mode-unified" type="button" class="text-btn active">行内</button>
                 <button id="diff-mode-split" type="button" class="text-btn">并排</button>
@@ -1691,15 +1650,90 @@
           </div>
           <div id="diff-viewer-body" class="diff-viewer-body"></div>
         </div>
+
+        <!-- Secondary 1: Git Commit & Explicit Push Workbench (collapsible on demand) -->
+        <div id="git-commit-box" class="git-commit-box changes-drawer is-collapsed hidden" data-drawer="commit">
+          <div class="diff-section-title changes-drawer-head">
+            <button id="git-commit-toggle" type="button" class="changes-drawer-toggle" aria-expanded="false" aria-controls="git-commit-drawer-body">
+              <svg class="ico changes-drawer-caret" viewBox="0 0 16 16" aria-hidden="true"><path d="m6 4.5 4 3.5-4 3.5"/></svg>
+              <span>本地提交与远端交付</span>
+              <span id="git-commit-summary-pill" class="changes-drawer-pill hidden"></span>
+            </button>
+            <button id="git-gen-msg-btn" type="button" class="text-btn" title="根据改动文件自动生成提交说明">生成说明</button>
+          </div>
+          <div id="git-commit-drawer-body" class="changes-drawer-body">
+            <textarea id="git-commit-msg" class="git-commit-msg" rows="2" placeholder="输入提交说明，如：feat: 优化任务面板与提交流程"></textarea>
+            <div class="git-commit-actions">
+              <button id="git-commit-btn" type="button" class="text-btn accent" disabled>本地提交</button>
+              <button id="git-push-btn" type="button" class="text-btn" disabled>推送远端</button>
+            </div>
+            <div id="git-push-confirm-row" class="git-push-confirm-row hidden">
+              <span id="git-push-confirm-label">确认推送至远端？</span>
+              <div class="btn-row">
+                <button id="git-push-confirm-btn" type="button" class="text-btn danger">确认推送</button>
+                <button id="git-push-cancel-btn" type="button" class="text-btn">取消</button>
+              </div>
+            </div>
+          </div>
+          <div id="git-action-status" class="git-action-status hidden"></div>
+        </div>
+
+        <!-- Secondary 2: PR & CI Delivery Card (collapsible; auto-expands on CI fail / review action) -->
+        <div id="git-pr-box" class="git-pr-box changes-drawer is-collapsed hidden" data-drawer="pr">
+          <div class="diff-section-title changes-drawer-head">
+            <button id="git-pr-toggle" type="button" class="changes-drawer-toggle" aria-expanded="false" aria-controls="git-pr-body">
+              <svg class="ico changes-drawer-caret" viewBox="0 0 16 16" aria-hidden="true"><path d="m6 4.5 4 3.5-4 3.5"/></svg>
+              <span>PR 与 CI 交付</span>
+              <span id="git-pr-summary-pill" class="changes-drawer-pill hidden"></span>
+            </button>
+            <button id="git-pr-refresh-btn" type="button" class="text-btn changes-icon-btn" title="刷新 PR 与 CI 检查状态">
+              <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.4-3.5M13 3v2.5h-2.5"/></svg>
+              <span>检查 PR</span>
+            </button>
+          </div>
+          <div id="git-pr-body" class="git-pr-body changes-drawer-body"></div>
+        </div>
+
+        <!-- Secondary 3: Active Run Worktree / Integration Diffs (collapsible; auto-expands on conflict/failure) -->
+        <div id="run-worktrees-box" class="diff-section changes-drawer is-collapsed hidden" data-drawer="run-worktrees">
+          <div class="diff-section-title changes-drawer-head">
+            <button id="run-worktrees-toggle" type="button" class="changes-drawer-toggle" aria-expanded="false" aria-controls="ws-list">
+              <svg class="ico changes-drawer-caret" viewBox="0 0 16 16" aria-hidden="true"><path d="m6 4.5 4 3.5-4 3.5"/></svg>
+              <span>Run 隔离 Worktree 与产物</span>
+              <span id="run-worktrees-summary-pill" class="changes-drawer-pill hidden"></span>
+            </button>
+            <button id="btn-cleanup-worktrees" type="button" class="text-btn hidden" title="清理已完成 Worktree（保留失败/冲突现场）">清理已完成</button>
+          </div>
+          <div id="ws-list" class="stack-list changes-drawer-body"></div>
+        </div>
+
+        <!-- Secondary 4: Project Active Git Worktrees Manager (collapsible; auto-expands on remove confirm) -->
+        <div id="project-worktrees-box" class="diff-section changes-drawer is-collapsed hidden" data-drawer="project-worktrees">
+          <div class="diff-section-title changes-drawer-head">
+            <button id="project-worktrees-toggle" type="button" class="changes-drawer-toggle" aria-expanded="false" aria-controls="project-worktrees-list">
+              <svg class="ico changes-drawer-caret" viewBox="0 0 16 16" aria-hidden="true"><path d="m6 4.5 4 3.5-4 3.5"/></svg>
+              <span>项目活跃 Worktree</span>
+              <span id="project-worktrees-summary-pill" class="changes-drawer-pill hidden"></span>
+            </button>
+            <button id="refresh-worktrees-btn" type="button" class="text-btn changes-icon-btn" title="刷新项目 Git Worktree 列表">
+              <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.4-3.5M13 3v2.5h-2.5"/></svg>
+              <span>刷新</span>
+            </button>
+          </div>
+          <div id="project-worktrees-list" class="stack-list changes-drawer-body"></div>
+        </div>
       </div>
 
       <!-- Tab 1.5: Read-Only Project File Browser -->
-      <div id="ins-files" class="ins-pane changes-pane hidden">
+      <div id="ins-files" class="ins-pane changes-pane hidden" role="tabpanel" aria-label="项目文件">
         <div class="changes-header">
-          <div id="file-tree-breadcrumb" class="file-breadcrumb"></div>
-          <button id="refresh-tree" type="button" class="text-btn" title="刷新目录">↻ 刷新</button>
+          <div id="file-tree-breadcrumb" class="file-breadcrumb" aria-label="当前路径"></div>
+          <button id="refresh-tree" type="button" class="text-btn files-icon-btn" title="刷新目录" aria-label="刷新目录">
+            <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.35-3.42"/><path d="M13 3.5V7H9.5"/></svg>
+            <span class="btn-label">刷新</span>
+          </button>
         </div>
-        <div id="file-tree-list" class="changed-files-list">
+        <div id="file-tree-list" class="changed-files-list" role="list" aria-label="目录内容">
           <div class="diff-empty">加载目录中…</div>
         </div>
         <div id="file-viewer-box" class="diff-viewer-box hidden">
@@ -1707,28 +1741,65 @@
             <strong id="file-viewer-path"></strong>
             <div class="btn-row">
               <button id="file-viewer-quote-btn" type="button" class="text-btn accent hidden" title="将选中行引用插入输入框">引用代码</button>
-              <button id="file-viewer-copy" type="button" class="text-btn">复制</button>
-              <button id="file-viewer-close" type="button" class="text-btn">收起</button>
+              <button id="file-viewer-copy" type="button" class="text-btn files-icon-btn" title="复制文件内容">
+                <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="7" height="8" rx="1.2"/><path d="M3.5 10.5v-6a1.2 1.2 0 0 1 1.2-1.2h5.8"/></svg>
+                <span class="btn-label">复制</span>
+              </button>
+              <button id="file-viewer-close" type="button" class="text-btn files-icon-btn" title="收起文件预览" aria-label="收起文件预览">
+                <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5"/></svg>
+                <span class="btn-label">收起</span>
+              </button>
             </div>
           </div>
+          <div id="file-viewer-notice" class="file-viewer-notice hidden" role="status"></div>
           <pre id="file-viewer-body" class="file-viewer-body"></pre>
         </div>
       </div>
 
       <!-- Tab 1.8: Embedded Project Terminal & Quick Scripts (P0) -->
-      <div id="ins-terminal" class="ins-pane terminal-pane hidden">
+      <div id="ins-terminal" class="ins-pane terminal-pane hidden" role="tabpanel" aria-label="项目终端">
         <div class="term-toolbar">
-          <div id="term-tabs" class="term-tabs" role="tablist" aria-label="终端会话"></div>
+          <div class="term-session-row">
+            <div id="term-tabs" class="term-tabs" role="tablist" aria-label="终端会话"></div>
+            <button id="term-new-btn" type="button" class="text-btn term-new-btn" title="新建终端会话" aria-label="新建终端会话">
+              <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.5v9M3.5 8h9"/></svg>
+              <span class="btn-label">新建</span>
+            </button>
+          </div>
           <div class="btn-row term-actions">
-            <button id="term-new-btn" type="button" class="text-btn" title="新建终端会话">+ 新建</button>
-            <button id="term-clear-btn" type="button" class="text-btn" title="清屏">清屏</button>
-            <button id="term-widen-btn" type="button" class="text-btn" title="加宽或还原检查器面板">加宽</button>
-            <button id="term-send-chat-btn" type="button" class="text-btn accent" title="提取终端尾部输出发送到主对话，交给 Agent 排查">发报错给主 Agent</button>
+            <button id="term-clear-btn" type="button" class="text-btn" title="清屏">
+              <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 12.5h9"/><path d="m5 9.5 4.5-6 3 2.2-4.5 6H5z"/></svg>
+              <span class="btn-label">清屏</span>
+            </button>
+            <button id="term-widen-btn" type="button" class="text-btn" title="加宽或还原检查器面板">
+              <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4 2.5 8 6 12M10 4l3.5 4L10 12"/></svg>
+              <span class="btn-label">加宽</span>
+            </button>
+            <button id="term-send-chat-btn" type="button" class="text-btn accent" title="提取终端尾部输出发送到主对话，交给 Agent 排查">
+              <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 8.2 13.5 3 10.2 13.2 8 9.2z"/></svg>
+              <span class="btn-label">发报错给主 Agent</span>
+            </button>
           </div>
         </div>
         <div id="term-scripts-bar" class="term-scripts-bar hidden" aria-label="项目快捷脚本"></div>
+        <div id="term-prefill-preview" class="term-prefill-preview hidden" role="region" aria-label="待粘贴命令预览">
+          <div class="term-prefill-head">
+            <span id="term-prefill-title" class="term-prefill-title"></span>
+            <div class="btn-row">
+              <button id="term-prefill-copy" type="button" class="text-btn term-prefill-btn" title="复制命令原文">
+                <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="5.5" y="5.5" width="7" height="8" rx="1.2"/><path d="M3.5 10.5v-6a1.2 1.2 0 0 1 1.2-1.2h5.8"/></svg>
+                <span class="btn-label">复制原文</span>
+              </button>
+              <button id="term-prefill-close" type="button" class="text-btn term-prefill-btn" title="关闭命令预览" aria-label="关闭命令预览">
+                <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5"/></svg>
+                <span class="btn-label">关闭</span>
+              </button>
+            </div>
+          </div>
+          <pre id="term-prefill-code" class="term-prefill-code"></pre>
+        </div>
         <div id="term-viewport" class="term-viewport"></div>
-        <div id="term-status-bar" class="term-status-bar">点击「+ 新建」或快捷脚本启动交互终端 (⌘J)</div>
+        <div id="term-status-bar" class="term-status-bar">点击「新建」或快捷脚本启动交互终端 (⌘J)</div>
       </div>
 
       <!-- Tab 2: Quick Team & Model Status -->

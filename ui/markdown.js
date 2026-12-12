@@ -232,9 +232,11 @@
       runBtn.title = '填入项目终端（不会自动回车执行）';
       runBtn.textContent = '填入终端';
       runBtn.onclick = () => {
+        const rawCmd = String(wrap._codeText ?? codeText ?? '');
+        if (!rawCmd.trim()) return;
         wrap.dispatchEvent(new CustomEvent('orca:send-to-terminal', {
           bubbles: true,
-          detail: { command: String(wrap._codeText ?? codeText ?? '').trim() },
+          detail: { command: rawCmd },
         }));
       };
       actions.append(runBtn);
