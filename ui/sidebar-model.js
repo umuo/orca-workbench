@@ -792,6 +792,30 @@
     recent: 2,
   });
 
+  function countAttentionThreads(
+    drafts,
+    {
+      replyingIds = new Set(),
+      activeId = null,
+    } = {},
+  ) {
+    const list = Array.isArray(drafts) ? drafts : [];
+    const seenIds = new Set();
+    let count = 0;
+    for (const draft of list) {
+      if (!draft?.id || seenIds.has(draft.id)) continue;
+      seenIds.add(draft.id);
+      if (activeId !== null && draft.id !== activeId && isBlankUnsentDraft(draft)) {
+        if (!replyingIds || typeof replyingIds.has !== 'function' || !replyingIds.has(draft.id)) {
+          continue;
+        }
+      }
+      const state = deriveThreadState(draft, { replyingIds });
+      if (state.group === 'attention') count += 1;
+    }
+    return count;
+  }
+
   function groupThreadsByProject(
     drafts,
     {
@@ -799,6 +823,7 @@
       projectMeta = {},
       activeProjectRoot = null,
       query = '',
+      attentionOnly = false,
       replyingIds = new Set(),
       activeId = null,
     } = {},
@@ -866,13 +891,20 @@
     };
 
     const normalizedQuery = String(query || '').trim().toLowerCase();
+    const onlyAttention = Boolean(attentionOnly);
     const folders = [];
 
     for (const folder of folderMap.values()) {
       const sortedAll = [...folder.allItems].sort(compareItem);
-      const matchingItems = normalizedQuery
-        ? sortedAll.filter(item => matchesQuery(item.draft, item.state, normalizedQuery))
+      const scopedItems = onlyAttention
+        ? sortedAll.filter(item => item.state.group === 'attention')
         : sortedAll;
+      if (onlyAttention && scopedItems.length === 0) {
+        continue;
+      }
+      const matchingItems = normalizedQuery
+        ? scopedItems.filter(item => matchesQuery(item.draft, item.state, normalizedQuery))
+        : scopedItems;
       const folderMatches = normalizedQuery
         ? (
             folder.name.toLowerCase().includes(normalizedQuery) ||
@@ -886,8 +918,8 @@
       }
 
       const visibleItems = normalizedQuery
-        ? (matchingItems.length > 0 ? matchingItems : sortedAll)
-        : sortedAll;
+        ? (matchingItems.length > 0 ? matchingItems : scopedItems)
+        : scopedItems;
 
       let attentionCount = 0;
       let activeCount = 0;
@@ -1531,6 +1563,7 @@
     deriveProjectFolderName,
     partitionSubtasks,
     groupAndSortThreads,
+    countAttentionThreads,
     groupThreadsByProject,
     getConversationDeleteInfo,
   });

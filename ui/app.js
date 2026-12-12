@@ -12547,6 +12547,7 @@ function persistExpandedThreads() {
 const expandedCompletedThreads = new Set();
 const collapsedProjectsKey = 'orca.collapsedProjects';
 let collapsedProjects = new Set();
+const filteredCollapsedProjects = new Set();
 try {
   const rawCollapsedProj = JSON.parse(localStorage.getItem(collapsedProjectsKey) || '[]');
   if (Array.isArray(rawCollapsedProj)) collapsedProjects = new Set(rawCollapsedProj.filter(x => typeof x === 'string'));
@@ -12566,9 +12567,124 @@ let openMenuAnchorBtn = null;
 let isMovingThreadNode = false;
 let suppressSidebarScrollClose = false;
 let sidebarRenderScheduled = false;
+let sidebarAttentionOnly = false;
+let wasSidebarFiltered = false;
+let lastSidebarFilterSignature = '';
+let savedUnfilteredSidebarScrollTop = 0;
+let searchThreadsComposing = false;
+
+function isSidebarFilterActive() {
+  return Boolean((el('search-threads')?.value || '').trim() || sidebarAttentionOnly);
+}
 let pendingHistorySync = false;
 const pendingRunSyncIds = new Set();
 let runSyncBatchTimer = null;
+
+const SIDEBAR_SVG_NS = 'http://www.w3.org/2000/svg';
+const SIDEBAR_ICON_SHAPES = Object.freeze({
+  more: [
+    { tag: 'circle', attrs: { cx: '3.5', cy: '8', r: '1.15', fill: 'currentColor', stroke: 'none' } },
+    { tag: 'circle', attrs: { cx: '8', cy: '8', r: '1.15', fill: 'currentColor', stroke: 'none' } },
+    { tag: 'circle', attrs: { cx: '12.5', cy: '8', r: '1.15', fill: 'currentColor', stroke: 'none' } },
+  ],
+  chevronRight: [
+    { tag: 'path', attrs: { d: 'm6.2 4.5 3.6 3.5-3.6 3.5' } },
+  ],
+  rename: [
+    { tag: 'path', attrs: { d: 'M11.6 2.4a1.4 1.4 0 0 1 2 2l-7 7-2.6.6.6-2.6z' } },
+  ],
+  plugin: [
+    { tag: 'rect', attrs: { x: '2.5', y: '2.5', width: '4.5', height: '4.5', rx: '1' } },
+    { tag: 'rect', attrs: { x: '9', y: '2.5', width: '4.5', height: '4.5', rx: '1' } },
+    { tag: 'rect', attrs: { x: '2.5', y: '9', width: '4.5', height: '4.5', rx: '1' } },
+    { tag: 'rect', attrs: { x: '9', y: '9', width: '4.5', height: '4.5', rx: '1' } },
+  ],
+  trash: [
+    { tag: 'path', attrs: { d: 'M3.5 4.5h9M6 4.5V3.2a.7.7 0 0 1 .7-.7h2.6a.7.7 0 0 1 .7.7v1.3M5 4.5l.6 8.2a1 1 0 0 0 1 .8h2.8a1 1 0 0 0 1-.8l.6-8.2' } },
+  ],
+  running: [
+    { tag: 'circle', attrs: { cx: '8', cy: '8', r: '5', class: 'cue-track' } },
+    { tag: 'path', attrs: { d: 'M8 3a5 5 0 0 1 4.6 7', class: 'cue-arc' } },
+  ],
+  question: [
+    { tag: 'path', attrs: { d: 'M3 4.1A1.6 1.6 0 0 1 4.6 2.5h6.8A1.6 1.6 0 0 1 13 4.1v5.2a1.6 1.6 0 0 1-1.6 1.6H7L4.2 13.4v-2.5H4a1 1 0 0 1-1-1z' } },
+    { tag: 'path', attrs: { d: 'M6.8 5.5a1.25 1.25 0 1 1 1.55 1.2c-.3.14-.35.34-.35.6' } },
+    { tag: 'circle', attrs: { cx: '8', cy: '8.9', r: '0.55', fill: 'currentColor', stroke: 'none' } },
+  ],
+  approval: [
+    { tag: 'path', attrs: { d: 'M8 2.2 12.8 4v3.8c0 2.9-2 4.8-4.8 6-2.8-1.2-4.8-3.1-4.8-6V4z' } },
+    { tag: 'path', attrs: { d: 'm5.9 8.1 1.4 1.4 2.8-2.9' } },
+  ],
+  failed: [
+    { tag: 'path', attrs: { d: 'M8 2.4 14 13H2z' } },
+    { tag: 'path', attrs: { d: 'M8 6.2v3.1' } },
+    { tag: 'circle', attrs: { cx: '8', cy: '11.1', r: '0.6', fill: 'currentColor', stroke: 'none' } },
+  ],
+  paused: [
+    { tag: 'circle', attrs: { cx: '8', cy: '8', r: '5.5' } },
+    { tag: 'path', attrs: { d: 'M6.4 5.7v4.6M9.6 5.7v4.6' } },
+  ],
+  attention: [
+    { tag: 'circle', attrs: { cx: '8', cy: '8', r: '5.5' } },
+    { tag: 'path', attrs: { d: 'M8 5v3.4' } },
+    { tag: 'circle', attrs: { cx: '8', cy: '10.6', r: '0.6', fill: 'currentColor', stroke: 'none' } },
+  ],
+});
+
+function createSidebarSvg(iconKey, cls = 'ico') {
+  const shapes = SIDEBAR_ICON_SHAPES[iconKey] || [];
+  const svg = document.createElementNS(SIDEBAR_SVG_NS, 'svg');
+  svg.setAttribute('class', cls);
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('aria-hidden', 'true');
+  for (const shape of shapes) {
+    const node = document.createElementNS(SIDEBAR_SVG_NS, shape.tag);
+    for (const [k, v] of Object.entries(shape.attrs || {})) {
+      node.setAttribute(k, v);
+    }
+    svg.append(node);
+  }
+  return svg;
+}
+
+function getThreadCueKind(status) {
+  if (!status) return 'none';
+  const dot = String(status.dot || '');
+  const badge = String(status.badge || '');
+  if (dot.includes('failed') || status.badgeTone === 'danger') return 'failed';
+  if (badge === '待答复' || badge === '待回复') return 'question';
+  if (badge === '待审批' || badge === '待确认' || badge === '待验收' || badge === '待审查') return 'approval';
+  if (badge === '已暂停') return 'paused';
+  if (dot.includes('running')) return 'running';
+  if (dot.includes('waiting') || status.group === 'attention') return 'attention';
+  return 'none';
+}
+
+function getThreadCueLabel(cueKind, status) {
+  if (status?.badge) return status.badge;
+  switch (cueKind) {
+    case 'running': return '进行中';
+    case 'question': return '待答复';
+    case 'approval': return '待审批';
+    case 'failed': return '执行异常';
+    case 'paused': return '已暂停';
+    case 'attention': return '待处理';
+    default: return '';
+  }
+}
+
+function setSidebarCueIcon(container, cueKind) {
+  if (!container) return;
+  const nextKind = cueKind || 'none';
+  if (container.dataset.cueKind === nextKind) return;
+  container.dataset.cueKind = nextKind;
+  if (nextKind === 'none' || !SIDEBAR_ICON_SHAPES[nextKind]) {
+    container.replaceChildren();
+    return;
+  }
+  const svgCls = nextKind === 'running' ? 'ico cue-ico cue-spinner' : 'ico cue-ico';
+  container.replaceChildren(createSidebarSvg(nextKind, svgCls));
+}
 
 function draftDisplayTitle(draft) {
   return window.SuperAgentSidebar
@@ -13198,7 +13314,9 @@ function renderThreadMenu(draft, anchorBtn, { focusFirst = false } = {}) {
   renameItem.className = 'thread-menu-item';
   renameItem.dataset.menuAction = 'rename';
   renameItem.setAttribute('role', 'menuitem');
-  renameItem.textContent = '✎ 重命名对话';
+  const renameLabel = document.createElement('span');
+  renameLabel.textContent = '重命名对话';
+  renameItem.append(createSidebarSvg('rename'), renameLabel);
   renameItem.onclick = e => {
     e.stopPropagation();
     startThreadRename(draft);
@@ -13251,7 +13369,9 @@ function renderThreadMenu(draft, anchorBtn, { focusFirst = false } = {}) {
       pBtn.setAttribute('role', 'menuitem');
       pBtn.dataset.pluginId = cmd.pluginId;
       pBtn.dataset.commandId = cmd.commandId;
-      pBtn.textContent = `⊞ ${cmd.title}`;
+      const pLabel = document.createElement('span');
+      pLabel.textContent = cmd.title;
+      pBtn.append(createSidebarSvg('plugin'), pLabel);
       pBtn.title = `插件「${cmd.pluginName}」：${cmd.description || cmd.title}`;
       pBtn.onclick = e => {
         e.stopPropagation();
@@ -13275,7 +13395,9 @@ function renderThreadMenu(draft, anchorBtn, { focusFirst = false } = {}) {
   delItem.className = 'thread-menu-item danger';
   delItem.dataset.menuAction = 'delete';
   delItem.setAttribute('role', 'menuitem');
-  delItem.textContent = '× 删除对话';
+  const delLabel = document.createElement('span');
+  delLabel.textContent = '删除对话';
+  delItem.append(createSidebarSvg('trash'), delLabel);
   delItem.onclick = e => {
     e.stopPropagation();
     void deleteConversationFromSidebar(draft, anchorBtn);
@@ -13402,8 +13524,11 @@ async function startNewThreadInProject(projectRoot) {
     ? projectRoot.trim()
     : (projectInfo?.rootPath || null);
   if (targetRoot) {
-    collapsedProjects.delete(targetRoot);
-    persistCollapsedProjects();
+    filteredCollapsedProjects.delete(targetRoot);
+    if (!isSidebarFilterActive()) {
+      collapsedProjects.delete(targetRoot);
+      persistCollapsedProjects();
+    }
   }
   if (targetRoot && targetRoot !== projectInfo?.rootPath) {
     try {
@@ -13526,6 +13651,10 @@ el('project-edit-form')?.addEventListener('submit', async e => {
         collapsedProjects.add(res.projectRoot);
         persistCollapsedProjects();
       }
+      if (filteredCollapsedProjects.has(oldPath)) {
+        filteredCollapsedProjects.delete(oldPath);
+        filteredCollapsedProjects.add(res.projectRoot);
+      }
       persistDrafts();
     }
     closeEditProjectModal({ restoreFocus: false });
@@ -13591,6 +13720,7 @@ async function confirmRemoveProject(projectGroup, { moveToTrash = false } = {}) 
           }
         }
         collapsedProjects.delete(projectGroup.projectRoot);
+        filteredCollapsedProjects.delete(projectGroup.projectRoot);
         persistCollapsedProjects();
 
         appSettings = {
@@ -13744,7 +13874,22 @@ function openProjectActionMenu(projectGroup, anchorBtn) {
   const top = rect.bottom + menuH + 8 <= window.innerHeight ? rect.bottom + 4 : Math.max(8, rect.top - menuH - 4);
   menu.style.left = `${left}px`;
   menu.style.top = `${top}px`;
-  menu.querySelector('.thread-menu-item')?.focus({ preventScroll: true });
+  const focusableProjectItems = [...menu.querySelectorAll('.thread-menu-item')];
+  menu.onkeydown = e => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeProjectActionMenu({ restoreFocus: true });
+    } else if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && focusableProjectItems.length > 0) {
+      e.preventDefault();
+      const idx = focusableProjectItems.indexOf(document.activeElement);
+      const nextIdx = e.key === 'ArrowDown'
+        ? (idx + 1) % focusableProjectItems.length
+        : (idx - 1 + focusableProjectItems.length) % focusableProjectItems.length;
+      focusableProjectItems[nextIdx].focus({ preventScroll: true });
+    }
+  };
+  focusableProjectItems[0]?.focus({ preventScroll: true });
 }
 
 document.addEventListener('pointerdown', e => {
@@ -13818,6 +13963,12 @@ function createSidebarProjectFolder(folderDef) {
   toggleBtn.append(chev, iconWrap, nameEl, dotEl, countEl);
   toggleBtn.onclick = () => {
     const f = section._folderRef || folderDef;
+    if (isSidebarFilterActive()) {
+      if (filteredCollapsedProjects.has(f.projectRoot)) filteredCollapsedProjects.delete(f.projectRoot);
+      else filteredCollapsedProjects.add(f.projectRoot);
+      renderSidebarThreads();
+      return;
+    }
     if (collapsedProjects.has(f.projectRoot)) collapsedProjects.delete(f.projectRoot);
     else collapsedProjects.add(f.projectRoot);
     persistCollapsedProjects();
@@ -13852,7 +14003,7 @@ function createSidebarProjectFolder(folderDef) {
   menuBtn.setAttribute('aria-label', '项目操作菜单');
   menuBtn.setAttribute('aria-haspopup', 'menu');
   menuBtn.setAttribute('aria-expanded', 'false');
-  menuBtn.textContent = '⋯';
+  menuBtn.append(createSidebarSvg('more'));
   menuBtn.onclick = e => {
     e.stopPropagation();
     const f = section._folderRef || folderDef;
@@ -14013,7 +14164,7 @@ function createSidebarThreadEntry(threadId) {
   const caret = document.createElement('span');
   caret.className = 'thread-expand-caret';
   caret.setAttribute('aria-hidden', 'true');
-  caret.textContent = '▸';
+  caret.append(createSidebarSvg('chevronRight'));
   expandBtn.append(caret);
   expandBtn.onclick = e => {
     e.stopPropagation();
@@ -14064,11 +14215,18 @@ function createSidebarThreadEntry(threadId) {
   menuBtn.setAttribute('aria-label', '对话操作菜单');
   menuBtn.setAttribute('aria-haspopup', 'menu');
   menuBtn.setAttribute('aria-expanded', 'false');
-  menuBtn.textContent = '⋯';
+  menuBtn.append(createSidebarSvg('more'));
   menuBtn.onclick = e => {
     e.stopPropagation();
     const d = entry._draftRef;
     if (d) openThreadMenu(d, menuBtn);
+  };
+
+  row.oncontextmenu = e => {
+    const d = entry._draftRef;
+    if (!d || editingThreadId === d.id) return;
+    e.preventDefault();
+    openThreadMenu(d, menuBtn);
   };
 
   const renameForm = document.createElement('form');
@@ -14079,6 +14237,13 @@ function createSidebarThreadEntry(threadId) {
   renameInput.maxLength = 120;
   renameInput.setAttribute('aria-label', '输入新的对话标题');
   renameForm.append(renameInput);
+
+  let renameComposing = false;
+  renameInput.addEventListener('compositionstart', () => { renameComposing = true; });
+  renameInput.addEventListener('compositionend', () => {
+    renameComposing = false;
+    renameDraftValue = renameInput.value;
+  });
 
   const commitRename = async ({ refocusItem = false } = {}) => {
     const d = entry._draftRef;
@@ -14101,13 +14266,20 @@ function createSidebarThreadEntry(threadId) {
 
   renameForm.onsubmit = e => {
     e.preventDefault();
+    if (renameComposing) return;
     void commitRename({ refocusItem: true });
   };
   renameInput.oninput = () => {
     renameDraftValue = renameInput.value;
   };
   renameInput.onkeydown = e => {
+    const isIme = renameComposing || e.isComposing || e.keyCode === 229;
+    if (e.key === 'Enter' && isIme) {
+      e.preventDefault();
+      return;
+    }
     if (e.key === 'Escape') {
+      if (isIme) return;
       e.preventDefault();
       editingThreadId = null;
       renameDraftValue = '';
@@ -14138,7 +14310,7 @@ function createSidebarThreadEntry(threadId) {
   const doneCaret = document.createElement('span');
   doneCaret.className = 'subthread-done-caret';
   doneCaret.setAttribute('aria-hidden', 'true');
-  doneCaret.textContent = '▸';
+  doneCaret.append(createSidebarSvg('chevronRight'));
   const doneToggleLabel = document.createElement('span');
   doneToggleLabel.className = 'subthread-done-label';
   doneToggle.append(doneCaret, doneToggleLabel);
@@ -14217,14 +14389,22 @@ function updateSidebarThreadEntry(draft, status) {
 
     const hasTasks = status.hasTasks;
     const isExpanded = hasTasks && expandedThreads.has(draft.id);
+    const cueKind = getThreadCueKind(status);
+    const cueLabel = getThreadCueLabel(cueKind, status);
+    entry._row.classList.toggle('has-tasks', Boolean(hasTasks));
+    entry._row.dataset.cue = cueKind;
     entry._expandBtn.classList.toggle('hidden', !hasTasks);
     entry._expandSpacer.classList.toggle('hidden', hasTasks);
     entry._expandBtn.setAttribute('aria-expanded', String(isExpanded));
 
-    if (status.dot) {
-      setNodeClassIfChanged(entry._dot, `thread-dot ${status.dot}`);
+    if (cueKind !== 'none') {
+      const dotClasses = status.dot ? `thread-dot ${status.dot}` : 'thread-dot waiting';
+      setNodeClassIfChanged(entry._dot, dotClasses);
+      setSidebarCueIcon(entry._dot, cueKind);
+      entry._dot.setAttribute('aria-hidden', 'true');
     } else {
       setNodeClassIfChanged(entry._dot, 'thread-dot hidden');
+      setSidebarCueIcon(entry._dot, 'none');
     }
     setNodeTextIfChanged(entry._title, status.title);
     if (status.badge) {
@@ -14236,7 +14416,18 @@ function updateSidebarThreadEntry(draft, status) {
     if (entry._projTag) {
       setNodeClassIfChanged(entry._projTag, 'thread-proj-tag hidden');
     }
-    entry._itemBtn.title = draft.projectRoot ? `${status.title}\n目录：${draft.projectRoot}` : status.title;
+    const titleLines = [status.title];
+    if (status.group !== 'recent' && status.subtitle) {
+      titleLines.push(status.subtitle);
+    }
+    if (draft.projectRoot) {
+      titleLines.push(`目录：${draft.projectRoot}`);
+    }
+    entry._itemBtn.title = titleLines.join('\n');
+    const ariaParts = [status.title];
+    if (cueLabel) ariaParts.push(cueLabel);
+    if (status.group !== 'recent' && status.subtitle) ariaParts.push(status.subtitle);
+    entry._itemBtn.setAttribute('aria-label', ariaParts.join(' · '));
     setNodeTextIfChanged(entry._sub, status.subtitle);
   }
 
@@ -14291,6 +14482,47 @@ function updateSidebarThreadEntry(draft, status) {
   return entry;
 }
 
+function updateSidebarAttentionFilterButton(attentionTotal, { visibleCount = attentionTotal, hasQuery = false } = {}) {
+  const btn = el('toggle-attention-filter-btn');
+  const countEl = el('attention-filter-count');
+  if (!btn) return;
+  const count = Math.max(0, Number(attentionTotal || 0));
+  const matched = Math.max(0, Number(visibleCount || 0));
+  btn.setAttribute('aria-pressed', String(sidebarAttentionOnly));
+  btn.classList.toggle('active', sidebarAttentionOnly);
+  btn.classList.toggle('has-attention', count > 0);
+  btn.title = sidebarAttentionOnly
+    ? (hasQuery
+        ? `当前匹配 ${matched}/${count} 条待处理会话，点击恢复全部`
+        : `当前仅显示待处理会话（共 ${matched} 条），点击恢复全部`)
+    : (count > 0 ? `仅查看待处理会话（${count} 条）` : '仅查看待处理会话（当前暂无）');
+  if (countEl) {
+    const label = sidebarAttentionOnly && hasQuery
+      ? `${matched}/${count}`
+      : String(sidebarAttentionOnly ? matched : count);
+    setNodeTextIfChanged(countEl, label);
+  }
+}
+
+function clearSidebarFilters({ restoreFocus = false } = {}) {
+  const input = el('search-threads');
+  const filterRow = el('sidebar-filter-row');
+  const filterToggleBtn = el('toggle-thread-filter-btn');
+  sidebarAttentionOnly = false;
+  filteredCollapsedProjects.clear();
+  if (input && input.value) {
+    input.value = '';
+  }
+  filterRow?.classList.add('hidden');
+  filterToggleBtn?.setAttribute('aria-expanded', 'false');
+  filterToggleBtn?.classList.remove('active');
+  renderSidebarThreads();
+  if (restoreFocus) {
+    const target = el('toggle-attention-filter-btn') || el('threads');
+    target?.focus?.({ preventScroll: true });
+  }
+}
+
 function renderSidebarThreads() {
   const nav = el('threads');
   if (!nav || !window.SuperAgentSidebar) return;
@@ -14305,12 +14537,36 @@ function renderSidebarThreads() {
   }
 
   const query = (el('search-threads').value || '').trim();
+  const isFiltered = Boolean(query || sidebarAttentionOnly);
+  const filterSignature = isFiltered ? `${sidebarAttentionOnly ? '1' : '0'}|${query}` : '';
+  const enteringFilter = !wasSidebarFiltered && isFiltered;
+  const leavingFilter = wasSidebarFiltered && !isFiltered;
+  if (enteringFilter) {
+    savedUnfilteredSidebarScrollTop = prevScrollTop;
+  }
+  if (!isFiltered) {
+    filteredCollapsedProjects.clear();
+    lastSidebarFilterSignature = '';
+  } else if (filterSignature !== lastSidebarFilterSignature) {
+    filteredCollapsedProjects.clear();
+    lastSidebarFilterSignature = filterSignature;
+  }
+  wasSidebarFiltered = isFiltered;
+
+  const attentionTotal = typeof window.SuperAgentSidebar.countAttentionThreads === 'function'
+    ? window.SuperAgentSidebar.countAttentionThreads(drafts, {
+      replyingIds: replyingConversations,
+      activeId: active,
+    })
+    : 0;
+
   const projectList = collectSidebarProjectList();
   const folders = window.SuperAgentSidebar.groupThreadsByProject(drafts, {
     projects: projectList,
     projectMeta: appSettings.projectMeta || {},
     activeProjectRoot: projectInfo?.rootPath || null,
     query,
+    attentionOnly: sidebarAttentionOnly,
     replyingIds: replyingConversations,
     activeId: active,
   });
@@ -14330,20 +14586,29 @@ function renderSidebarThreads() {
       }
       section._folderRef = folder;
 
-      const isCollapsed = !query && collapsedProjects.has(folder.projectRoot);
+      const isCollapsed = isFiltered
+        ? filteredCollapsedProjects.has(folder.projectRoot)
+        : collapsedProjects.has(folder.projectRoot);
       section._row.classList.toggle('is-active-project', folder.isActiveProject);
+      section._row.classList.toggle('has-attention', folder.attentionCount > 0);
       section._toggleBtn.setAttribute('aria-expanded', String(!isCollapsed));
-      section._toggleBtn.title = folder.projectRoot;
+      section._toggleBtn.title = `${folder.name}\n${folder.projectRoot}`;
       setNodeTextIfChanged(section._nameEl, folder.name);
 
       if (isCollapsed && folder.dot) {
+        const firstAttn = folder.items.find(it => it.state.group === 'attention');
+        const folderCueKind = folder.dot === 'failed'
+          ? 'failed'
+          : (firstAttn ? getThreadCueKind(firstAttn.state) : (folder.dot.includes('running') ? 'running' : 'attention'));
         setNodeClassIfChanged(section._dotEl, `project-folder-dot ${folder.dot}`);
+        setSidebarCueIcon(section._dotEl, folderCueKind);
       } else {
         setNodeClassIfChanged(section._dotEl, 'project-folder-dot hidden');
+        setSidebarCueIcon(section._dotEl, 'none');
       }
 
+      setNodeTextIfChanged(section._countEl, String(folder.totalCount));
       if (isCollapsed && folder.totalCount > 0) {
-        setNodeTextIfChanged(section._countEl, String(folder.totalCount));
         setNodeClassIfChanged(section._countEl, 'project-folder-count');
       } else {
         setNodeClassIfChanged(section._countEl, 'project-folder-count hidden');
@@ -14367,7 +14632,7 @@ function renderSidebarThreads() {
         section._emptyRow.classList.add('hidden');
       } else {
         folderList.classList.toggle('hidden', desiredEntries.length === 0);
-        section._emptyRow.classList.toggle('hidden', desiredEntries.length > 0 || Boolean(query));
+        section._emptyRow.classList.toggle('hidden', desiredEntries.length > 0 || isFiltered);
 
         const desiredEntrySet = new Set(desiredEntries);
         for (const child of [...folderList.children]) {
@@ -14390,7 +14655,19 @@ function renderSidebarThreads() {
       desiredFolders.push(section);
     }
 
-    if (el('thread-count')) el('thread-count').textContent = String(visibleThreadIds.size);
+    const visibleCount = visibleThreadIds.size;
+    updateSidebarAttentionFilterButton(attentionTotal, {
+      visibleCount,
+      hasQuery: Boolean(query),
+    });
+    const threadCountEl = el('thread-count');
+    if (threadCountEl) {
+      setNodeTextIfChanged(threadCountEl, String(visibleCount));
+      threadCountEl.classList.toggle('hidden', sidebarAttentionOnly);
+      threadCountEl.title = query
+        ? `当前搜索匹配 ${visibleCount} 条会话`
+        : `当前共 ${visibleCount} 条会话`;
+    }
 
     for (const [pid, section] of sidebarProjectNodes.entries()) {
       if (!activeFolderIds.has(pid)) {
@@ -14412,7 +14689,24 @@ function renderSidebarThreads() {
       }
     }
 
-    if (desiredFolders.length === 0 && !query) {
+    if (desiredFolders.length === 0 && isFiltered) {
+      const emptyBox = document.createElement('div');
+      emptyBox.className = 'sidebar-empty-projects sidebar-empty-filter';
+      emptyBox.setAttribute('role', 'status');
+      const emptyLabel = document.createElement('span');
+      emptyLabel.className = 'sidebar-empty-filter-text';
+      emptyLabel.textContent = sidebarAttentionOnly && query
+        ? '没有匹配的待处理会话'
+        : (sidebarAttentionOnly ? '当前没有待处理会话' : '没有匹配的项目或会话');
+      const clearBtn = document.createElement('button');
+      clearBtn.id = 'clear-sidebar-filter-btn';
+      clearBtn.type = 'button';
+      clearBtn.className = 'btn-secondary small sidebar-clear-filter-btn';
+      clearBtn.textContent = '清除筛选';
+      clearBtn.onclick = () => clearSidebarFilters({ restoreFocus: true });
+      emptyBox.append(emptyLabel, clearBtn);
+      nav.replaceChildren(emptyBox);
+    } else if (desiredFolders.length === 0 && !isFiltered) {
       const emptyBox = document.createElement('div');
       emptyBox.className = 'sidebar-empty-projects';
       const emptyLabel = document.createElement('span');
@@ -14439,9 +14733,12 @@ function renderSidebarThreads() {
     isMovingThreadNode = false;
   }
 
-  if (Math.abs(nav.scrollTop - prevScrollTop) > 1) {
+  const targetScrollTop = enteringFilter
+    ? 0
+    : (leavingFilter ? savedUnfilteredSidebarScrollTop : prevScrollTop);
+  if (Math.abs(nav.scrollTop - targetScrollTop) > 1) {
     suppressSidebarScrollClose = true;
-    nav.scrollTop = prevScrollTop;
+    nav.scrollTop = targetScrollTop;
     setTimeout(() => { suppressSidebarScrollClose = false; }, 50);
   }
   lastSidebarRenderedDraftIds = drafts.map(d => d.id);
@@ -14461,6 +14758,7 @@ function tryFastSwitchSidebarActive(prevActiveId, nextActiveId, prevDraft, nextD
   if (prevActiveId && !prevDraft) return false;
   if (editingThreadId || hasTargetTask) return false;
   if ((el('search-threads')?.value || '').trim()) return false;
+  if (sidebarAttentionOnly) return false;
   if (drafts.length !== lastSidebarRenderedDraftIds.length) return false;
   for (let i = 0; i < drafts.length; i++) {
     if (drafts[i].id !== lastSidebarRenderedDraftIds[i]) return false;
@@ -14498,7 +14796,73 @@ function displayDrafts(opts = {}) {
   }
 }
 
-el('search-threads').oninput = () => displayDrafts({ skipAnimation: true });
+el('search-threads').addEventListener('compositionstart', () => {
+  searchThreadsComposing = true;
+});
+el('search-threads').addEventListener('compositionend', () => {
+  searchThreadsComposing = false;
+  renderSidebarThreads();
+});
+el('search-threads').addEventListener('keydown', e => {
+  if (e.key === 'Escape' && (searchThreadsComposing || e.isComposing || e.keyCode === 229)) {
+    e.stopImmediatePropagation();
+  }
+}, true);
+el('search-threads').oninput = () => {
+  if (searchThreadsComposing) return;
+  renderSidebarThreads();
+};
+el('toggle-attention-filter-btn')?.addEventListener('click', () => {
+  sidebarAttentionOnly = !sidebarAttentionOnly;
+  renderSidebarThreads();
+});
+el('threads')?.addEventListener('keydown', e => {
+  const target = e.target;
+  if (!target || target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') return;
+  const nav = el('threads');
+  if (!nav) return;
+
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Home' || e.key === 'End') {
+    const items = [...nav.querySelectorAll('.project-folder-toggle, .thread-item, .subthread-item, .subthread-done-toggle')]
+      .filter(node => !node.closest('.hidden') && node.offsetParent !== null);
+    if (items.length === 0) return;
+    const current = target.closest('.project-folder-toggle, .thread-item, .subthread-item, .subthread-done-toggle');
+    const idx = current ? items.indexOf(current) : -1;
+    let nextIdx = idx;
+    if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = items.length - 1;
+    else if (e.key === 'ArrowDown') nextIdx = idx < 0 ? 0 : Math.min(items.length - 1, idx + 1);
+    else if (e.key === 'ArrowUp') nextIdx = idx < 0 ? items.length - 1 : Math.max(0, idx - 1);
+    if (nextIdx >= 0 && items[nextIdx]) {
+      e.preventDefault();
+      items[nextIdx].focus({ preventScroll: false });
+    }
+    return;
+  }
+
+  if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+    const folderBtn = target.closest('.project-folder-toggle');
+    if (folderBtn) {
+      const expanded = folderBtn.getAttribute('aria-expanded') === 'true';
+      if ((e.key === 'ArrowRight' && !expanded) || (e.key === 'ArrowLeft' && expanded)) {
+        e.preventDefault();
+        folderBtn.click();
+      }
+      return;
+    }
+    const threadBtn = target.closest('.thread-item');
+    if (threadBtn) {
+      const expandBtn = threadBtn.closest('.thread-row')?.querySelector('.thread-expand-btn:not(.hidden)');
+      if (expandBtn) {
+        const expanded = expandBtn.getAttribute('aria-expanded') === 'true';
+        if ((e.key === 'ArrowRight' && !expanded) || (e.key === 'ArrowLeft' && expanded)) {
+          e.preventDefault();
+          expandBtn.click();
+        }
+      }
+    }
+  }
+});
 
 function openDraft(draft, opts = {}) {
   flushPersistDrafts();
