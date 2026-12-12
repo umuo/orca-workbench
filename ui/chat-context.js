@@ -165,15 +165,37 @@
     }
 
     function wireEvents() {
+      const isMacPlatform = /mac|iphone|ipad|ipod/i.test(
+        String(root.navigator?.platform || root.navigator?.userAgent || ''),
+      );
+      const isPrimaryMod = e => (isMacPlatform
+        ? Boolean(e.metaKey && !e.ctrlKey && !e.altKey)
+        : Boolean(e.ctrlKey && !e.metaKey && !e.altKey));
+      const hasBlockingModalOpen = () => [
+        'confirm-dialog-backdrop',
+        'shortcuts-modal-backdrop',
+        'plugin-result-backdrop',
+        'project-edit-backdrop',
+        'project-modal-backdrop',
+        'cmd-palette-backdrop',
+        'templates-modal-backdrop',
+      ].some(id => {
+        const node = el(id);
+        return Boolean(node && !node.classList.contains('hidden'));
+      });
+
       el('thread-find-input')?.addEventListener('input', () => runFind());
       el('thread-find-input')?.addEventListener('keydown', e => {
+        if (e.isComposing || e.keyCode === 229) return;
         if (e.key === 'Enter') {
           e.preventDefault();
           stepFind(e.shiftKey ? -1 : 1);
         } else if (e.key === 'Escape') {
           e.preventDefault();
           e.stopPropagation();
+          e.stopImmediatePropagation();
           closeFindBar({ clear: true });
+          try { el('draft')?.focus({ preventScroll: true }); } catch {}
         }
       });
       el('thread-find-prev')?.addEventListener('click', () => stepFind(-1));
@@ -182,17 +204,29 @@
       el('composer-context-pill')?.addEventListener('click', () => onRequestCompact?.());
 
       document.addEventListener('keydown', e => {
-        if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
+        if (e.isComposing || e.keyCode === 229) return;
+        if (hasBlockingModalOpen()) return;
+        const inTerminal = Boolean(document.activeElement?.closest?.('#ins-terminal, .xterm') || e.target?.closest?.('#ins-terminal, .xterm'));
+        if (isPrimaryMod(e) && !e.shiftKey && e.key.toLowerCase() === 'f') {
+          if (e.repeat || inTerminal) return;
           if (getCurrentView?.() !== 'workspace') return;
           e.preventDefault();
+          e.stopPropagation();
           openFindBar();
           return;
         }
         if (e.key === 'Escape') {
+          if (inTerminal) return;
           const bar = el('thread-find-bar');
           if (bar && !bar.classList.contains('hidden')) {
+            const wasInBar = bar.contains(document.activeElement);
             e.preventDefault();
+            e.stopPropagation();
+            e.stopImmediatePropagation();
             closeFindBar({ clear: true });
+            if (wasInBar) {
+              try { el('draft')?.focus({ preventScroll: true }); } catch {}
+            }
           }
         }
       });

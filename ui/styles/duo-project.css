@@ -152,6 +152,25 @@
   color: var(--text-primary);
   box-shadow: var(--shadow-sm);
 }
+#project-modal:focus,
+#project-edit-modal:focus {
+  outline: none;
+}
+#project-modal:focus-visible,
+#project-edit-modal:focus-visible,
+#project-modal button:focus-visible,
+#project-modal input:focus-visible,
+#project-edit-modal button:focus-visible,
+#project-edit-modal input:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+@media (prefers-reduced-motion: reduce) {
+  #project-modal .proj-tab,
+  #project-edit-modal * {
+    transition: none;
+  }
+}
 
 .proj-pane {
   display: flex;

@@ -299,6 +299,20 @@
           term.loadAddon(fitAddon);
         }
         term.open(container);
+        if (typeof term.attachCustomKeyEventHandler === 'function') {
+          const isMac = /mac|iphone|ipad|ipod/i.test(String(root.navigator?.platform || root.navigator?.userAgent || ''));
+          term.attachCustomKeyEventHandler(ev => {
+            if (ev.isComposing || ev.keyCode === 229) return true;
+            // On macOS, let Cmd+app shortcuts bubble to Orca while keeping all Ctrl+*, Esc, and Shift+Tab inside the shell
+            if (isMac && ev.metaKey && !ev.ctrlKey && !ev.altKey && !ev.shiftKey) {
+              const k = String(ev.key || '').toLowerCase();
+              if (k === 'k' || k === 'j' || k === 'b' || k === 'i' || k === 'n' || k === 'o' || k === ',' || k === '/') {
+                return false;
+              }
+            }
+            return true;
+          });
+        }
         if (initialScrollback) term.write(initialScrollback);
         term.onData(data => {
           if (meta.status === 'running') {

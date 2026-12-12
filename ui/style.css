@@ -6172,6 +6172,31 @@ tr.diff-row.is-delete .diff-sign { color: var(--diff-del-fg); }
   background: rgba(0, 0, 0, 0.42);
   backdrop-filter: blur(2px);
 }
+#confirm-dialog-backdrop {
+  z-index: 950;
+}
+#confirm-dialog:focus,
+#plugin-result-dialog:focus {
+  outline: none;
+}
+#confirm-dialog:focus-visible,
+#plugin-result-dialog:focus-visible,
+#confirm-dialog button:focus-visible,
+#confirm-dialog input[type="checkbox"]:focus-visible,
+#plugin-result-dialog button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  #confirm-dialog-backdrop,
+  #plugin-result-backdrop,
+  #project-modal-backdrop,
+  #project-edit-backdrop {
+    backdrop-filter: none;
+    transition: none;
+    animation: none;
+  }
+}
 .confirm-dialog {
   width: min(420px, 100%);
   background: var(--bg-card);

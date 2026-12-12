@@ -1972,7 +1972,7 @@
   <div id="project-action-menu" class="thread-menu-popover hidden" role="menu" aria-label="项目操作"></div>
 
   <div id="confirm-dialog-backdrop" class="confirm-dialog-backdrop hidden" aria-hidden="true">
-    <div id="confirm-dialog" class="confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirm-dialog-title" aria-describedby="confirm-dialog-desc">
+    <div id="confirm-dialog" class="confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="confirm-dialog-title" aria-describedby="confirm-dialog-desc" tabindex="-1">
       <h2 id="confirm-dialog-title" class="confirm-dialog-title">确认删除对话</h2>
       <p id="confirm-dialog-desc" class="confirm-dialog-desc"></p>
       <div id="confirm-dialog-warning" class="confirm-dialog-warning hidden" role="note"></div>
@@ -1988,13 +1988,15 @@
   </div>
 
   <div id="plugin-result-backdrop" class="confirm-dialog-backdrop hidden" aria-hidden="true">
-    <div id="plugin-result-dialog" class="plugin-result-dialog" role="dialog" aria-modal="true" aria-labelledby="plugin-result-title">
+    <div id="plugin-result-dialog" class="plugin-result-dialog" role="dialog" aria-modal="true" aria-labelledby="plugin-result-title" tabindex="-1">
       <div class="plugin-result-head">
         <div class="plugin-result-titles">
           <h2 id="plugin-result-title" class="confirm-dialog-title">插件执行结果</h2>
           <div id="plugin-result-meta" class="muted"></div>
         </div>
-        <button id="plugin-result-close-top" type="button" class="icon-btn" title="关闭" aria-label="关闭插件结果弹窗">×</button>
+        <button id="plugin-result-close-top" type="button" class="icon-btn" title="关闭 (Esc)" aria-label="关闭插件结果弹窗">
+          <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5"/></svg>
+        </button>
       </div>
       <div id="plugin-result-body" class="plugin-result-body markdown-body"></div>
       <div class="confirm-dialog-actions">
@@ -2006,13 +2008,15 @@
   </div>
 
   <div id="project-modal-backdrop" class="confirm-dialog-backdrop hidden" aria-hidden="true">
-    <div id="project-modal" class="project-modal" role="dialog" aria-modal="true" aria-labelledby="project-modal-title">
+    <div id="project-modal" class="project-modal" role="dialog" aria-modal="true" aria-labelledby="project-modal-title" tabindex="-1">
       <div class="project-modal-head">
         <div class="project-modal-titles">
           <h2 id="project-modal-title" class="confirm-dialog-title">工作空间与项目</h2>
           <p class="project-modal-sub">为当前对话绑定本地目录、创建新项目，或拉取远程 Git 仓库</p>
         </div>
-        <button id="project-modal-close" type="button" class="icon-btn" title="关闭" aria-label="关闭项目弹窗">×</button>
+        <button id="project-modal-close" type="button" class="icon-btn" title="关闭 (Esc)" aria-label="关闭项目弹窗">
+          <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5"/></svg>
+        </button>
       </div>
 
       <div class="project-modal-tabs" role="tablist" aria-label="项目操作方式">
@@ -2127,13 +2131,15 @@
   </div>
 
   <div id="project-edit-backdrop" class="confirm-dialog-backdrop hidden" aria-hidden="true">
-    <div id="project-edit-modal" class="project-modal" role="dialog" aria-modal="true" aria-labelledby="project-edit-title">
+    <div id="project-edit-modal" class="project-modal" role="dialog" aria-modal="true" aria-labelledby="project-edit-title" tabindex="-1">
       <div class="project-modal-head">
         <div class="project-modal-titles">
           <h2 id="project-edit-title" class="confirm-dialog-title">编辑项目</h2>
           <p class="project-modal-sub">修改项目显示名称、重新绑定本地目录，或移除 / 删除项目</p>
         </div>
-        <button id="project-edit-close" type="button" class="icon-btn" title="关闭" aria-label="关闭编辑项目弹窗">×</button>
+        <button id="project-edit-close" type="button" class="icon-btn" title="关闭 (Esc)" aria-label="关闭编辑项目弹窗">
+          <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5"/></svg>
+        </button>
       </div>
 
       <form id="project-edit-form" class="proj-pane">
@@ -2177,22 +2183,33 @@
     <div id="cmd-palette-dialog" class="cmd-palette-dialog" role="dialog" aria-modal="true" aria-label="命令面板与全局搜索">
       <div class="cmd-palette-head">
         <svg class="ico cmd-search-ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5"/><path d="m10.4 10.4 3.2 3.2"/></svg>
-        <input id="cmd-palette-input" class="cmd-palette-input" type="search" autocomplete="off" placeholder="搜索会话、消息、子任务、产物、项目文件，或输入快捷命令…">
+        <input id="cmd-palette-input" class="cmd-palette-input" type="search" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="cmd-palette-list" aria-label="搜索命令、会话、消息、任务、产物与项目文件" placeholder="搜索会话、消息、子任务、产物、项目文件，或输入快捷命令…">
+        <button id="cmd-palette-clear" type="button" class="cmd-clear-btn hidden" title="清空搜索内容" aria-label="清空搜索内容">
+          <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5"/></svg>
+        </button>
         <kbd class="keycap">Esc</kbd>
       </div>
       <div id="cmd-palette-tabs" class="cmd-palette-tabs" role="tablist" aria-label="搜索分类">
-        <button type="button" class="cmd-tab-btn active" data-cat="all" aria-pressed="true">全部</button>
-        <button type="button" class="cmd-tab-btn" data-cat="commands" aria-pressed="false">快捷命令</button>
-        <button type="button" class="cmd-tab-btn" data-cat="messages" aria-pressed="false">对话与消息</button>
-        <button type="button" class="cmd-tab-btn" data-cat="tasks" aria-pressed="false">任务与产物</button>
-        <button type="button" class="cmd-tab-btn" data-cat="files" aria-pressed="false">项目文件</button>
-        <button type="button" class="cmd-tab-btn" data-cat="projects" aria-pressed="false">工作区</button>
+        <button type="button" class="cmd-tab-btn active" role="tab" data-cat="all" aria-selected="true" tabindex="0">全部</button>
+        <button type="button" class="cmd-tab-btn" role="tab" data-cat="commands" aria-selected="false" tabindex="-1">快捷命令</button>
+        <button type="button" class="cmd-tab-btn" role="tab" data-cat="messages" aria-selected="false" tabindex="-1">对话与消息</button>
+        <button type="button" class="cmd-tab-btn" role="tab" data-cat="tasks" aria-selected="false" tabindex="-1">任务与产物</button>
+        <button type="button" class="cmd-tab-btn" role="tab" data-cat="files" aria-selected="false" tabindex="-1">项目文件</button>
+        <button type="button" class="cmd-tab-btn" role="tab" data-cat="projects" aria-selected="false" tabindex="-1">工作区</button>
       </div>
-      <div id="cmd-palette-list" class="cmd-palette-list" role="listbox"></div>
+      <div id="cmd-palette-status" class="cmd-palette-status hidden" role="status" aria-live="polite">
+        <span id="cmd-palette-status-text" class="cmd-status-text"></span>
+        <button type="button" id="cmd-palette-retry" class="cmd-status-action hidden">重试</button>
+      </div>
+      <div id="cmd-palette-list" class="cmd-palette-list" role="listbox" aria-label="搜索结果"></div>
       <div class="cmd-palette-foot">
-        <span>↑↓ 选择</span>
-        <span>↵ 打开 / 执行</span>
-        <span>Esc 关闭</span>
+        <div class="cmd-foot-hints">
+          <span>↑↓ / ^N^P 选择</span>
+          <span>Tab 分类</span>
+          <span>↵ 打开 / 执行</span>
+          <span>Esc 关闭</span>
+        </div>
+        <span id="cmd-palette-scope" class="cmd-palette-scope"></span>
       </div>
     </div>
   </div>
@@ -2271,24 +2288,57 @@
   </div>
 
   <!-- Keyboard Shortcuts Quick Reference Modal (⌘/) -->
-  <div id="shortcuts-modal-backdrop" class="cmd-palette-backdrop hidden" role="dialog" aria-modal="true" aria-label="快捷键速查表">
-    <div class="cmd-palette-dialog shortcuts-modal">
-      <div class="tpl-modal-head">
-        <strong>快捷键速查</strong>
-        <button id="shortcuts-modal-close" type="button" class="text-btn">关闭</button>
+  <div id="shortcuts-modal-backdrop" class="cmd-palette-backdrop hidden" aria-hidden="true">
+    <div class="cmd-palette-dialog shortcuts-modal" role="dialog" aria-modal="true" aria-labelledby="shortcuts-modal-title" tabindex="-1">
+      <div class="shortcuts-modal-head">
+        <div class="shortcuts-modal-titles">
+          <h2 id="shortcuts-modal-title" class="shortcuts-modal-title">快捷键速查</h2>
+          <p id="shortcuts-platform-note" class="shortcuts-modal-sub">按任务场景分组；弹窗打开时自动阻断全局快捷键，中文输入法与嵌入式终端优先保留原按键。</p>
+        </div>
+        <button id="shortcuts-modal-close" type="button" class="icon-btn" title="关闭 (Esc)" aria-label="关闭快捷键速查表">
+          <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 4.5 11.5 11.5M11.5 4.5 4.5 11.5"/></svg>
+        </button>
       </div>
-      <div class="shortcuts-grid">
-        <div class="shortcut-row"><span>新建对话</span><kbd>⌘ N</kbd></div>
-        <div class="shortcut-row"><span>命令面板与全局搜索</span><kbd>⌘ K</kbd></div>
-        <div class="shortcut-row"><span>切换执行模式</span><kbd>Shift + Tab</kbd></div>
-        <div class="shortcut-row"><span>发送消息 / 排队</span><kbd>⌘ ↵</kbd></div>
-        <div class="shortcut-row"><span>展开 / 折叠左侧栏</span><kbd>⌘ B</kbd></div>
-        <div class="shortcut-row"><span>切换右侧检查器</span><kbd>⌘ I</kbd></div>
-        <div class="shortcut-row"><span>切换嵌入式项目终端</span><kbd>⌘ J</kbd></div>
-        <div class="shortcut-row"><span>打开应用设置</span><kbd>⌘ ,</kbd></div>
-        <div class="shortcut-row"><span>对话内查找消息</span><kbd>⌘ F</kbd></div>
-        <div class="shortcut-row"><span>快捷键速查表</span><kbd>⌘ /</kbd></div>
-        <div class="shortcut-row"><span>关闭弹层 / 清空筛选</span><kbd>Esc</kbd></div>
+      <div class="shortcuts-body">
+        <section class="shortcuts-group" aria-label="全局导航与面板">
+          <div class="shortcuts-group-head">
+            <h3>全局导航与面板</h3>
+            <span class="shortcuts-scope-tag">全局 · 弹窗内自动阻断</span>
+          </div>
+          <div class="shortcuts-grid">
+            <div class="shortcut-row"><span class="shortcut-label">命令面板与全局搜索</span><kbd data-mod-key="K">⌘ K</kbd></div>
+            <div class="shortcut-row"><span class="shortcut-label">新建对话</span><kbd data-mod-key="N">⌘ N</kbd></div>
+            <div class="shortcut-row"><span class="shortcut-label">选择工作空间 / 项目</span><kbd data-mod-key="O">⌘ O</kbd></div>
+            <div class="shortcut-row"><span class="shortcut-label">打开 / 退出应用设置</span><kbd data-mod-key=",">⌘ ,</kbd></div>
+            <div class="shortcut-row"><span class="shortcut-label">展开 / 折叠左侧栏</span><kbd data-mod-key="B">⌘ B</kbd></div>
+            <div class="shortcut-row"><span class="shortcut-label">切换右侧检查器<small>非设置页</small></span><kbd data-mod-key="I">⌘ I</kbd></div>
+            <div class="shortcut-row"><span class="shortcut-label">切换嵌入式终端<small>非设置页</small></span><kbd data-mod-key="J">⌘ J</kbd></div>
+            <div class="shortcut-row"><span class="shortcut-label">打开 / 关闭快捷键速查</span><kbd data-mod-key="/">⌘ /</kbd></div>
+          </div>
+        </section>
+
+        <section class="shortcuts-group" aria-label="对话与执行">
+          <div class="shortcuts-group-head">
+            <h3>对话与执行</h3>
+            <span class="shortcuts-scope-tag">对话工作区</span>
+          </div>
+          <div class="shortcuts-grid">
+            <div class="shortcut-row"><span class="shortcut-label">发送消息 / 加入队列<small>输入框内</small></span><kbd data-mod-key="↵">⌘ ↵</kbd></div>
+            <div class="shortcut-row"><span class="shortcut-label">切换执行模式<small>输入框/工作区</small></span><kbd>Shift + Tab</kbd></div>
+            <div class="shortcut-row"><span class="shortcut-label">对话内查找消息<small>工作区</small></span><kbd data-mod-key="F">⌘ F</kbd></div>
+          </div>
+        </section>
+
+        <section class="shortcuts-group" aria-label="弹层、焦点与退出">
+          <div class="shortcuts-group-head">
+            <h3>弹层、焦点与退出</h3>
+            <span class="shortcuts-scope-tag">逐层关闭 · 焦点保护</span>
+          </div>
+          <div class="shortcuts-grid">
+            <div class="shortcut-row"><span class="shortcut-label">关闭当前最顶层弹层或筛选<small>逐层生效</small></span><kbd>Esc</kbd></div>
+            <div class="shortcut-row"><span class="shortcut-label">弹窗内循环切换焦点<small>含可选复选框</small></span><kbd>Tab / Shift + Tab</kbd></div>
+          </div>
+        </section>
       </div>
     </div>
   </div>

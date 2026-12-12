@@ -1026,6 +1026,17 @@ function cancelFadeAnimation(node) {
     try { anim.cancel(); } catch {}
     activeFadeAnimations.delete(node);
   }
+  if (typeof node.getAnimations === 'function') {
+    try {
+      for (const running of node.getAnimations()) {
+        if (running?.id === 'orca-subtle-fade') running.cancel();
+      }
+    } catch {}
+  }
+  if (node.style) {
+    if (node.style.opacity) node.style.opacity = '';
+    if (node.style.transform) node.style.transform = '';
+  }
 }
 
 function runSubtleFadeIn(node, duration = 120) {
@@ -1036,6 +1047,7 @@ function runSubtleFadeIn(node, duration = 120) {
     [{ opacity: 0 }, { opacity: 1 }],
     { duration, easing: 'cubic-bezier(0.2, 0, 0, 1)', fill: 'none' },
   );
+  try { anim.id = 'orca-subtle-fade'; } catch {}
   activeFadeAnimations.set(node, anim);
   const clear = () => {
     if (activeFadeAnimations.get(node) === anim) activeFadeAnimations.delete(node);
@@ -1677,18 +1689,7 @@ document.addEventListener('click', e => {
   }
 });
 
-document.addEventListener('keydown', e => {
-  if (e.key === 'Escape') {
-    for (const pair of COMPOSER_POPOVER_PAIRS) {
-      const pop = el(pair.popId);
-      if (pop && !pop.classList.contains('hidden')) {
-        e.preventDefault();
-        closeComposerPopover(pair.popId, pair.btnId);
-        el(pair.btnId)?.focus();
-      }
-    }
-  }
-});
+// Composer popover Escape dismissal is coordinated in the ordered 1-layer-per-Escape handler below.
 
 el('composer-team-pill').onclick = () => {
   closeComposerSettingsPopover();
@@ -2971,6 +2972,7 @@ async function refreshProject() {
   if (currentView === 'automation') void automationPanel?.refresh?.();
   if (currentView === 'analytics') void analyticsPanel?.refresh?.();
   void layoutShell?.refreshSidebarUsagePill?.();
+  if (typeof commandPalette !== 'undefined') commandPalette?.onProjectChanged?.();
   notifyPluginViewSubscribers({ type: 'host.context_changed', context: getCurrentPluginHostContext() });
 }
 
@@ -2998,6 +3000,7 @@ async function applyProjectSwitchResult(info, { bindToCurrentDraft = true, openN
   if (currentView === 'automation') void automationPanel?.refresh?.();
   if (currentView === 'analytics') void analyticsPanel?.refresh?.();
   void layoutShell?.refreshSidebarUsagePill?.();
+  if (typeof commandPalette !== 'undefined') commandPalette?.onProjectChanged?.();
   notifyPluginViewSubscribers({ type: 'host.context_changed', context: getCurrentPluginHostContext() });
   if (!el('ins-files').classList.contains('hidden')) void loadProjectTree('');
   if (openNewChat) {
@@ -3057,12 +3060,15 @@ function setProjectModalTab(tabName) {
   el('proj-pane-clone')?.classList.toggle('hidden', tab !== 'clone');
   if (tab === 'create') {
     updateCreateProjectPreview();
-    setTimeout(() => el('proj-create-name')?.focus({ preventScroll: true }), 0);
+    if (activeProjectModal) el('proj-create-name')?.focus({ preventScroll: true });
   } else if (tab === 'clone') {
     updateCloneProjectPreview();
-    setTimeout(() => el('proj-clone-url')?.focus({ preventScroll: true }), 0);
+    if (activeProjectModal) el('proj-clone-url')?.focus({ preventScroll: true });
   } else {
     renderProjectModalRecentList();
+    if (activeProjectModal) {
+      (el('proj-browse-local') || el('project-modal'))?.focus({ preventScroll: true });
+    }
   }
 }
 
@@ -3179,23 +3185,24 @@ function closeProjectModal({ restoreFocus = true } = {}) {
   const backdrop = el('project-modal-backdrop');
   const prev = activeProjectModal;
   activeProjectModal = null;
+  const focusWasInside = isFocusInsideOrBody(backdrop);
   if (backdrop) {
     backdrop.classList.add('hidden');
     backdrop.setAttribute('aria-hidden', 'true');
   }
   el('proj-create-error')?.classList.add('hidden');
   el('proj-clone-error')?.classList.add('hidden');
-  if (restoreFocus && prev?.returnFocusEl?.isConnected) {
-    prev.returnFocusEl.focus({ preventScroll: true });
+  if (restoreFocus && focusWasInside) {
+    restoreModalFocusSafely(prev?.returnFocusEl);
   }
 }
 
-async function openProjectModal(initialTab = 'local') {
+async function openProjectModal(initialTab = 'local', { returnFocusEl = null } = {}) {
   const backdrop = el('project-modal-backdrop');
   if (!backdrop) return;
   activeProjectModal = {
     tab: initialTab,
-    returnFocusEl: document.activeElement instanceof HTMLElement ? document.activeElement : null,
+    returnFocusEl: returnFocusEl || (document.activeElement instanceof HTMLElement ? document.activeElement : null),
   };
   renderProjectInfo(projectInfo);
   renderProjectModalRecentList();
@@ -3222,6 +3229,7 @@ async function openProjectModal(initialTab = 'local') {
     } catch {}
   }
 
+  if (!activeProjectModal) return;
   backdrop.classList.remove('hidden');
   backdrop.setAttribute('aria-hidden', 'false');
   setProjectModalTab(initialTab);
@@ -4729,6 +4737,7 @@ if (el('composer-slash-btn')) {
 }
 
 el('draft').addEventListener('keydown', e => {
+  if (isImeComposing(e)) return;
   if (el('slash-popover') && !el('slash-popover').classList.contains('hidden')) {
     if (e.key === 'ArrowDown') {
       e.preventDefault();
@@ -4742,6 +4751,8 @@ el('draft').addEventListener('keydown', e => {
       e.preventDefault();
       applySlashItem(slashCandidates[slashIndex]);
     } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
       closeSlashPopover();
     }
     return;
@@ -4759,6 +4770,8 @@ el('draft').addEventListener('keydown', e => {
       e.preventDefault();
       applyMention(mentionCandidates[mentionIndex]);
     } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
       closeMentionPopover();
     }
     return;
@@ -7296,22 +7309,56 @@ async function handleForkFromMessage(draft, msg) {
   }
 }
 
-function jumpToConversationMessage(conversationId, messageId = null) {
-  const target = drafts.find(d => d.id === conversationId);
-  if (!target) return;
+let messageJumpSeq = 0;
+
+async function jumpToConversationMessage(conversationId, messageId = null) {
+  if (!conversationId) return false;
+  const jumpSeq = ++messageJumpSeq;
+  const target = await resolveDraftByConversationId(conversationId);
+  if (!target || jumpSeq !== messageJumpSeq) return false;
+
   canvasFocusConvId = conversationId;
-  if (active !== target.id) {
-    openDraft(target);
-  }
+  pendingApprovalFocus = null;
+  pendingDeliveryFocus = null;
   switchView('workspace');
-  if (!messageId) return;
+
+  if (active !== target.id) {
+    await openDraft(target, { fromMessageJumpSeq: jumpSeq });
+    if (jumpSeq !== messageJumpSeq || active !== target.id || currentView !== 'workspace') return false;
+  }
+  if (!messageId) return true;
+
+  const findRenderKeyForMessageId = draftObj => {
+    const msgs = getEffectiveMessages(draftObj);
+    const idx = msgs.findIndex(m => m?.id === messageId);
+    return idx >= 0 ? getMessageRenderKey(msgs[idx], idx) : null;
+  };
+
+  let currentTarget = drafts.find(d => d.id === conversationId) || target;
+  let renderKey = findRenderKeyForMessageId(currentTarget);
+  if (!renderKey) {
+    try {
+      const records = await window.desktop.history();
+      if (jumpSeq !== messageJumpSeq || active !== conversationId || currentView !== 'workspace') return false;
+      if (Array.isArray(records)) applyHistoryRecords(records);
+    } catch {}
+    currentTarget = drafts.find(d => d.id === conversationId) || currentTarget;
+    renderKey = findRenderKeyForMessageId(currentTarget);
+  }
+  if (jumpSeq !== messageJumpSeq || active !== conversationId || currentView !== 'workspace') return false;
+
+  const resolvedKey = renderKey || `id:${messageId}`;
+  const { card: mountedCard, repaged } = mountTurnPageForKey(currentTarget, resolvedKey, 18);
 
   requestAnimationFrame(() => {
+    if (jumpSeq !== messageJumpSeq || active !== conversationId || currentView !== 'workspace') return;
     const scroller = el('timeline-scroll');
     const turnsWrap = el('conversation-turns');
     if (!scroller || !turnsWrap) return;
-    const msgEl = turnsWrap.querySelector(`[data-message-id="${CSS.escape(messageId)}"]`);
+    const msgEl = (mountedCard && mountedCard.isConnected ? mountedCard : null)
+      || turnsWrap.querySelector(`[data-message-id="${CSS.escape(messageId)}"]`);
     if (!msgEl) return;
+
     const scrollerRect = scroller.getBoundingClientRect();
     const targetRect = msgEl.getBoundingClientRect();
     const targetTop = Math.max(0, scroller.scrollTop + (targetRect.top - scrollerRect.top) - 18);
@@ -7331,9 +7378,19 @@ function jumpToConversationMessage(conversationId, messageId = null) {
       if (chatAnchorFlashedEl === msgEl) chatAnchorFlashedEl = null;
       chatAnchorFlashTimer = null;
     }, 900);
-    scroller.scrollTo({ top: targetTop, behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
+
+    const inView = targetRect.top >= scrollerRect.top - 2 && targetRect.bottom <= scrollerRect.bottom + 2;
+    if (!inView || !repaged) {
+      if (repaged || prefersReducedMotion()) {
+        scroller.scrollTop = targetTop;
+      } else {
+        scroller.scrollTo({ top: targetTop, behavior: 'smooth' });
+      }
+      workspaceScrollTopByConv.set(conversationId, scroller.scrollTop);
+    }
     scheduleChatAnchorActiveSync();
   });
+  return true;
 }
 
 async function forkFromCanvasNode({ conversationId, messageId = null, title = null, promptText = '', openInWorkspace = false } = {}) {
@@ -14829,6 +14886,7 @@ function closeConfirmDialog({ restoreFocus = true } = {}) {
   const backdrop = el('confirm-dialog-backdrop');
   const state = activeConfirmDialog;
   activeConfirmDialog = null;
+  const focusWasInside = isFocusInsideOrBody(backdrop);
   if (backdrop) {
     backdrop.classList.add('hidden');
     backdrop.setAttribute('aria-hidden', 'true');
@@ -14847,8 +14905,8 @@ function closeConfirmDialog({ restoreFocus = true } = {}) {
   }
   resetConfirmDialogOption();
   if (backdrop) backdrop.onclick = null;
-  if (restoreFocus && state?.returnFocusEl?.isConnected) {
-    state.returnFocusEl.focus({ preventScroll: true });
+  if (restoreFocus && focusWasInside) {
+    restoreModalFocusSafely(state?.returnFocusEl);
   }
 }
 
@@ -14863,6 +14921,9 @@ function setConfirmDialogBusy(busy, confirmLabel = '正在删除…') {
   if (confirmBtn) {
     confirmBtn.disabled = Boolean(busy);
     confirmBtn.textContent = busy ? confirmLabel : (activeConfirmDialog.confirmLabel || '删除对话');
+  }
+  if (busy) {
+    try { el('confirm-dialog')?.focus({ preventScroll: true }); } catch {}
   }
 }
 
@@ -14930,11 +14991,14 @@ function openConfirmActionDialog({
     if (typeof onCancel === 'function') onCancel();
   };
 
+  const effectiveReturnFocus = returnFocusEl
+    || (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+
   activeConfirmDialog = {
     busy: false,
     busyLabel,
     confirmLabel,
-    returnFocusEl,
+    returnFocusEl: effectiveReturnFocus,
     onCancel: handleCancel,
     onConfirm,
   };
@@ -15016,9 +15080,12 @@ function openDeleteConfirmDialog({ info, returnFocusEl = null, onConfirm, onCanc
     if (typeof onCancel === 'function') onCancel();
   };
 
+  const effectiveReturnFocus = returnFocusEl
+    || (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+
   activeConfirmDialog = {
     busy: false,
-    returnFocusEl,
+    returnFocusEl: effectiveReturnFocus,
     onCancel: handleCancel,
     onConfirm,
   };
@@ -15240,13 +15307,14 @@ function closePluginResultDialog({ restoreFocus = true } = {}) {
   const backdrop = el('plugin-result-backdrop');
   const state = activePluginResultDialog;
   activePluginResultDialog = null;
+  const focusWasInside = isFocusInsideOrBody(backdrop);
   if (backdrop) {
     backdrop.classList.add('hidden');
     backdrop.setAttribute('aria-hidden', 'true');
   }
   el('plugin-result-body')?.replaceChildren();
-  if (restoreFocus && state?.returnFocusEl?.isConnected) {
-    state.returnFocusEl.focus({ preventScroll: true });
+  if (restoreFocus && focusWasInside) {
+    restoreModalFocusSafely(state?.returnFocusEl);
   }
 }
 
@@ -15275,7 +15343,7 @@ function openPluginResultDialog({ title, meta, markdown, targetDraft = null, ret
   activePluginResultDialog = {
     markdown: markdown || '',
     targetDraft,
-    returnFocusEl,
+    returnFocusEl: returnFocusEl || (document.activeElement instanceof HTMLElement ? document.activeElement : null),
   };
 
   if (openBtn) {
@@ -15625,13 +15693,14 @@ function closeEditProjectModal({ restoreFocus = true } = {}) {
   const backdrop = el('project-edit-backdrop');
   const prev = activeEditProjectModal;
   activeEditProjectModal = null;
+  const focusWasInside = isFocusInsideOrBody(backdrop);
   if (backdrop) {
     backdrop.classList.add('hidden');
     backdrop.setAttribute('aria-hidden', 'true');
   }
   el('proj-edit-error')?.classList.add('hidden');
-  if (restoreFocus && prev?.returnFocusEl?.isConnected) {
-    prev.returnFocusEl.focus({ preventScroll: true });
+  if (restoreFocus && focusWasInside) {
+    restoreModalFocusSafely(prev?.returnFocusEl);
   }
 }
 
@@ -15663,9 +15732,10 @@ async function openEditProjectModal(projectGroup, returnFocusEl = null) {
     }
   }
 
+  if (!activeEditProjectModal || activeEditProjectModal.oldPath !== projectGroup.projectRoot) return;
   backdrop.classList.remove('hidden');
   backdrop.setAttribute('aria-hidden', 'false');
-  setTimeout(() => el('proj-edit-name')?.focus({ preventScroll: true }), 0);
+  el('proj-edit-name')?.focus({ preventScroll: true });
 }
 
 el('project-edit-close')?.addEventListener('click', () => closeEditProjectModal({ restoreFocus: true }));
@@ -15693,14 +15763,20 @@ el('proj-edit-open-finder')?.addEventListener('click', async () => {
 el('proj-edit-remove-btn')?.addEventListener('click', () => {
   const grp = activeEditProjectModal?.group;
   if (!grp) return;
-  closeEditProjectModal({ restoreFocus: false });
-  void confirmRemoveProject(grp, { moveToTrash: false });
+  void confirmRemoveProject(grp, {
+    moveToTrash: false,
+    returnFocusEl: el('proj-edit-remove-btn'),
+    onRemoved: () => closeEditProjectModal({ restoreFocus: false }),
+  });
 });
 el('proj-edit-trash-btn')?.addEventListener('click', () => {
   const grp = activeEditProjectModal?.group;
   if (!grp) return;
-  closeEditProjectModal({ restoreFocus: false });
-  void confirmRemoveProject(grp, { moveToTrash: true });
+  void confirmRemoveProject(grp, {
+    moveToTrash: true,
+    returnFocusEl: el('proj-edit-trash-btn'),
+    onRemoved: () => closeEditProjectModal({ restoreFocus: false }),
+  });
 });
 el('project-edit-form')?.addEventListener('submit', async e => {
   e.preventDefault();
@@ -15752,7 +15828,7 @@ el('project-edit-form')?.addEventListener('submit', async e => {
   }
 });
 
-async function confirmRemoveProject(projectGroup, { moveToTrash = false } = {}) {
+async function confirmRemoveProject(projectGroup, { moveToTrash = false, returnFocusEl = null, onRemoved = null } = {}) {
   if (!projectGroup?.projectRoot) return;
   const threadCount = drafts.filter(d => d?.projectRoot === projectGroup.projectRoot && !(window.SuperAgentSidebar?.isBlankUnsentDraft(d) && d.id !== active)).length;
 
@@ -15785,7 +15861,7 @@ async function confirmRemoveProject(projectGroup, { moveToTrash = false } = {}) 
     warningLines,
     confirmLabel: moveToTrash ? '移到废纸篓' : '移除项目',
     busyLabel: moveToTrash ? '正在移到废纸篓…' : '正在移除…',
-    returnFocusEl: document.activeElement instanceof HTMLElement ? document.activeElement : null,
+    returnFocusEl: returnFocusEl || (document.activeElement instanceof HTMLElement ? document.activeElement : null),
     onConfirm: async () => {
       setConfirmDialogBusy(true, moveToTrash ? '正在移到废纸篓…' : '正在移除…');
       try {
@@ -15813,6 +15889,7 @@ async function confirmRemoveProject(projectGroup, { moveToTrash = false } = {}) 
         };
 
         closeConfirmDialog({ restoreFocus: false });
+        if (typeof onRemoved === 'function') onRemoved();
         renderProjectInfo(res.activeRepo || null);
         renderRecentProjects();
         await refreshProjectChanges();
@@ -16948,6 +17025,9 @@ el('threads')?.addEventListener('keydown', e => {
 });
 
 function openDraft(draft, opts = {}) {
+  if (opts?.fromMessageJumpSeq !== messageJumpSeq) {
+    messageJumpSeq += 1;
+  }
   flushPersistDrafts();
   let suppressCaretFocusOnSwitch = false;
   if (pendingModelConfigReturn && draft.id !== pendingModelConfigReturn.convId) {
@@ -17186,78 +17266,443 @@ el('draft').oninput = () => {
 
 el('new').onclick = newDraft;
 
-document.addEventListener('keydown', event => {
-  if (activeEditProjectModal) {
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      event.stopPropagation();
-      closeEditProjectModal({ restoreFocus: true });
-    }
+// ===== Modal Focus Guard, Global Keyboard & Menu Command Coordination =====
+const IS_MAC_PLATFORM = /mac|iphone|ipad|ipod/i.test(
+  String(navigator.platform || navigator.userAgent || ''),
+);
+
+function isPrimaryModifier(event) {
+  if (IS_MAC_PLATFORM) return Boolean(event.metaKey && !event.ctrlKey && !event.altKey);
+  return Boolean(event.ctrlKey && !event.metaKey && !event.altKey);
+}
+
+function isImeComposing(event) {
+  return Boolean(event?.isComposing || event?.keyCode === 229);
+}
+
+function isElementVisibleForFocus(node) {
+  return Boolean(
+    node
+    && node.isConnected
+    && !node.closest?.('.hidden')
+    && node.getClientRects?.().length > 0,
+  );
+}
+
+function isFocusInsideOrBody(container) {
+  const activeEl = document.activeElement;
+  return Boolean(
+    !activeEl
+    || activeEl === document.body
+    || activeEl === document.documentElement
+    || (container && container.contains(activeEl)),
+  );
+}
+
+function restoreModalFocusSafely(returnFocusEl) {
+  if (!isElementVisibleForFocus(returnFocusEl)) return;
+  try { returnFocusEl.focus({ preventScroll: true }); } catch {}
+}
+
+function getModalFocusables(container) {
+  if (!container) return [];
+  const selector = 'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+  return [...container.querySelectorAll(selector)].filter(isElementVisibleForFocus);
+}
+
+function trapFocusInModal(container, event, { busy = false } = {}) {
+  if (!container) return;
+  const focusables = busy ? [] : getModalFocusables(container);
+  event.preventDefault();
+  event.stopPropagation();
+  event.stopImmediatePropagation();
+  if (!focusables.length) {
+    try { container.focus({ preventScroll: true }); } catch {}
     return;
   }
-  if (activeProjectModal) {
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      event.stopPropagation();
-      closeProjectModal({ restoreFocus: true });
-    }
-    return;
+  const activeEl = document.activeElement;
+  const idx = focusables.indexOf(activeEl);
+  const nextIdx = event.shiftKey
+    ? (idx <= 0 ? focusables.length - 1 : idx - 1)
+    : (idx < 0 || idx >= focusables.length - 1 ? 0 : idx + 1);
+  try { focusables[nextIdx].focus({ preventScroll: true }); } catch {}
+}
+
+function isBackdropVisible(id) {
+  const node = el(id);
+  return Boolean(node && !node.classList.contains('hidden'));
+}
+
+function isCommandPaletteOpen() {
+  return isBackdropVisible('cmd-palette-backdrop');
+}
+
+function hasOtherModalOpen() {
+  return Boolean(
+    activeConfirmDialog
+    || isBackdropVisible('confirm-dialog-backdrop')
+    || isBackdropVisible('shortcuts-modal-backdrop')
+    || activePluginResultDialog
+    || isBackdropVisible('plugin-result-backdrop')
+    || activeEditProjectModal
+    || isBackdropVisible('project-edit-backdrop')
+    || activeProjectModal
+    || isBackdropVisible('project-modal-backdrop')
+    || isBackdropVisible('templates-modal-backdrop'),
+  );
+}
+
+function isTerminalTarget(target) {
+  return Boolean(
+    target?.closest?.('#ins-terminal, .xterm')
+    || document.activeElement?.closest?.('#ins-terminal, .xterm'),
+  );
+}
+
+function isEditableInputTarget(target) {
+  const node = target instanceof Element ? target : document.activeElement;
+  if (!node) return false;
+  const tag = node.tagName;
+  return Boolean(
+    tag === 'INPUT'
+    || tag === 'TEXTAREA'
+    || tag === 'SELECT'
+    || node.isContentEditable
+    || node.closest?.('[contenteditable="true"]'),
+  );
+}
+
+function isAppGlobalShortcutCombo(event) {
+  if (event.shiftKey && event.key === 'Tab' && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    return true;
   }
-  if (openProjectMenuRoot && event.key === 'Escape') {
-    event.preventDefault();
-    event.stopPropagation();
-    closeProjectActionMenu({ restoreFocus: true });
-    return;
-  }
-  if (activePluginResultDialog) {
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      event.stopPropagation();
-      closePluginResultDialog({ restoreFocus: true });
+  if (!isPrimaryModifier(event) || event.shiftKey) return false;
+  const k = String(event.key || '').toLowerCase();
+  return k === 'n' || k === 'o' || k === 'b' || k === 'i' || k === 'j' || k === ',' || k === '/' || k === 'f';
+}
+
+function executeGlobalCommand(cmd) {
+  if (!cmd) return false;
+  if (hasOtherModalOpen()) {
+    // Only Cmd/Ctrl+/ may close the shortcuts modal when it is the topmost open modal.
+    if (
+      cmd === 'toggle-shortcuts'
+      && isBackdropVisible('shortcuts-modal-backdrop')
+      && !activeConfirmDialog
+      && !isBackdropVisible('confirm-dialog-backdrop')
+    ) {
+      layoutShell?.closeShortcutsModal({ restoreFocus: true });
+      return true;
     }
-    return;
+    return false;
   }
-  if (activeConfirmDialog) {
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      event.stopPropagation();
-      if (!activeConfirmDialog.busy && typeof activeConfirmDialog.onCancel === 'function') {
-        activeConfirmDialog.onCancel();
-      }
-      return;
+  if (isCommandPaletteOpen()) {
+    if (cmd === 'open-command-palette') {
+      commandPalette.toggle();
+      return true;
     }
-    if (event.key === 'Tab') {
-      const cancelBtn = el('confirm-dialog-cancel');
-      const confirmBtn = el('confirm-dialog-confirm');
-      const focusables = [cancelBtn, confirmBtn].filter(btn => btn && !btn.disabled);
-      if (focusables.length > 0) {
-        event.preventDefault();
-        const idx = focusables.indexOf(document.activeElement);
-        const nextIdx = event.shiftKey
-          ? (idx <= 0 ? focusables.length - 1 : idx - 1)
-          : (idx + 1) % focusables.length;
-        focusables[nextIdx].focus({ preventScroll: true });
-      }
-      return;
-    }
-    return;
+    return false;
   }
-  if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'n') {
-    event.preventDefault();
-    newDraft();
-  } else if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'b') {
-    event.preventDefault();
-    showSidebar(document.body.classList.contains('sidebar-collapsed'));
-  } else if ((event.metaKey || event.ctrlKey) && event.key === ',') {
-    event.preventDefault();
+
+  if (cmd === 'open-command-palette') {
+    commandPalette.toggle();
+    return true;
+  }
+  if (cmd === 'open-settings') {
     switchView(currentView === 'settings' ? 'workspace' : 'settings');
-  } else if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'i') {
-    event.preventDefault();
-    if (currentView !== 'settings') showInspector(el('inspector').hidden);
-  } else if (event.key === 'Escape' && currentView === 'settings') {
-    event.preventDefault();
-    switchView('workspace');
+    return true;
   }
+  if (cmd === 'new-thread') {
+    newDraft();
+    return true;
+  }
+  if (cmd === 'pick-project') {
+    void openProjectModal('local');
+    return true;
+  }
+  if (cmd === 'toggle-sidebar') {
+    showSidebar(document.body.classList.contains('sidebar-collapsed'));
+    return true;
+  }
+  if (cmd === 'toggle-inspector') {
+    if (currentView !== 'settings') {
+      showInspector(el('inspector').hidden);
+      return true;
+    }
+    return false;
+  }
+  if (cmd === 'toggle-terminal') {
+    if (currentView !== 'settings') {
+      const insp = el('inspector');
+      const termOpen = insp && !insp.hidden && !el('ins-terminal')?.classList.contains('hidden');
+      if (termOpen) {
+        showInspector(false);
+      } else {
+        showInspector(true);
+        switchInspectorTab('terminal');
+      }
+      return true;
+    }
+    return false;
+  }
+  if (cmd === 'toggle-shortcuts') {
+    layoutShell?.openShortcutsModal();
+    return true;
+  }
+  return false;
+}
+
+// Capture-phase coordinator registered BEFORE createCommandPalette so modal/palette boundaries stay airtight
+// without modifying ui/command-palette.js.
+window.addEventListener('keydown', event => {
+  if (isImeComposing(event)) return;
+  const keyLower = String(event.key || '').toLowerCase();
+  const isCmdOrCtrlK = (event.metaKey || event.ctrlKey) && !event.shiftKey && !event.altKey && keyLower === 'k';
+
+  // Protect macOS Ctrl+K inside terminal or editable inputs from being hijacked by command-palette.js
+  if (!isCommandPaletteOpen() && IS_MAC_PLATFORM && event.ctrlKey && !event.metaKey && !event.altKey && keyLower === 'k') {
+    if (isTerminalTarget(event.target) || isEditableInputTarget(event.target)) {
+      event.stopImmediatePropagation();
+      return;
+    }
+  }
+
+  // When ANY modal other than Command Palette is open:
+  // 1) Block Cmd/Ctrl+K from opening Command Palette
+  // 2) Handle Escape (strictly topmost layer only) and Tab focus trapping
+  // 3) Block other app global shortcuts from bleeding through
+  if (hasOtherModalOpen()) {
+    if (isCmdOrCtrlK) {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      return;
+    }
+
+    // Strict topmost modal stack order: confirm > shortcuts > plugin-result > project-edit > project-modal > templates
+    if (activeConfirmDialog || isBackdropVisible('confirm-dialog-backdrop')) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        if (activeConfirmDialog && !activeConfirmDialog.busy && typeof activeConfirmDialog.onCancel === 'function') {
+          activeConfirmDialog.onCancel();
+        }
+        return;
+      }
+      if (event.key === 'Tab') {
+        trapFocusInModal(el('confirm-dialog'), event, { busy: Boolean(activeConfirmDialog?.busy) });
+        return;
+      }
+      if (isAppGlobalShortcutCombo(event)) {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+      }
+      return;
+    }
+
+    if (isBackdropVisible('shortcuts-modal-backdrop')) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        layoutShell?.closeShortcutsModal({ restoreFocus: true });
+        return;
+      }
+      if (event.key === 'Tab') {
+        trapFocusInModal(el('shortcuts-modal-backdrop')?.querySelector('.shortcuts-modal'), event);
+        return;
+      }
+      if (isPrimaryModifier(event) && !event.shiftKey && event.key === '/') {
+        if (!event.repeat) layoutShell?.closeShortcutsModal({ restoreFocus: true });
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        return;
+      }
+      if (isAppGlobalShortcutCombo(event)) {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+      }
+      return;
+    }
+
+    if (activePluginResultDialog || isBackdropVisible('plugin-result-backdrop')) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        closePluginResultDialog({ restoreFocus: true });
+        return;
+      }
+      if (event.key === 'Tab') {
+        trapFocusInModal(el('plugin-result-dialog'), event);
+        return;
+      }
+      if (isAppGlobalShortcutCombo(event)) {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+      }
+      return;
+    }
+
+    if (activeEditProjectModal || isBackdropVisible('project-edit-backdrop')) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        closeEditProjectModal({ restoreFocus: true });
+        return;
+      }
+      if (event.key === 'Tab') {
+        trapFocusInModal(el('project-edit-modal'), event);
+        return;
+      }
+      if (isAppGlobalShortcutCombo(event)) {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+      }
+      return;
+    }
+
+    if (activeProjectModal || isBackdropVisible('project-modal-backdrop')) {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        if (!projectCloneInProgress) closeProjectModal({ restoreFocus: true });
+        return;
+      }
+      if (event.key === 'Tab') {
+        trapFocusInModal(el('project-modal'), event, { busy: Boolean(projectCloneInProgress) });
+        return;
+      }
+      if (isAppGlobalShortcutCombo(event)) {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+      }
+      return;
+    }
+
+    // Templates / Batch modal is open: block other app global shortcuts (keep its own Esc/inputs intact)
+    if (isBackdropVisible('templates-modal-backdrop')) {
+      if (isAppGlobalShortcutCombo(event)) {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+      }
+      return;
+    }
+  }
+
+  // When Command Palette is open: allow Cmd/Ctrl+K (toggle closed), Tab/Shift+Tab (palette focus loop),
+  // Ctrl+N/P (palette list navigation), and Esc; block all OTHER app global shortcuts from bleeding through!
+  if (isCommandPaletteOpen()) {
+    const isPaletteFocusTab = event.key === 'Tab' && !event.metaKey && !event.ctrlKey && !event.altKey;
+    const isPaletteNavCtrlNP = event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey
+      && (keyLower === 'n' || keyLower === 'p');
+    if (!isCmdOrCtrlK && !isPaletteFocusTab && !isPaletteNavCtrlNP && isAppGlobalShortcutCombo(event)) {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+    }
+  }
+}, true);
+
+document.addEventListener('keydown', event => {
+  if (isImeComposing(event)) return;
+  if (hasOtherModalOpen() || isCommandPaletteOpen()) return;
+
+  const inTerminal = isTerminalTarget(event.target);
+
+  if (event.key === 'Escape') {
+    if (inTerminal) return;
+    // Let Tom Select close its own open dropdown first before touching any outer layer
+    if (document.querySelector('.ts-wrapper.dropdown-active')) return;
+    if (layoutShell?.isMoreMenuOpen?.()) {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      layoutShell.closeMoreMenu({ restoreFocus: true });
+      return;
+    }
+    if (openProjectMenuRoot) {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      closeProjectActionMenu({ restoreFocus: true });
+      return;
+    }
+    if (openMenuThreadId) {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      closeThreadMenu({ restoreFocus: true });
+      return;
+    }
+    for (const pair of COMPOSER_POPOVER_PAIRS) {
+      const pop = el(pair.popId);
+      if (pop && !pop.classList.contains('hidden')) {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation();
+        closeComposerPopover(pair.popId, pair.btnId);
+        const btn = el(pair.btnId);
+        if (isElementVisibleForFocus(btn)) {
+          try { btn.focus({ preventScroll: true }); } catch {}
+        }
+        return;
+      }
+    }
+    if (isBackdropVisible('thread-find-bar')) {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      const wasInFind = el('thread-find-bar')?.contains(document.activeElement);
+      chatContext?.closeFindBar?.({ clear: true });
+      if (wasInFind) {
+        try { el('draft')?.focus({ preventScroll: true }); } catch {}
+      }
+      return;
+    }
+    if (layoutShell?.isThreadFilterOpen?.()) {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      layoutShell.closeThreadFilter({ clear: true });
+      return;
+    }
+    if (currentView === 'settings') {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      switchView('workspace');
+    }
+    return;
+  }
+
+  if (event.repeat) return;
+  if (!isPrimaryModifier(event) || event.shiftKey) return;
+
+  const keyLower = String(event.key || '').toLowerCase();
+  const cmdMap = {
+    n: 'new-thread',
+    o: 'pick-project',
+    b: 'toggle-sidebar',
+    i: 'toggle-inspector',
+    j: 'toggle-terminal',
+    ',': 'open-settings',
+  };
+  const cmd = cmdMap[keyLower];
+  if (!cmd) return;
+  event.preventDefault();
+  event.stopPropagation();
+  executeGlobalCommand(cmd);
 });
 
 // ===== Event Replay + Live Push =====
@@ -19071,7 +19516,11 @@ const commandPalette = window.createCommandPalette({
       }
       return;
     }
-    if ((item.kind === 'conversation' || item.kind === 'message') && item.conversationId) {
+    if (item.kind === 'message' && item.conversationId) {
+      await jumpToConversationMessage(item.conversationId, item.messageId);
+      return;
+    }
+    if (item.kind === 'conversation' && item.conversationId) {
       await navigateToConversation(item.conversationId);
       return;
     }
@@ -19241,22 +19690,7 @@ el('topbar-export-md-btn')?.addEventListener('click', () => void triggerExportCo
 
 if (typeof window.desktop.onMenuCommand === 'function') {
   window.desktop.onMenuCommand(cmd => {
-    if (cmd === 'open-settings') switchView(currentView === 'settings' ? 'workspace' : 'settings');
-    else if (cmd === 'open-command-palette') commandPalette.toggle();
-    else if (cmd === 'new-thread') newDraft();
-    else if (cmd === 'pick-project') void openProjectModal('local');
-    else if (cmd === 'toggle-sidebar') showSidebar(document.body.classList.contains('sidebar-collapsed'));
-    else if (cmd === 'toggle-inspector' && currentView !== 'settings') showInspector(el('inspector').hidden);
-    else if (cmd === 'toggle-terminal' && currentView !== 'settings') {
-      const insp = el('inspector');
-      const termOpen = insp && !insp.hidden && !el('ins-terminal')?.classList.contains('hidden');
-      if (termOpen) {
-        showInspector(false);
-      } else {
-        showInspector(true);
-        switchInspectorTab('terminal');
-      }
-    }
+    executeGlobalCommand(cmd);
   });
 }
 

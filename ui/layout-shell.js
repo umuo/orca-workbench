@@ -35,7 +35,70 @@
     refreshDraftsList,
   }) {
     let moreMenuOpen = false;
+    let shortcutsReturnFocusEl = null;
     let preferredInspectorWidth = parseSavedInspectorWidth();
+
+    const isMacPlatform = /mac|iphone|ipad|ipod/i.test(
+      String(root.navigator?.platform || root.navigator?.userAgent || ''),
+    );
+
+    function isPrimaryMod(e) {
+      if (isMacPlatform) return Boolean(e.metaKey && !e.ctrlKey && !e.altKey);
+      return Boolean(e.ctrlKey && !e.metaKey && !e.altKey);
+    }
+
+    function isComposingEvent(e) {
+      return Boolean(e?.isComposing || e?.keyCode === 229);
+    }
+
+    function isVisibleNode(node) {
+      return Boolean(node && node.isConnected && !node.closest?.('.hidden') && node.getClientRects?.().length > 0);
+    }
+
+    function isModalBackdropOpen(id) {
+      const node = el(id);
+      return Boolean(node && !node.classList.contains('hidden'));
+    }
+
+    function hasOtherModalOpen({ excludeShortcuts = false } = {}) {
+      const ids = [
+        'confirm-dialog-backdrop',
+        'plugin-result-backdrop',
+        'project-edit-backdrop',
+        'project-modal-backdrop',
+        'cmd-palette-backdrop',
+        'templates-modal-backdrop',
+        ...(excludeShortcuts ? [] : ['shortcuts-modal-backdrop']),
+      ];
+      return ids.some(isModalBackdropOpen);
+    }
+
+    function hasAnyPopoverOpen() {
+      if (moreMenuOpen) return true;
+      const popIds = [
+        'slash-popover',
+        'mention-popover',
+        'composer-settings-popover',
+        'composer-perm-popover',
+        'composer-plus-popover',
+        'branch-popover',
+        'thread-action-menu',
+        'project-action-menu',
+      ];
+      if (popIds.some(isModalBackdropOpen)) return true;
+      if (document.querySelector('.ts-wrapper.dropdown-active')) return true;
+      return false;
+    }
+
+    function syncShortcutKeycaps() {
+      const bd = el('shortcuts-modal-backdrop');
+      if (!bd) return;
+      const mod = isMacPlatform ? '⌘' : 'Ctrl';
+      for (const kbd of bd.querySelectorAll('kbd[data-mod-key]')) {
+        const key = kbd.dataset.modKey || '';
+        kbd.textContent = key ? `${mod} ${key}` : mod;
+      }
+    }
 
     function parseSavedInspectorWidth() {
       try {
@@ -173,12 +236,16 @@
       btn?.classList.remove('active');
     }
 
-    function closeMoreMenu() {
+    function closeMoreMenu({ restoreFocus = false } = {}) {
       const menu = el('topbar-more-menu');
       const btn = el('topbar-more-btn');
+      const wasOpen = moreMenuOpen;
       moreMenuOpen = false;
       menu?.classList.add('hidden');
       btn?.setAttribute('aria-expanded', 'false');
+      if (restoreFocus && wasOpen && isVisibleNode(btn)) {
+        try { btn.focus({ preventScroll: true }); } catch {}
+      }
     }
 
     function toggleMoreMenu(force) {
@@ -191,15 +258,39 @@
       btn?.setAttribute('aria-expanded', String(next));
     }
 
-    function openShortcutsModal() {
-      const bd = el('shortcuts-modal-backdrop');
-      if (!bd) return;
-      closeMoreMenu();
-      bd.classList.remove('hidden');
+    function isShortcutsModalOpen() {
+      return isModalBackdropOpen('shortcuts-modal-backdrop');
     }
 
-    function closeShortcutsModal() {
-      el('shortcuts-modal-backdrop')?.classList.add('hidden');
+    function openShortcutsModal({ returnFocusEl = null } = {}) {
+      const bd = el('shortcuts-modal-backdrop');
+      if (!bd) return;
+      if (hasOtherModalOpen({ excludeShortcuts: true })) return;
+      closeMoreMenu();
+      syncShortcutKeycaps();
+      if (!isShortcutsModalOpen()) {
+        shortcutsReturnFocusEl = returnFocusEl || (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+      }
+      bd.classList.remove('hidden');
+      bd.setAttribute('aria-hidden', 'false');
+      const closeBtn = el('shortcuts-modal-close');
+      const dialog = bd.querySelector('.shortcuts-modal');
+      try { (closeBtn || dialog)?.focus({ preventScroll: true }); } catch {}
+    }
+
+    function closeShortcutsModal({ restoreFocus = true } = {}) {
+      const bd = el('shortcuts-modal-backdrop');
+      if (!bd || bd.classList.contains('hidden')) return;
+      const prevFocus = shortcutsReturnFocusEl;
+      shortcutsReturnFocusEl = null;
+      const focusWasInside = !document.activeElement
+        || document.activeElement === document.body
+        || bd.contains(document.activeElement);
+      bd.classList.add('hidden');
+      bd.setAttribute('aria-hidden', 'true');
+      if (restoreFocus && focusWasInside && isVisibleNode(prevFocus)) {
+        try { prevFocus.focus({ preventScroll: true }); } catch {}
+      }
     }
 
     function syncTopbarViewSwitch(targetView) {
@@ -285,10 +376,16 @@
       el('close-thread-filter-btn')?.addEventListener('click', () => closeThreadFilter({ clear: true }));
 
       el('search-threads')?.addEventListener('keydown', e => {
+        if (isComposingEvent(e)) return;
         if (e.key === 'Escape') {
           e.preventDefault();
           e.stopPropagation();
+          e.stopImmediatePropagation();
           closeThreadFilter({ clear: true });
+          const toggleBtn = el('toggle-thread-filter-btn');
+          if (isVisibleNode(toggleBtn)) {
+            try { toggleBtn.focus({ preventScroll: true }); } catch {}
+          }
         }
       });
 
@@ -322,34 +419,61 @@
         closeMoreMenu();
       });
 
+      syncShortcutKeycaps();
+
       document.addEventListener('keydown', e => {
+        if (isComposingEvent(e)) return;
+        const activeEl = document.activeElement;
+        const inTerminal = Boolean(activeEl?.closest?.('#ins-terminal, .xterm') || e.target?.closest?.('#ins-terminal, .xterm'));
+
         if (e.key === 'Escape') {
-          if (moreMenuOpen) closeMoreMenu();
-          const bd = el('shortcuts-modal-backdrop');
-          if (bd && !bd.classList.contains('hidden')) {
+          // Higher modals are handled in capture phase; never close two layers in one keypress
+          if (hasOtherModalOpen({ excludeShortcuts: true })) return;
+          if (isShortcutsModalOpen()) {
             e.preventDefault();
-            closeShortcutsModal();
+            e.stopPropagation();
+            e.stopImmediatePropagation();
+            closeShortcutsModal({ restoreFocus: true });
             return;
           }
+          if (moreMenuOpen) {
+            e.preventDefault();
+            e.stopPropagation();
+            e.stopImmediatePropagation();
+            closeMoreMenu({ restoreFocus: true });
+            return;
+          }
+          return;
         }
-        if ((e.metaKey || e.ctrlKey) && e.key === '/') {
+
+        if (isPrimaryMod(e) && !e.shiftKey && e.key === '/') {
+          if (e.repeat) return;
+          if (hasOtherModalOpen({ excludeShortcuts: true })) return;
           e.preventDefault();
-          const bd = el('shortcuts-modal-backdrop');
-          if (bd && !bd.classList.contains('hidden')) closeShortcutsModal();
+          e.stopPropagation();
+          e.stopImmediatePropagation();
+          if (isShortcutsModalOpen()) closeShortcutsModal({ restoreFocus: true });
           else openShortcutsModal();
           return;
         }
+
         if (e.shiftKey && e.key === 'Tab' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+          if (e.repeat) return;
+          if (hasOtherModalOpen({ excludeShortcuts: false }) || hasAnyPopoverOpen()) return;
+          if (inTerminal) return;
           const view = getCurrentView?.();
           if (view !== 'workspace') return;
-          const activeTag = document.activeElement?.tagName;
-          const inOtherInput = (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT') &&
-            document.activeElement?.id !== 'draft';
+          if (activeEl?.closest?.('.ts-wrapper, .ts-dropdown')) return;
+          const activeTag = activeEl?.tagName;
+          const inOtherInput = (
+            activeTag === 'INPUT'
+            || activeTag === 'TEXTAREA'
+            || activeTag === 'SELECT'
+            || activeEl?.isContentEditable
+          ) && activeEl?.id !== 'draft';
           if (inOtherInput) return;
-          const slashOpen = el('slash-popover') && !el('slash-popover').classList.contains('hidden');
-          const mentionOpen = el('mention-popover') && !el('mention-popover').classList.contains('hidden');
-          if (slashOpen || mentionOpen) return;
           e.preventDefault();
+          e.stopPropagation();
           void cycleExecutionMode();
         }
       });
@@ -361,6 +485,10 @@
       syncTopbarViewSwitch,
       openThreadFilter,
       closeThreadFilter,
+      isThreadFilterOpen: () => isModalBackdropOpen('sidebar-filter-row'),
+      isMoreMenuOpen: () => moreMenuOpen,
+      closeMoreMenu,
+      isShortcutsModalOpen,
       openShortcutsModal,
       closeShortcutsModal,
       cycleExecutionMode,
