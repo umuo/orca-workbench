@@ -327,9 +327,15 @@
                 <!-- Concurrent Agents Status Bar + View Mode Switcher -->
                 <div id="concurrent-bar" class="concurrent-bar hidden">
                   <div id="agent-filters" class="agent-filters" role="tablist" aria-label="按状态筛选并发 Agent"></div>
-                  <div id="agent-view-mode" class="segmented compact-seg" role="radiogroup" aria-label="并发视图模式">
-                    <button type="button" data-mode="split" class="active">流水线</button>
-                    <button type="button" data-mode="grid">并行多窗</button>
+                  <div id="agent-view-mode" class="segmented compact-seg" role="radiogroup" aria-label="执行视图模式">
+                    <button type="button" data-mode="split" role="radio" aria-checked="true" tabindex="0" class="active">
+                      <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4h10M3 8h10M3 12h6"/></svg>
+                      <span>流水线</span>
+                    </button>
+                    <button type="button" data-mode="grid" role="radio" aria-checked="false" tabindex="-1">
+                      <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="9" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="2.5" y="9" width="4.5" height="4.5" rx="1"/><rect x="9" y="9" width="4.5" height="4.5" rx="1"/></svg>
+                      <span>并行</span>
+                    </button>
                   </div>
                 </div>
 
