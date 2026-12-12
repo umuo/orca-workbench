@@ -12,6 +12,9 @@ for (const arg of process.argv.slice(2)) {
 
 const vendor = args.get('--vendor') || 'fixture';
 const delayMs = Number(args.get('--delay') || 0);
+const pulseCount = Number(args.get('--pulse-count') || 0);
+const pulseIntervalMs = Number(args.get('--pulse-interval') || 0);
+const silentDelayMs = Number(args.get('--silent-delay') || 0);
 const ignoreCancel = args.has('--ignore-cancel');
 const writeFile = args.get('--write-file');
 const appendFile = args.get('--append-file');
@@ -23,6 +26,7 @@ const writeContent = args.get('--write-content') || 'generated';
 const reviewMode = args.get('--review-mode') || '';
 const requestPermission = args.has('--request-permission');
 const advertiseCaps = args.has('--advertise-caps');
+const thoughtStream = args.has('--thought-stream');
 
 const lines = createInterface({ input: process.stdin });
 const send = message => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n');
@@ -177,7 +181,36 @@ lines.on('line', async line => {
       send({ id, result: { stopReason: 'end_turn' } });
     };
 
-    if (delayMs > 0) {
+    if (pulseCount > 0 && pulseIntervalMs > 0) {
+      let emitted = 0;
+      const schedulePulse = () => {
+        const timer = setTimeout(() => {
+          emitted++;
+          const update = thoughtStream
+            ? (emitted % 2 === 1
+                ? { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: `[${vendor}:thought-${emitted}] ` } }
+                : { sessionUpdate: 'tool_call_update', toolCallId: 'tc-stream', status: 'in_progress', title: `step-${emitted}` })
+            : { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `[${vendor}:pulse-${emitted}] ` } };
+          send({
+            method: 'session/update',
+            params: {
+              sessionId: params.sessionId,
+              update,
+            },
+          });
+          if (emitted < pulseCount) {
+            schedulePulse();
+          } else {
+            void finish();
+          }
+        }, pulseIntervalMs);
+        activePrompt = { id, timer };
+      };
+      schedulePulse();
+    } else if (silentDelayMs > 0) {
+      const timer = setTimeout(() => { void finish(); }, silentDelayMs);
+      activePrompt = { id, timer };
+    } else if (delayMs > 0) {
       send({
         method: 'session/update',
         params: {

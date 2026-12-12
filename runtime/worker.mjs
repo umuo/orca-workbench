@@ -165,6 +165,16 @@ process.once('message', async ({
 
   let pending = '';
   let sessionSent = false;
+  let lastHeartbeatAt = 0;
+
+  function emitHeartbeat(kind = 'session_update') {
+    const now = Date.now();
+    if (now - lastHeartbeatAt < 2000) return;
+    lastHeartbeatAt = now;
+    try {
+      process.send({ type: 'heartbeat', kind, session: agent.connection.sessionId ?? null });
+    } catch {}
+  }
 
   function flush() {
     const sid = agent.connection.sessionId ?? null;
@@ -248,6 +258,8 @@ process.once('message', async ({
             toolName: redactText(name),
             session: agent.connection.sessionId ?? null,
           });
+        } else {
+          emitHeartbeat(update.sessionUpdate || 'session_update');
         }
         continue;
       }

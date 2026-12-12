@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import vm from 'node:vm';
 import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
@@ -223,6 +224,37 @@ test('registerConversationsIpc and registerProvidersIpc register expected channe
       assert.ok(handlers.has(ch), `Missing IPC handler: ${ch}`);
     }
     assert.equal(handlers.size, expected.length);
+
+    // Verify runs:history and runs:get expose workflowRunning accurately
+    let runningFlag = true;
+    const ipc2 = new Map();
+    registerConversationsIpc({
+      handle: (ch, fn) => ipc2.set(ch, fn),
+      store,
+      evictWarmAcpSession: () => {},
+      stopAndDeleteConversation: id => ({ deleted: true, id }),
+      canonicalDir: p => p,
+      activeDirectConversations: new Set(),
+      turnQueue: { getExecutionState: cid => ({ conversationId: cid, isBusy: runningFlag, workflowRunning: runningFlag }) },
+      cancelRun: id => ({ cancelled: id }),
+      isWorkflowRunning: () => runningFlag,
+    });
+    const convId = randomUUID();
+    const reqId = randomUUID();
+    store.reserve(reqId, convId, 'IPC workflowRunning test', ['codex']);
+    const [t] = store.record(
+      'IPC workflowRunning test',
+      [{ id: 't1', agentId: 'codex', roleName: '后端', kind: 'execute', mode: 'workspace-write', objective: 'x', acceptance: 'y', dependsOn: [] }],
+      reqId,
+      { conversation: convId },
+    );
+    const runDetail = ipc2.get('runs:get')(t.runId);
+    assert.equal(runDetail.workflowRunning, true);
+    assert.equal(runDetail.execution.workflowRunning, true);
+    const histRec = ipc2.get('runs:history')().find(r => r.id === convId);
+    assert.equal(histRec.workflowRunning, true);
+    runningFlag = false;
+    assert.equal(ipc2.get('runs:get')(t.runId).workflowRunning, false);
   } finally {
     store.db.close();
   }

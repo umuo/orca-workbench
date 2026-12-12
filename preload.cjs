@@ -150,7 +150,7 @@ contextBridge.exposeInMainWorld('desktop', {
   dispatch: (id, idempotencyKey) => ipcRenderer.invoke('tasks:dispatch', id, idempotencyKey),
   dispatchParallel: runId => ipcRenderer.invoke('tasks:dispatch_parallel', runId),
   cancel: id => ipcRenderer.invoke('tasks:cancel', id),
-  retry: (id, expectedVersion) => ipcRenderer.invoke('tasks:retry', id, expectedVersion),
+  retry: (id, expectedVersion, opts) => ipcRenderer.invoke('tasks:retry', id, expectedVersion, opts),
   status: ids => ipcRenderer.invoke('tasks:status', ids),
   getTaskSnapshot: opts => ipcRenderer.invoke('tasks:snapshot', opts),
   requestReview: (runId, options) => ipcRenderer.invoke('tasks:review', runId, options),

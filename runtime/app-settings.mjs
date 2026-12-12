@@ -42,7 +42,7 @@ export const DEFAULT_APP_SETTINGS = Object.freeze({
   maxRepairRounds: DEFAULT_POLICY.maxRepairRounds,
   maxTasksPerRun: DEFAULT_POLICY.maxTasksPerRun,
   planningTimeoutSec: 120,
-  taskTimeoutSec: 120,
+  taskTimeoutSec: 300,
   autoDispatchReady: false,
 
   // Dual-Agent Collaboration (Lead + Builder)
@@ -189,7 +189,7 @@ export function sanitizeAppSettings(raw = {}, base = DEFAULT_APP_SETTINGS) {
     maxRepairRounds: clampInt(merged.maxRepairRounds, 0, 5, base.maxRepairRounds),
     maxTasksPerRun: clampInt(merged.maxTasksPerRun, 4, 24, base.maxTasksPerRun),
     planningTimeoutSec: clampInt(merged.planningTimeoutSec, 30, 300, base.planningTimeoutSec),
-    taskTimeoutSec: clampInt(merged.taskTimeoutSec, 30, 600, base.taskTimeoutSec),
+    taskTimeoutSec: clampInt(merged.taskTimeoutSec, 30, 1800, base.taskTimeoutSec),
     autoDispatchReady: Boolean(merged.autoDispatchReady),
 
     duoDefaultLeadAgentId: typeof merged.duoDefaultLeadAgentId === 'string'

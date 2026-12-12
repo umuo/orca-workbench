@@ -1667,6 +1667,14 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
         turnQueue.onRunManuallyStopped(runId);
         return orchestrator.cancelRun(runId);
       },
+      isWorkflowRunning: runId => {
+        if (!orchestrator.isWorkflowRunning(runId)) return false;
+        try {
+          const st = store.getRun(runId)?.status;
+          if (['CANCELLED', 'CANCELLING', 'COMPLETED'].includes(st)) return false;
+        } catch {}
+        return true;
+      },
     });
 
     handle('queue:get', conversationId => {
@@ -1737,10 +1745,35 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     });
 
     function launchSupervisorLoop(runId, teamIds, opts = {}) {
+      let run = null;
+      try { run = store.getRun(runId); } catch {}
+      if (run && ['COMPLETED', 'CANCELLED', 'CANCELLING', 'REPAIR_LIMIT_REACHED'].includes(run.status)) {
+        return { started: false, alreadyRunning: false, reason: 'run_settled', status: run.status, runId };
+      }
       if (orchestrator.isWorkflowRunning(runId)) {
         return { started: false, alreadyRunning: true, runId };
       }
+      if (run) {
+        if ((run.approvals || []).some(a => a.decision === 'pending')) {
+          return { started: false, alreadyRunning: false, reason: 'waiting_approval', runId };
+        }
+        const tasks = run.tasks || [];
+        const hasReady = tasks.some(t => t.state === 'READY' && t.kind !== 'merge');
+        const hasRunning = tasks.some(t => ['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED'].includes(t.state));
+        const allDone = tasks.length > 0 && tasks.every(t => t.state === 'SUCCEEDED');
+        const hasCompletedExec = tasks.some(t => t.state === 'SUCCEEDED' && ['execute', 'repair'].includes(t.kind));
+        const hasFailedOrCancelled = tasks.some(t => ['FAILED', 'INTERRUPTED', 'CANCELLED'].includes(t.state));
+        if (!hasReady && !hasRunning && !(allDone && hasCompletedExec)) {
+          return {
+            started: false,
+            alreadyRunning: false,
+            reason: hasFailedOrCancelled ? 'needs_intervention' : 'no_actionable_tasks',
+            runId,
+          };
+        }
+      }
       orchestrator.activeWorkflows.add(runId);
+      turnQueue.onWorkflowStarted(runId);
       void (async () => {
         try {
           const model = await settings.resolve();
@@ -2254,9 +2287,27 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       return Array.isArray(results) ? results.map(({ done: _done, ...rest }) => rest) : [];
     });
     handle('tasks:cancel', id => orchestrator.cancelTask(id));
-    handle('tasks:retry', (id, expectedVersion) =>
-      orchestrator.retryTask(id, { expectedVersion: Number.isInteger(expectedVersion) ? expectedVersion : undefined })
-    );
+    handle('tasks:retry', async (id, expectedVersion, opts = {}) => {
+      const task = orchestrator.retryTask(id, {
+        expectedVersion: Number.isInteger(expectedVersion) ? expectedVersion : undefined,
+      });
+      const autoDispatch = opts?.dispatch !== false;
+      if (autoDispatch && task.state === 'READY' && task.kind !== 'merge') {
+        try {
+          const { done: _done, ...dispatchInfo } = await orchestrator.dispatchTask(id, {
+            idempotencyKey: `${id}:v${task.version}`,
+          });
+          return { ...task, state: 'RUNNING', dispatched: true, dispatch: dispatchInfo };
+        } catch (err) {
+          return {
+            ...task,
+            dispatched: false,
+            dispatchError: err?.message || '无法立即派发任务',
+          };
+        }
+      }
+      return { ...task, dispatched: false };
+    });
     handle('tasks:status', ids => {
       if (!Array.isArray(ids) || ids.length > 24 || ids.some(id => typeof id !== 'string')) {
         throw new Error('Invalid tasks');

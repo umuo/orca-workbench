@@ -209,6 +209,13 @@ export async function runSteerableMastraSession({
       })
     : null;
 
+  if (manuallyAborted) {
+    try { unregister?.(); } catch {}
+    const err = new Error('用户手动停止当前任务');
+    err.code = 'TURN_CANCELLED';
+    throw err;
+  }
+
   try {
     try {
       const initialRes = await session.sendMessage({ content, untilIdle: true });

@@ -162,6 +162,7 @@ export class TurnQueueCoordinator {
       return {
         conversationId: null,
         isBusy: false,
+        workflowRunning: false,
         activeRunId: null,
         activeTurnId: null,
         runningTaskCount: 0,
@@ -198,7 +199,12 @@ export class TurnQueueCoordinator {
 
     const activeTurn = this.activeTurns.get(conversationId) || null;
     const workflowLive = this.workflowLiveByConv.get(conversationId) || null;
-    const workflowRunning = Boolean(latestRunId && this.orchestrator?.isWorkflowRunning?.(latestRunId));
+    const workflowRunning = Boolean(
+      latestRunId
+      && this.orchestrator?.isWorkflowRunning?.(latestRunId)
+      && !this.workflowAbortedByRun.has(latestRunId)
+      && !['CANCELLED', 'CANCELLING', 'COMPLETED'].includes(run?.status),
+    );
     const tasks = run?.tasks || [];
     const approvals = run?.approvals || [];
     const runningTasks = tasks.filter(t => RUNNING_TASK_STATES.has(t.state));
@@ -348,6 +354,7 @@ export class TurnQueueCoordinator {
     return {
       conversationId,
       isBusy,
+      workflowRunning,
       activeRunId,
       activeTurnId,
       runningTaskCount: runningTasks.length,
@@ -464,8 +471,13 @@ export class TurnQueueCoordinator {
 
   attachWorkflowLiveSession(runId, live) {
     if (!runId || !live || typeof live !== 'object') return () => {};
-    let convId = null;
-    try { convId = this.store.getRun(runId)?.conversationId || null; } catch {}
+    let run = null;
+    try { run = this.store.getRun(runId); } catch {}
+    const convId = run?.conversationId || null;
+    if (this.workflowAbortedByRun.has(runId) || ['CANCELLED', 'CANCELLING', 'COMPLETED'].includes(run?.status)) {
+      try { live.abortFn?.(); } catch {}
+      return () => {};
+    }
     if (!convId) return () => {};
 
     const turnId = `wf-${randomUUID()}`;
@@ -490,6 +502,16 @@ export class TurnQueueCoordinator {
         this.#emitExecutionUpdated(convId);
       }
     };
+  }
+
+  onWorkflowStarted(runId) {
+    if (!runId) return;
+    let convId = null;
+    try { convId = this.store.getRun(runId)?.conversationId || null; } catch {}
+    if (!convId) return;
+    this.workflowAbortedByRun.delete(runId);
+    this.manualStopByConv.delete(convId);
+    this.#emitExecutionUpdated(convId);
   }
 
   onWorkflowSettled(runId) {

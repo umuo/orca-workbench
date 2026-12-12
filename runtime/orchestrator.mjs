@@ -16,7 +16,7 @@ export class Orchestrator {
     this.store = store;
     this.getAgents = options.getAgents ?? listAgents;
     this.worktreeBaseDir = options.worktreeBaseDir;
-    this.taskTimeoutMs = options.taskTimeoutMs ?? 120000;
+    this.taskTimeoutMs = options.taskTimeoutMs ?? 300000;
     this.cancelGraceMs = options.cancelGraceMs ?? 5000;
     this.defaultEnablePermissionBridge = options.defaultEnablePermissionBridge === true;
     // Optional `(skillId, projectRoot) => { name, instructions } | null` used for role Skills.
@@ -1027,7 +1027,7 @@ export class Orchestrator {
       const dispatched = await this.dispatchAllReady(runId, options);
       if (!dispatched.length) break;
       const ids = dispatched.map(d => d.taskId);
-      await this.awaitTasks(ids, { timeoutMs: options.timeoutMs ?? 120000 });
+      await this.awaitTasks(ids, { timeoutMs: options.timeoutMs ?? this.taskTimeoutMs });
       const run = this.store.getRun(runId);
       if (['CANCELLED', 'CANCELLING'].includes(run.status)) return run;
     }
@@ -1046,14 +1046,14 @@ export class Orchestrator {
           agents: options.agents,
         });
         await this.dispatchTask(reviewTask.taskId, options);
-        await this.awaitTasks([reviewTask.taskId], { timeoutMs: options.timeoutMs ?? 120000 });
+        await this.awaitTasks([reviewTask.taskId], { timeoutMs: options.timeoutMs ?? this.taskTimeoutMs });
 
         const outcome = this.evaluateReviewOutcome(reviewTask.taskId, { autoCreateRepair: true });
         if (outcome.passed || !outcome.repairTask) break;
 
         // Run repair task, then loop to re-review!
         await this.dispatchTask(outcome.repairTask.taskId, options);
-        await this.awaitTasks([outcome.repairTask.taskId], { timeoutMs: options.timeoutMs ?? 120000 });
+        await this.awaitTasks([outcome.repairTask.taskId], { timeoutMs: options.timeoutMs ?? this.taskTimeoutMs });
       }
     }
 

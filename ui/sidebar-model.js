@@ -378,6 +378,20 @@
       };
     }
 
+    if (draft?.execution?.workflowRunning && !['COMPLETED', 'CANCELLED', 'CANCELLING'].includes(draft?.runStatus)) {
+      return {
+        group: 'active',
+        title,
+        subtitle: withQueueSuffix('Orca 正在监督调度', queuedCount),
+        dot: 'running pulse',
+        badge: '',
+        badgeTone: '',
+        hasTasks: plan.length > 0,
+        runningCount: 0,
+        pendingApprovalCount: 0,
+      };
+    }
+
     const readyQueuedCount = plan.filter(t => t?.state === 'READY' || t?.state === 'BLOCKED').length;
     if (draft?.runStatus === 'RUNNING' && readyQueuedCount > 0) {
       return {
@@ -412,7 +426,16 @@
     let subtitle;
     if (plan.length > 0) {
       const done = plan.filter(t => t?.state === 'SUCCEEDED').length;
-      subtitle = done === plan.length ? `已完成 ${plan.length} 项任务` : `已完成 ${done}/${plan.length} 项任务`;
+      const cancelled = plan.filter(t => t?.state === 'CANCELLED').length;
+      if (done === plan.length) {
+        subtitle = `已完成 ${plan.length} 项任务`;
+      } else if (cancelled > 0) {
+        subtitle = done > 0
+          ? `已完成 ${done}/${plan.length} · ${cancelled} 项已取消`
+          : `已取消（${plan.length} 项任务）`;
+      } else {
+        subtitle = `已完成 ${done}/${plan.length} 项任务`;
+      }
     } else if (Array.isArray(draft?.messages) && draft.messages.length > 0) {
       const turns = Math.max(1, Math.ceil(draft.messages.length / 2));
       subtitle = `${turns} 轮对话`;
@@ -781,7 +804,7 @@
    * Produces ONE unified chat progress summary prioritizing responsible owner,
    * concrete action, round label when helpful, and the single contextual decision CTA.
    */
-  function deriveLiveRunProgress(draft, runDetail = null, { replying = false } = {}) {
+  function deriveLiveRunProgress(draft, runDetail = null, { replying = false, workflowStarting = false } = {}) {
     const tasks = (Array.isArray(runDetail?.tasks) && runDetail.tasks.length)
       ? runDetail.tasks
       : (Array.isArray(draft?.plan) ? draft.plan : []);
@@ -799,6 +822,20 @@
     const runningTasks = tasks.filter(t => RUNNING_TASK_STATES.has(t?.state));
     const failedTasks = tasks.filter(t => t?.state === 'FAILED' || t?.state === 'INTERRUPTED');
     const readyTasks = tasks.filter(t => t?.state === 'READY' || t?.state === 'BLOCKED');
+    const doneTasks = tasks.filter(t => t?.state === 'SUCCEEDED');
+    const cancelledTasks = tasks.filter(t => t?.state === 'CANCELLED');
+    const activeNonTerminalTasks = tasks.filter(t => (
+      ['READY', 'BLOCKED', 'RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED', 'WAITING_APPROVAL'].includes(t?.state)
+    ));
+    const runStatus = runDetail?.status || draft?.runStatus || null;
+    const targetRunId = runDetail?.runId || draft?.runId || null;
+    const execution = runDetail?.execution || draft?.execution || null;
+    const isTerminalRunStatus = ['COMPLETED', 'CANCELLED', 'CANCELLING'].includes(runStatus);
+    const workflowRunning = !isTerminalRunStatus && Boolean(
+      workflowStarting
+      || runDetail?.workflowRunning
+      || (execution?.workflowRunning && (!targetRunId || !execution?.activeRunId || execution.activeRunId === targetRunId)),
+    );
     const delivery = runDetail?.delivery || draft?.delivery || null;
     const deliveryStatus = delivery?.acceptanceStatus || null;
 
@@ -990,25 +1027,6 @@
     }
 
     // Non-workflow runs & direct replying
-    if (failedTasks.length > 0) {
-      const f = failedTasks[0];
-      const owner = f.roleName || f.agent || f.agentId || '任务';
-      return {
-        owner,
-        ownerKey: `failed:${f.taskId}`,
-        roundNo,
-        headline: `${owner}${f.state === 'INTERRUPTED' ? '已中断' : '执行失败'}${totalTasks > 1 ? ` · ${totalTasks} 个任务` : ''}`,
-        dotCls: 'roster-dot failed',
-        pillText: `需处理 (${failedTasks.length})`,
-        pillTone: 'danger',
-        stopLabel: '停止',
-        stopTitle: '停止当前任务',
-        canStop: runningTasks.length > 0,
-        cta,
-        totalTasks,
-      };
-    }
-
     if (runningTasks.length > 0 || activeTests.length > 0) {
       let headline;
       let owner;
@@ -1040,6 +1058,42 @@
         stopTitle: `手动停止当前执行（保留队列）`,
         canStop: true,
         cta: null,
+        totalTasks,
+      };
+    }
+
+    if (workflowRunning) {
+      return {
+        owner: 'Orca',
+        ownerKey: `supervisor:${targetRunId || draft?.id || 'run'}`,
+        roundNo,
+        headline: totalTasks > 0 ? `Orca 正在监督调度 · 已完成 ${doneTasks.length}/${totalTasks}` : 'Orca 正在监督调度',
+        dotCls: 'roster-dot running pulse',
+        pillText: '监督调度中',
+        pillTone: 'info',
+        stopLabel: '停止运行',
+        stopTitle: '停止当前监督流程（保留队列）',
+        canStop: true,
+        cta: null,
+        totalTasks,
+      };
+    }
+
+    if (failedTasks.length > 0) {
+      const f = failedTasks[0];
+      const owner = f.roleName || f.agent || f.agentId || '任务';
+      return {
+        owner,
+        ownerKey: `failed:${f.taskId}`,
+        roundNo,
+        headline: `${owner}${f.state === 'INTERRUPTED' ? '已中断' : '执行失败'}${totalTasks > 1 ? ` · ${totalTasks} 个任务` : ''}`,
+        dotCls: 'roster-dot failed',
+        pillText: `需处理 (${failedTasks.length})`,
+        pillTone: 'danger',
+        stopLabel: '停止',
+        stopTitle: '停止当前任务',
+        canStop: runningTasks.length > 0 || workflowRunning,
+        cta,
         totalTasks,
       };
     }
@@ -1080,12 +1134,16 @@
       };
     }
 
-    if (deliveryStatus === 'accepted' || (totalTasks > 0 && tasks.every(t => t.state === 'SUCCEEDED'))) {
+    if (deliveryStatus === 'accepted' || runStatus === 'COMPLETED' || (totalTasks > 0 && doneTasks.length === totalTasks)) {
+      const allSucceeded = totalTasks > 0 && doneTasks.length === totalTasks;
+      const headline = allSucceeded
+        ? (totalTasks > 1 ? `全部 ${totalTasks} 个任务已完成` : '任务已完成')
+        : (totalTasks > 0 ? `运行已结束 · 已完成 ${doneTasks.length}/${totalTasks}` : '已完成');
       return {
         owner: '已完成',
         ownerKey: 'done',
         roundNo,
-        headline: totalTasks > 1 ? `全部 ${totalTasks} 个任务已完成` : '任务已完成',
+        headline,
         dotCls: 'roster-dot succeeded',
         pillText: deliveryStatus === 'accepted' ? '已验收通过' : '已完成',
         pillTone: 'success',
@@ -1097,16 +1155,40 @@
       };
     }
 
+    if (runStatus === 'CANCELLED' || runStatus === 'CANCELLING' || (totalTasks > 0 && cancelledTasks.length > 0 && activeNonTerminalTasks.length === 0)) {
+      const isPartial = doneTasks.length > 0 && cancelledTasks.length > 0;
+      const headline = isPartial
+        ? `已完成 ${doneTasks.length}/${totalTasks} · ${cancelledTasks.length} 个已取消`
+        : (totalTasks > 1 ? `已停止 · 共 ${totalTasks} 个任务` : '任务已取消');
+      return {
+        owner: isPartial ? '部分完成' : '已取消',
+        ownerKey: isPartial ? 'partial_cancelled' : 'cancelled',
+        roundNo,
+        headline,
+        dotCls: isPartial ? 'roster-dot waiting' : 'roster-dot',
+        pillText: runStatus === 'CANCELLING' ? '停止中' : (isPartial ? '部分完成' : '已取消'),
+        pillTone: 'warn',
+        stopLabel: runStatus === 'CANCELLING' ? '停止中' : '',
+        stopTitle: runStatus === 'CANCELLING' ? '正在停止当前运行' : '',
+        canStop: runStatus === 'CANCELLING',
+        cta: null,
+        totalTasks,
+      };
+    }
+
     if (readyTasks.length > 0) {
       const first = readyTasks[0];
       const owner = first.roleName || first.agent || first.agentId || 'Orca';
+      const headline = doneTasks.length > 0
+        ? `已完成 ${doneTasks.length}/${totalTasks} · ${readyTasks.length} 个待执行（${owner}）`
+        : (totalTasks > 1 ? `${totalTasks} 个任务 · ${readyTasks.length} 个待执行（${owner}）` : `待执行（${owner}）`);
       return {
         owner,
         ownerKey: `ready:${readyTasks.length}`,
         roundNo,
-        headline: totalTasks > 1 ? `${totalTasks} 个任务 · ${readyTasks.length} 个待执行（${owner}）` : `待执行（${owner}）`,
+        headline,
         dotCls: 'roster-dot',
-        pillText: '待执行',
+        pillText: doneTasks.length > 0 ? '待继续' : '待执行',
         pillTone: 'info',
         stopLabel: '',
         stopTitle: '',

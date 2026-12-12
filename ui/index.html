@@ -280,16 +280,33 @@
               <div id="delivery-summary-panel" class="delivery-summary-panel hidden" aria-label="工程交付摘要与验收"></div>
 
               <div id="exec-detail-body" class="exec-detail-body hidden">
-                <div class="agent-turn-head">
-                  <span class="turn-avatar sa-av" aria-hidden="true"></span>
-                  <strong>委派执行详情</strong>
+                <div class="agent-turn-head pipeline-head">
+                  <div class="pipeline-head-left">
+                    <span id="pipeline-status-orb" class="pipeline-orb" aria-hidden="true"></span>
+                    <strong id="pipeline-head-title" class="pipeline-head-title">执行流水线</strong>
+                    <span id="pipeline-head-meta" class="pipeline-head-meta"></span>
+                  </div>
                   <div id="run-controls" class="run-controls hidden">
-                    <button id="btn-run-auto" class="btn-primary small" title="唤醒常驻 Orca 监督循环：并行执行 → 跑测试 → 独立审查 → 定向修复 → 合并审批">⚡ 监督全流程</button>
-                    <button id="btn-run-parallel" class="btn-secondary small">并行执行就绪任务</button>
-                    <button id="btn-run-tests" class="btn-secondary small" title="在当前工作空间/Worktree 中运行项目测试并保存为审查证据">运行测试</button>
-                    <button id="btn-request-review" class="btn-secondary small">发起独立审查</button>
-                    <button id="btn-request-merge" class="btn-secondary small">申请合并</button>
-                    <button id="btn-cancel-run" class="btn-danger-ghost small">停止 Run</button>
+                    <div id="run-primary-slot" class="run-primary-slot"></div>
+                    <div class="run-more-wrap">
+                      <button type="button" id="btn-run-more" class="btn-secondary small btn-icon-only" aria-haspopup="menu" aria-expanded="false" aria-label="更多操作" title="更多操作">
+                        <svg class="ico" viewBox="0 0 16 16" aria-hidden="true">
+                          <circle cx="3.5" cy="8" r="1.15" fill="currentColor" stroke="none"></circle>
+                          <circle cx="8" cy="8" r="1.15" fill="currentColor" stroke="none"></circle>
+                          <circle cx="12.5" cy="8" r="1.15" fill="currentColor" stroke="none"></circle>
+                        </svg>
+                      </button>
+                      <div id="run-controls-menu" class="run-controls-menu hidden" role="menu">
+                        <button type="button" id="btn-run-auto" class="run-menu-item" role="menuitem" title="唤醒常驻 Orca 监督循环：执行 → 跑测试 → 独立审查 → 定向修复 → 合并审批">开始执行全流程</button>
+                        <button type="button" id="btn-run-parallel" class="run-menu-item" role="menuitem">执行就绪任务</button>
+                        <button type="button" id="btn-run-tests" class="run-menu-item" role="menuitem" title="在当前工作空间/Worktree 中运行项目测试并保存为审查证据">运行项目测试</button>
+                        <button type="button" id="btn-request-review" class="run-menu-item" role="menuitem">发起独立审查</button>
+                        <button type="button" id="btn-request-merge" class="run-menu-item" role="menuitem">申请合并到主分支</button>
+                        <button type="button" id="btn-toggle-grid-view" class="run-menu-item hidden" role="menuitem">切换到并行多窗视图</button>
+                        <div class="run-menu-sep" role="separator"></div>
+                        <button type="button" id="btn-cancel-run" class="run-menu-item danger" role="menuitem">停止 Run</button>
+                      </div>
+                    </div>
                   </div>
                 </div>
 
@@ -304,15 +321,15 @@
                 <div id="concurrent-bar" class="concurrent-bar hidden">
                   <div id="agent-filters" class="agent-filters" role="tablist" aria-label="按状态筛选并发 Agent"></div>
                   <div id="agent-view-mode" class="segmented compact-seg" role="radiogroup" aria-label="并发视图模式">
-                    <button type="button" data-mode="split" class="active">列表 + 详情</button>
+                    <button type="button" data-mode="split" class="active">流水线</button>
                     <button type="button" data-mode="grid">并行多窗</button>
                   </div>
                 </div>
 
-                <!-- Master-Detail Split View: Left Concurrent Agent List + Right Live Execution Process -->
-                <div id="agents-split" class="agents-split hidden">
-                  <div id="agents-roster" class="agents-roster" role="listbox" aria-label="并发 Agent 列表"></div>
-                  <div id="agent-detail" class="agent-detail" aria-live="polite"></div>
+                <!-- Pipeline Accordion Container (preserves #agents-roster and #agent-detail for E2E) -->
+                <div id="agents-split" class="agents-split pipeline-shell hidden">
+                  <div id="agents-roster" class="agents-roster pipeline-list" role="listbox" aria-label="任务流水线列表"></div>
+                  <div id="agent-detail" class="agent-detail pipeline-body" aria-live="polite"></div>
                 </div>
 
                 <!-- Side-by-Side Concurrent Grid View -->
@@ -1129,10 +1146,10 @@
 
             <div class="setting-row">
               <div class="setting-info">
-                <strong>子任务执行超时（秒）</strong>
-                <span>单个子 Agent 进程超时后将标记为中断待核查（30–600）。</span>
+                <strong>子任务无响应超时（秒）</strong>
+                <span>子 Agent 持续工作时会自动续期；仅在连续无进展超过该时长后标记为中断待核查（30–1800）。</span>
               </div>
-              <input id="set-task-timeout" class="setting-control num-control" type="number" min="30" max="600" step="10">
+              <input id="set-task-timeout" class="setting-control num-control" type="number" min="30" max="1800" step="10">
             </div>
 
             <div class="setting-row">

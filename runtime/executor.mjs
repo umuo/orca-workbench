@@ -452,35 +452,75 @@ export async function dispatch(store, id, options = {}) {
       stopping: false,
       forceKilled: false,
       startedAtMs,
+      lastActivityAt: startedAtMs,
       donePromise: null,
     };
     workers.set(id, worker);
 
     let reply;
     let timedOut = false;
-    const timeoutMs = options.timeoutMs ?? 120000;
-    let remainingMs = timeoutMs;
-    let timerStartedAt = null;
-    let timer = null;
+    let timeoutKind = null;
+    const idleTimeoutMs = options.timeoutMs ?? 300000;
+    const maxTotalMs = options.maxTotalMs ?? Math.max(idleTimeoutMs * 6, 30 * 60 * 1000);
+    let remainingTotalMs = maxTotalMs;
+    let totalStartedAt = null;
+    let idleTimer = null;
+    let totalTimer = null;
+    let pausedForApproval = false;
+
+    const clearTimers = () => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      if (totalTimer) {
+        clearTimeout(totalTimer);
+        totalTimer = null;
+      }
+    };
+
+    const triggerTimeout = kind => {
+      if (worker.stopping || timedOut) return;
+      timedOut = true;
+      timeoutKind = kind;
+      clearTimers();
+      try { process.kill(-child.pid, 'SIGKILL'); } catch {}
+    };
+
+    const resetIdleTimer = () => {
+      worker.lastActivityAt = Date.now();
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      if (pausedForApproval || worker.stopping || timedOut || !(idleTimeoutMs > 0)) return;
+      idleTimer = setTimeout(() => triggerTimeout('idle'), idleTimeoutMs);
+    };
 
     const pauseTimer = () => {
-      if (timer) {
-        clearTimeout(timer);
-        timer = null;
-        if (timerStartedAt !== null) {
-          remainingMs = Math.max(1000, remainingMs - (Date.now() - timerStartedAt));
-          timerStartedAt = null;
+      pausedForApproval = true;
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      if (totalTimer) {
+        clearTimeout(totalTimer);
+        totalTimer = null;
+        if (totalStartedAt !== null) {
+          remainingTotalMs = Math.max(1000, remainingTotalMs - (Date.now() - totalStartedAt));
+          totalStartedAt = null;
         }
       }
     };
 
     const resumeTimer = () => {
-      if (timer || worker.stopping || timedOut) return;
-      timerStartedAt = Date.now();
-      timer = setTimeout(() => {
-        timedOut = true;
-        try { process.kill(-child.pid, 'SIGKILL'); } catch {}
-      }, remainingMs);
+      if (worker.stopping || timedOut) return;
+      pausedForApproval = false;
+      resetIdleTimer();
+      if (!totalTimer && remainingTotalMs > 0) {
+        totalStartedAt = Date.now();
+        totalTimer = setTimeout(() => triggerTimeout('total'), remainingTotalMs);
+      }
     };
 
     worker.pauseTimer = pauseTimer;
@@ -489,12 +529,17 @@ export async function dispatch(store, id, options = {}) {
 
     child.on('message', message => {
       if (!message || typeof message !== 'object') return;
+      if (['session', 'activity', 'tool', 'heartbeat', 'permission_auto_approved', 'permission_denied'].includes(message.type)) {
+        resetIdleTimer();
+      }
       try {
         if (message.session) {
           store.db.prepare('UPDATE sa_attempts SET session=? WHERE id=?').run(message.session, attempt);
         }
         if (message.type === 'session') {
           store.event(id, attempt, 'session.opened', { sessionRef: message.session });
+        } else if (message.type === 'heartbeat') {
+          // Heartbeat keepalive only — idle timer already reset above.
         } else if (message.type === 'activity') {
           store.event(id, attempt, 'message.delta', { text: redactText(message.text) });
         } else if (message.type === 'tool') {
@@ -590,7 +635,7 @@ export async function dispatch(store, id, options = {}) {
         workers.delete(id);
         clearPendingPermissionsForTask(store, id);
         clearTimeout(worker.grace);
-        worker.pauseTimer?.();
+        clearTimers();
         const endedAtMs = Date.now();
         try {
           let taskExists = true;
@@ -622,7 +667,9 @@ export async function dispatch(store, id, options = {}) {
             finalResult = reply.text;
           } else if (timedOut) {
             finalState = 'INTERRUPTED';
-            finalResult = '执行超时，状态标记为中断待核查。';
+            finalResult = timeoutKind === 'total'
+              ? `任务运行超过最长总时长上限（${Math.max(1, Math.round(maxTotalMs / 60000))} 分钟），状态标记为中断待核查。`
+              : `任务连续无响应超时（>${Math.max(1, Math.round(idleTimeoutMs / 1000))}s 无新进度），状态标记为中断待核查。`;
           } else {
             finalState = 'FAILED';
             finalResult = reply?.error
@@ -794,7 +841,7 @@ export async function dispatchParallel(store, taskIds, options = {}) {
 
 const TERMINAL_OR_WAITING = new Set(['SUCCEEDED', 'FAILED', 'INTERRUPTED', 'CANCELLED', 'WAITING_APPROVAL']);
 
-export function awaitTasks(store, taskIds, { timeoutMs = 120000 } = {}) {
+export function awaitTasks(store, taskIds, { timeoutMs = 300000, maxTotalMs } = {}) {
   const targets = new Set(taskIds);
   function allSettled() {
     return [...targets].every(id => TERMINAL_OR_WAITING.has(store.get(id).state));
@@ -802,20 +849,57 @@ export function awaitTasks(store, taskIds, { timeoutMs = 120000 } = {}) {
   if (allSettled()) {
     return Promise.resolve([...targets].map(id => store.get(id)));
   }
+  const ceilingMs = maxTotalMs ?? Math.max(timeoutMs * 6, 30 * 60 * 1000);
   return new Promise((resolve, reject) => {
-    let timer;
-    const unsubscribe = store.subscribe(evt => {
-      if (evt.type === 'task.updated' && targets.has(evt.taskId) && allSettled()) {
-        clearTimeout(timer);
-        unsubscribe();
-        resolve([...targets].map(id => store.get(id)));
+    let idleTimer = null;
+    let totalTimer = null;
+    const cleanup = () => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
       }
-    });
-    timer = setTimeout(() => {
+      if (totalTimer) {
+        clearTimeout(totalTimer);
+        totalTimer = null;
+      }
       unsubscribe();
+    };
+    const onTimeout = () => {
+      cleanup();
       const err = new Error('Timed out waiting for tasks');
       err.code = 'AWAIT_TIMEOUT';
       reject(err);
-    }, timeoutMs);
+    };
+    const onIdleCheck = () => {
+      const now = Date.now();
+      let maxRemaining = 0;
+      for (const tid of targets) {
+        const w = workers.get(tid);
+        if (w && !w.stopping && Number.isFinite(w.lastActivityAt)) {
+          const remaining = timeoutMs - (now - w.lastActivityAt);
+          if (remaining > maxRemaining) maxRemaining = remaining;
+        }
+      }
+      if (maxRemaining > 0 && timeoutMs > 0) {
+        idleTimer = setTimeout(onIdleCheck, Math.max(100, maxRemaining));
+        return;
+      }
+      onTimeout();
+    };
+    const resetIdle = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = timeoutMs > 0 ? setTimeout(onIdleCheck, timeoutMs) : null;
+    };
+    const unsubscribe = store.subscribe(evt => {
+      if (!evt?.taskId || !targets.has(evt.taskId)) return;
+      if (evt.type === 'task.updated' && allSettled()) {
+        cleanup();
+        resolve([...targets].map(id => store.get(id)));
+        return;
+      }
+      resetIdle();
+    });
+    resetIdle();
+    totalTimer = ceilingMs > 0 ? setTimeout(onTimeout, ceilingMs) : null;
   });
 }

@@ -7,6 +7,7 @@ export function registerConversationsIpc({
   activeDirectConversations,
   turnQueue,
   cancelRun,
+  isWorkflowRunning = null,
 }) {
   handle('conversations:set_modes', (conversationId, modes = {}) => {
     if (typeof conversationId !== 'string' || !conversationId) throw new Error('Invalid conversationId');
@@ -44,6 +45,7 @@ export function registerConversationsIpc({
     ...rec,
     projectRoot: rec.projectRoot ? canonicalDir(rec.projectRoot) : null,
     isReplying: activeDirectConversations.has(rec.id),
+    workflowRunning: Boolean(rec.runId && isWorkflowRunning?.(rec.runId)),
     execution: turnQueue.getExecutionState(rec.id),
   })));
   handle('runs:get', runId => {
@@ -51,6 +53,7 @@ export function registerConversationsIpc({
     const run = store.getRun(runId);
     return {
       ...run,
+      workflowRunning: Boolean(isWorkflowRunning?.(runId)),
       execution: run.conversationId ? turnQueue.getExecutionState(run.conversationId) : null,
     };
   });

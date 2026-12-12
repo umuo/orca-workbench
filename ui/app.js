@@ -306,7 +306,7 @@ let appSettings = {
   maxRepairRounds: 2,
   maxTasksPerRun: 12,
   planningTimeoutSec: 120,
-  taskTimeoutSec: 120,
+  taskTimeoutSec: 300,
   autoDispatchReady: false,
   defaultTaskMode: 'read-only',
   defaultRuntimeMode: 'auto-accept-edits',
@@ -567,6 +567,7 @@ let lastExpandedDetailSig = '';
 let saveStatusTimer = null;
 let activeConfirmDialog = null;
 const deletingThreadIds = new Set();
+const startingWorkflowRunIds = new Set();
 const workspaceScrollTopByConv = new Map();
 const knownMessageKeysByConv = new Map();
 const hydratedConversations = new Set();
@@ -2063,7 +2064,9 @@ function createPluginViewHostApi(viewDef, viewRecord) {
     },
     retryTask: async (taskId, expectedVersion) => {
       requireCap('tasks:control');
-      return window.desktop.retry(taskId, expectedVersion);
+      const res = await window.desktop.retry(taskId, expectedVersion);
+      if (res?.dispatchError) throw new Error(res.dispatchError);
+      return res;
     },
     setAutopilotMode: async enabled => {
       requireCap('tasks:control');
@@ -2971,7 +2974,10 @@ async function triggerWorkspaceTests() {
   }
 }
 el('run-tests-btn').onclick = () => void triggerWorkspaceTests();
-el('btn-run-tests').onclick = () => void triggerWorkspaceTests();
+el('btn-run-tests').onclick = () => {
+  closeRunControlsMenu();
+  void triggerWorkspaceTests();
+};
 
 window.desktop.onWorkspaceChanged(() => {
   void refreshProject();
@@ -4380,6 +4386,9 @@ function formatElapsed(startedAt, endedAt) {
 }
 
 function getTaskLiveText(item) {
+  if (['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED'].includes(item.state)) {
+    return liveStreamByTask.get(item.taskId) || item.activity || '';
+  }
   return item.result || liveStreamByTask.get(item.taskId) || item.activity || '';
 }
 
@@ -4392,8 +4401,155 @@ function matchesAgentFilter(task, filter) {
   return true;
 }
 
+let pipelineCollapsed = false;
+let pipelineUiRev = 0;
+const pipelineDisclosureOpen = new Map();
+
+function makePipelineSvg(kind) {
+  const ns = 'http://www.w3.org/2000/svg';
+  const svg = document.createElementNS(ns, 'svg');
+  svg.setAttribute('class', 'ico');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('aria-hidden', 'true');
+  const add = (tag, attrs) => {
+    const node = document.createElementNS(ns, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    svg.append(node);
+  };
+  if (kind === 'play') {
+    add('polygon', { points: '5,3.5 13,8 5,12.5', fill: 'currentColor', stroke: 'none' });
+  } else if (kind === 'stop') {
+    add('rect', { x: '4', y: '4', width: '8', height: '8', rx: '1.5', fill: 'currentColor', stroke: 'none' });
+  } else if (kind === 'merge') {
+    add('circle', { cx: '4.5', cy: '4', r: '1.5' });
+    add('circle', { cx: '4.5', cy: '12', r: '1.5' });
+    add('circle', { cx: '11.5', cy: '8', r: '1.5' });
+    add('path', { d: 'M4.5 5.5v5M10 8H7.5A3 3 0 0 1 4.5 5' });
+  } else if (kind === 'check') {
+    add('path', { d: 'M3.5 8.5l3 3 6-6.5' });
+  } else if (kind === 'chevDown') {
+    add('path', { d: 'M4.5 6.25L8 9.75l3.5-3.5' });
+  } else if (kind === 'chevRight') {
+    add('path', { d: 'M6.25 4.5L9.75 8l-3.5 3.5' });
+  } else if (kind === 'branch') {
+    add('path', { d: 'M5 3v10M5 6.5c3 0 6-.5 6-3.5M11 3v4.5A2.5 2.5 0 0 1 8.5 10H5' });
+  }
+  return svg;
+}
+
+const PIPELINE_IGNORED_TASK_EVENTS = new Set([
+  'message.delta',
+  'usage.updated',
+  'conversation.message',
+  'run.updated',
+  'plan.created',
+  'task.created',
+]);
+
+function extractPipelineOneliner(rawText) {
+  const text = String(rawText || '').trim().replace(/\s+/g, ' ');
+  if (!text) return '';
+  const listStart = text.search(/(?:^|[\s：:；;。，,])\d{1,2}(?:\s*[)）]|\.(?!\d))\s+/);
+  if (listStart > 0) {
+    const prefix = text.slice(0, listStart).replace(/[：:；;，,\s]+$/, '').trim();
+    if (prefix.length >= 12) {
+      return prefix.length > 240 ? `${prefix.slice(0, 237)}…` : prefix;
+    }
+  }
+  const firstSentence = text.split(/[。\n]/)[0].trim() || text;
+  return firstSentence.length > 140 ? `${firstSentence.slice(0, 137)}…` : firstSentence;
+}
+
+function parseStructuredSpecs(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text) return { intro: '', items: [] };
+  const markerRe = /(?:^|[\s：:；;。，,])(\d{1,2})(?:\s*[)）]|\.(?!\d))\s+/g;
+  const matches = [];
+  let m;
+  while ((m = markerRe.exec(text)) !== null) {
+    const numStart = m[0].search(/\d/);
+    const idx = m.index + (numStart >= 0 ? numStart : 0);
+    matches.push({ idx, end: m.index + m[0].length });
+  }
+  if (matches.length >= 2) {
+    const intro = text.slice(0, matches[0].idx).replace(/[：:；;，,\s]+$/, '').trim();
+    const items = matches.map((cur, i) => {
+      const nextIdx = i + 1 < matches.length ? matches[i + 1].idx : text.length;
+      return text.slice(cur.end, nextIdx).replace(/[；;。\s]+$/, '').trim();
+    }).filter(Boolean);
+    if (items.length >= 2) return { intro, items };
+  }
+  const lines = text.split(/\n+/).map(s => s.replace(/^[-*•]\s+/, '').trim()).filter(Boolean);
+  if (lines.length >= 2) {
+    return { intro: '', items: lines };
+  }
+  return { intro: '', items: [text] };
+}
+
+const PIPELINE_CODE_TOKEN_RE = /`([^`]+)`|((?:GET|POST|PUT|DELETE|PATCH)(?:\/(?:GET|POST|PUT|DELETE|PATCH))*\s+\/[a-zA-Z0-9_./:-]+)|((?<=^|[\s（(，,：:、])\/(?:api|v\d+)\/[a-zA-Z0-9_./:-]+)|((?:[a-zA-Z0-9_.-]+\/)+[a-zA-Z0-9_.*-]+)|((?<=^|[\s（(，,：:、])\.[a-zA-Z][a-zA-Z0-9_-]{1,20}\b)|(\b(?:package\.json|tsconfig\.json|next\.config(?:\.\w+)?)\b)|(\b(?:npm|pnpm|yarn|npx) (?:run )?[a-zA-Z0-9:_-]+\b)/g;
+
+function appendInlineCodeText(parent, rawText) {
+  const text = String(rawText || '');
+  if (!text) return;
+  let lastIdx = 0;
+  PIPELINE_CODE_TOKEN_RE.lastIndex = 0;
+  let match;
+  while ((match = PIPELINE_CODE_TOKEN_RE.exec(text)) !== null) {
+    const full = match[0];
+    if (match.index > lastIdx) {
+      parent.append(document.createTextNode(text.slice(lastIdx, match.index)));
+    }
+    const codeEl = document.createElement('code');
+    codeEl.textContent = match[1] !== undefined ? match[1] : full;
+    parent.append(codeEl);
+    lastIdx = match.index + full.length;
+  }
+  if (lastIdx < text.length) {
+    parent.append(document.createTextNode(text.slice(lastIdx)));
+  }
+}
+
+function computePipelineStages(tasks = []) {
+  if (!tasks.length) return [];
+  const byKey = new Map();
+  for (const t of tasks) {
+    const k = t.planKey || t.id;
+    if (k) byKey.set(k, t);
+  }
+  const depthByKey = new Map();
+  const visiting = new Set();
+  const getDepth = key => {
+    if (depthByKey.has(key)) return depthByKey.get(key);
+    if (visiting.has(key)) return 0;
+    visiting.add(key);
+    const t = byKey.get(key);
+    let maxDep = -1;
+    if (t && Array.isArray(t.dependsOn)) {
+      for (const d of t.dependsOn) {
+        if (byKey.has(d)) maxDep = Math.max(maxDep, getDepth(d));
+      }
+    }
+    visiting.delete(key);
+    const depth = maxDep + 1;
+    depthByKey.set(key, depth);
+    return depth;
+  };
+  const groups = new Map();
+  for (const t of tasks) {
+    const k = t.planKey || t.id;
+    const d = k ? getDepth(k) : 0;
+    if (!groups.has(d)) groups.set(d, []);
+    groups.get(d).push(t);
+  }
+  return [...groups.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([depth, items]) => ({ depth, tasks: items, isParallel: items.length > 1 }));
+}
+
 function selectAgentTask(taskId, forceSplit = false, expandPanel = false) {
   selectedTaskId = taskId;
+  pipelineCollapsed = false;
+  pipelineUiRev++;
   if (forceSplit && agentViewMode !== 'split') {
     agentViewMode = 'split';
     localStorage.setItem('super-agent.agentViewMode', 'split');
@@ -4426,6 +4582,34 @@ for (const btn of el('agent-view-mode').querySelectorAll('button')) {
     localStorage.setItem('super-agent.agentViewMode', agentViewMode);
     displayDrafts();
   };
+}
+
+async function retryTaskAndRefresh(taskId, version, draft = null) {
+  liveStreamByTask.delete(taskId);
+  const res = await window.desktop.retry(taskId, version);
+  if (res?.dispatchError) {
+    if (draft) draft.error = `任务已重置为待执行，但立即派发失败：${res.dispatchError}`;
+    showSaveStatus(`派发失败：${res.dispatchError}`, { duration: 3000 });
+  } else {
+    if (draft) delete draft.error;
+    if (res?.dispatched) showSaveStatus('已重新开始执行任务', { duration: 1800 });
+  }
+  await refreshActiveRun();
+  return res;
+}
+
+async function handleRetryButtonClick(retryBtn, taskId, version, draft = null) {
+  const prevLabel = retryBtn.textContent;
+  retryBtn.disabled = true;
+  retryBtn.textContent = '重试中…';
+  try {
+    await retryTaskAndRefresh(taskId, version, draft);
+  } catch (err) {
+    if (draft) draft.error = `重试失败：${err.message}`;
+    retryBtn.disabled = false;
+    retryBtn.textContent = prevLabel;
+    await refreshActiveRun();
+  }
 }
 
 function buildTaskActions(item, draft, includeInspectBtn = false) {
@@ -4462,12 +4646,7 @@ function buildTaskActions(item, draft, includeInspectBtn = false) {
     const retryBtn = document.createElement('button');
     retryBtn.className = 'btn-secondary small';
     retryBtn.textContent = `重试 (${(item.retryCount ?? 0) + 1}/${item.maxRetries ?? 2})`;
-    retryBtn.onclick = async () => {
-      retryBtn.disabled = true;
-      try { await window.desktop.retry(item.taskId, item.version); }
-      catch (err) { draft.error = `重试失败：${err.message}`; }
-      await refreshActiveRun();
-    };
+    retryBtn.onclick = () => void handleRetryButtonClick(retryBtn, item.taskId, item.version, draft);
     actions.append(retryBtn);
   }
 
@@ -4529,6 +4708,15 @@ function formatEventStep(evt) {
   if (evt.type === 'approval.resolved') {
     return { time, badge: 'APPROVED', cls: evt.payload?.decision === 'approved' ? 'done' : 'err', desc: `审批结果：${evt.payload?.decision}` };
   }
+  if (evt.type === 'permission.auto_approved') {
+    return { time, badge: 'AUTO ✓', cls: 'done', desc: `自动放行 · ${evt.payload?.toolName || evt.payload?.category || '操作'}` };
+  }
+  if (evt.type === 'permission.denied') {
+    return { time, badge: 'DENIED', cls: 'err', desc: `已拒绝权限 · ${evt.payload?.toolName || evt.payload?.reason || '操作'}` };
+  }
+  if (evt.type === 'task.message_queued') {
+    return { time, badge: 'MSG', cls: '', desc: `已下发补充指令：${String(evt.payload?.text || '').slice(0, 80)}` };
+  }
   if (evt.type === 'task.created') {
     return { time, badge: 'CREATED', cls: '', desc: `已加入任务图（初始状态：${STATE_LABELS[evt.payload?.state] || evt.payload?.state || ''}）` };
   }
@@ -4542,204 +4730,208 @@ function formatEventStep(evt) {
   return { time, badge: evt.type, cls: '', desc: JSON.stringify(evt.payload || {}).slice(0, 100) };
 }
 
+function buildPipelineDisclosure(taskId, kind, labelText, rawText, defaultOpen, { omitIntro = false } = {}) {
+  const parsed = parseStructuredSpecs(rawText);
+  if (!parsed.items.length) return null;
+  const mapKey = `${taskId || 'draft'}:${kind}`;
+  const isOpen = pipelineDisclosureOpen.has(mapKey)
+    ? Boolean(pipelineDisclosureOpen.get(mapKey))
+    : Boolean(defaultOpen);
+
+  const box = document.createElement('div');
+  box.className = `pipeline-disclosure${isOpen ? ' open' : ''}`;
+
+  const toggle = document.createElement('button');
+  toggle.type = 'button';
+  toggle.className = 'pipeline-disclosure-btn';
+  toggle.setAttribute('aria-expanded', String(isOpen));
+  const caret = makePipelineSvg('chevRight');
+  caret.classList.add('pipeline-disclosure-caret');
+  const titleText = parsed.items.length > 1
+    ? `${labelText}（${parsed.items.length} 项）`
+    : labelText;
+  toggle.append(caret, document.createTextNode(titleText));
+  toggle.onclick = e => {
+    e.stopPropagation();
+    const nextOpen = !box.classList.contains('open');
+    pipelineDisclosureOpen.set(mapKey, nextOpen);
+    pipelineUiRev++;
+    box.classList.toggle('open', nextOpen);
+    toggle.setAttribute('aria-expanded', String(nextOpen));
+  };
+  box.append(toggle);
+
+  const content = document.createElement('div');
+  content.className = 'pipeline-disclosure-content';
+
+  if (parsed.items.length > 1) {
+    if (parsed.intro && (!omitIntro || parsed.intro.length > 240)) {
+      const introEl = document.createElement('div');
+      introEl.className = 'pipeline-spec-intro';
+      appendInlineCodeText(introEl, parsed.intro);
+      content.append(introEl);
+    }
+    const ol = document.createElement('ol');
+    ol.className = 'pipeline-spec-list';
+    parsed.items.forEach((entry, idx) => {
+      const li = document.createElement('li');
+      const num = document.createElement('span');
+      num.className = 'pipeline-spec-num';
+      num.textContent = `${idx + 1}.`;
+      const body = document.createElement('span');
+      appendInlineCodeText(body, entry);
+      li.append(num, body);
+      ol.append(li);
+    });
+    content.append(ol);
+  } else {
+    const p = document.createElement('div');
+    p.className = 'pipeline-spec-single';
+    appendInlineCodeText(p, parsed.items[0]);
+    content.append(p);
+  }
+
+  box.append(content);
+  return box;
+}
+
 function renderAgentDetail(item, allTasks, draft) {
   const container = el('agent-detail');
+  if (!container) return;
   container.dataset.taskId = item?.taskId || '';
   container.dataset.runId = item?.runId || '';
   if (!item) {
-    const empty = document.createElement('div');
-    empty.className = 'diff-empty';
-    empty.textContent = '在左侧列表选择任意 Agent，查看它的独立执行步骤、工具调用与实时流式输出。';
-    container.replaceChildren(empty);
+    container.replaceChildren();
     return;
   }
 
   const dotInfo = taskDotInfo(item.state);
-  const head = document.createElement('div');
-  head.className = 'detail-head';
+  const ws = (activeRunDetail?.workspaces || []).find(w => w.taskId === item.taskId);
+  const taskEvents = eventStream.filter(
+    e => e.taskId === item.taskId && !PIPELINE_IGNORED_TASK_EVENTS.has(e.type),
+  );
+  const liveText = getTaskLiveText(item);
+  const hasLiveOrDone = dotInfo.active || Boolean(liveText) || taskEvents.length > 0 || item.state === 'SUCCEEDED' || ['FAILED', 'INTERRUPTED'].includes(item.state);
 
-  const titleGroup = document.createElement('div');
-  titleGroup.className = 'detail-title-group';
+  const children = [];
 
-  const titleRow = document.createElement('div');
-  titleRow.className = 'detail-title-row';
-
-  const dot = document.createElement('span');
-  dot.className = `roster-dot ${dotInfo.cls}`;
-  const h3 = document.createElement('h3');
-  h3.textContent = item.roleName ? `@${item.roleName} · ${item.planKey || item.id}` : (item.planKey || item.id);
-  titleRow.append(dot, h3);
-
-  const ownerPill = document.createElement('span');
-  ownerPill.className = 'pill';
-  ownerPill.textContent = item.agent || item.agentId;
-  const kindPill = document.createElement('span');
-  kindPill.className = 'pill';
-  kindPill.textContent = KIND_LABELS[item.kind] || item.kind || '执行';
-  const modePill = document.createElement('span');
-  modePill.className = 'pill';
-  modePill.textContent = item.mode === 'workspace-write' ? '隔离 Worktree' : '只读';
-  const statePill = document.createElement('span');
-  statePill.className = 'pill ' + (STATE_TONE[item.state] || '');
-  statePill.textContent = STATE_LABELS[item.state] || item.state;
-  titleRow.append(ownerPill, kindPill, modePill, statePill);
-
-  if (isViewingHistoricalRun(draft)) {
-    const histPill = document.createElement('span');
-    histPill.className = 'pill warn';
-    histPill.textContent = '历史轮次';
-    titleRow.append(histPill);
-  }
-
-  if (item.state === 'SUCCEEDED' || (item.acceptanceState && item.acceptanceState !== 'pending')) {
-    const accPill = document.createElement('span');
-    const accTone = item.acceptanceState === 'passed' ? 'success' : item.acceptanceState === 'failed' ? 'danger' : 'warn';
-    accPill.className = `pill ${accTone}`;
-    accPill.textContent = ACCEPTANCE_LABELS[item.acceptanceState] || item.acceptanceState;
-    titleRow.append(accPill);
-  }
-
-  const metaStrip = document.createElement('div');
-  metaStrip.className = 'detail-meta-strip';
   if (isViewingHistoricalRun(draft)) {
     const runGoal = (activeRunDetail?.runId === item.runId ? activeRunDetail?.goal : inspectedRunOverride?.goal) || '';
     if (runGoal) {
-      const gEl = document.createElement('span');
-      gEl.textContent = `轮次目标：${runGoal.slice(0, 60)}`;
-      metaStrip.append(gEl);
-    }
-  }
-  if (item.startedAt) {
-    const elapsedEl = document.createElement('span');
-    if (dotInfo.active) elapsedEl.dataset.elapsedStart = item.startedAt;
-    elapsedEl.textContent = `耗时 ${formatElapsed(item.startedAt, dotInfo.active ? null : item.endedAt)}`;
-    metaStrip.append(elapsedEl);
-  }
-  if (item.sessionRef) {
-    const sEl = document.createElement('span');
-    sEl.textContent = `Session ${item.sessionRef}`;
-    metaStrip.append(sEl);
-  }
-  if (item.attemptNo) {
-    const aEl = document.createElement('span');
-    aEl.textContent = `Attempt #${item.attemptNo}`;
-    metaStrip.append(aEl);
-  }
-  const ws = (activeRunDetail?.workspaces || []).find(w => w.taskId === item.taskId);
-  if (ws?.branch) {
-    const bEl = document.createElement('span');
-    bEl.textContent = `⎇ ${ws.branch}`;
-    metaStrip.append(bEl);
-  }
-  if (item.dependsOn?.length) {
-    const depLabel = document.createElement('span');
-    depLabel.textContent = '依赖:';
-    metaStrip.append(depLabel);
-    for (const depKey of item.dependsOn) {
-      const depTask = allTasks.find(t => (t.planKey || t.id) === depKey);
-      const jump = document.createElement('button');
-      jump.type = 'button';
-      jump.className = 'dep-jump';
-      jump.textContent = `← ${depKey}`;
-      if (depTask?.taskId) jump.onclick = () => selectAgentTask(depTask.taskId, true);
-      metaStrip.append(jump);
+      const histRow = document.createElement('div');
+      histRow.className = 'pipeline-meta-note';
+      histRow.textContent = `历史轮次目标：${runGoal.slice(0, 90)}`;
+      children.push(histRow);
     }
   }
 
-  titleGroup.append(titleRow, metaStrip);
-  const actions = buildTaskActions(item, draft, false);
-  actions.style.marginTop = '0';
-  head.append(titleGroup, actions);
-
-  // Brief (Objective + Acceptance)
-  const brief = document.createElement('div');
-  brief.className = 'detail-brief';
-  const objText = document.createElement('div');
-  objText.textContent = item.objective || item.task;
-  brief.append(objText);
-  if (item.acceptance) {
-    const accText = document.createElement('div');
-    accText.className = 'brief-acc';
-    accText.textContent = `验收标准 · ${item.acceptance}`;
-    brief.append(accText);
-  }
   if (item.waitingReason) {
-    const waitText = document.createElement('div');
-    waitText.className = 'brief-acc';
-    waitText.textContent = `等待原因 · ${item.waitingReason}`;
-    brief.append(waitText);
+    const waitNote = document.createElement('div');
+    waitNote.className = 'pipeline-meta-note warn';
+    waitNote.textContent = `等待原因：${item.waitingReason}`;
+    children.push(waitNote);
   }
 
-  // Per-Agent Step / Event Timeline
-  const taskEvents = eventStream.filter(e => e.taskId === item.taskId && e.type !== 'message.delta' && e.type !== 'usage.updated');
-  const stepBlock = document.createElement('div');
-  const stepLabel = document.createElement('div');
-  stepLabel.className = 'detail-section-label';
-  const stepTitle = document.createElement('span');
-  stepTitle.textContent = '执行步骤与事件轨迹';
-  const stepCount = document.createElement('span');
-  stepCount.textContent = `${taskEvents.length} 条`;
-  stepLabel.append(stepTitle, stepCount);
-  stepBlock.append(stepLabel);
+  if (hasLiveOrDone) {
+    if (item.state === 'SUCCEEDED' || ['FAILED', 'INTERRUPTED'].includes(item.state) || ws?.branch || item.sessionRef) {
+      const strip = document.createElement('div');
+      strip.className = 'pipeline-result-strip';
+      if (item.state === 'SUCCEEDED') {
+        const badge = document.createElement('strong');
+        badge.className = item.acceptanceState === 'failed' ? 'tone-danger' : 'tone-success';
+        badge.textContent = item.acceptanceState === 'passed' ? '✓ 验收通过' : item.acceptanceState === 'failed' ? '✕ 审查未通过' : '✓ 已完成';
+        strip.append(badge);
+      } else if (['FAILED', 'INTERRUPTED'].includes(item.state)) {
+        const badge = document.createElement('strong');
+        badge.className = 'tone-danger';
+        badge.textContent = STATE_LABELS[item.state] || item.state;
+        strip.append(badge);
+      }
+      if (item.startedAt) {
+        const dur = document.createElement('span');
+        if (dotInfo.active) dur.dataset.elapsedStart = item.startedAt;
+        dur.textContent = `耗时 ${formatElapsed(item.startedAt, dotInfo.active ? null : item.endedAt)}`;
+        strip.append(dur);
+      }
+      if (ws?.branch) {
+        const br = document.createElement('span');
+        br.className = 'pipeline-mono-meta';
+        br.append(makePipelineSvg('branch'), document.createTextNode(` ${ws.branch}`));
+        strip.append(br);
+      }
+      if (item.sessionRef) {
+        const sess = document.createElement('span');
+        sess.className = 'pipeline-mono-meta';
+        sess.textContent = `Session ${String(item.sessionRef).slice(0, 12)}`;
+        strip.append(sess);
+      }
+      if (strip.childNodes.length) children.push(strip);
+    }
 
-  const timeline = document.createElement('div');
-  timeline.className = 'step-timeline';
-  if (!taskEvents.length) {
-    const row = document.createElement('div');
-    row.className = 'step-row';
-    const desc = document.createElement('span');
-    desc.className = 'step-desc';
-    desc.textContent = '尚未开始执行，点击上方「执行任务」或「并行执行就绪任务」启动。';
-    row.append(desc);
-    timeline.append(row);
-  } else {
-    timeline.replaceChildren(...taskEvents.map(evt => {
-      const info = formatEventStep(evt);
-      const row = document.createElement('div');
-      row.className = 'step-row';
-      const t = document.createElement('span');
-      t.className = 'step-time';
-      t.textContent = info.time;
-      const b = document.createElement('span');
-      b.className = `step-badge ${info.cls}`;
-      b.textContent = info.badge;
-      const d = document.createElement('span');
-      d.className = 'step-desc';
-      d.textContent = info.desc;
-      row.append(t, b, d);
-      return row;
-    }));
-  }
-  stepBlock.append(timeline);
+    if (taskEvents.length) {
+      const stepsBox = document.createElement('div');
+      stepsBox.className = 'pipeline-live-steps';
+      for (const evt of taskEvents.slice(-12)) {
+        const info = formatEventStep(evt);
+        const row = document.createElement('div');
+        row.className = `pipeline-live-row${info.cls === 'done' ? ' done' : ''}`;
+        const badge = document.createElement('span');
+        badge.className = `step-badge ${info.cls}`;
+        badge.textContent = info.badge;
+        const desc = document.createElement('span');
+        desc.className = 'pipeline-live-desc';
+        desc.textContent = info.desc;
+        const time = document.createElement('span');
+        time.className = 'pipeline-live-time';
+        time.textContent = info.time;
+        row.append(badge, desc, time);
+        stepsBox.append(row);
+      }
+      children.push(stepsBox);
+    }
 
-  // Per-Agent Live Streaming Output Console
-  const outBlock = document.createElement('div');
-  const outLabel = document.createElement('div');
-  outLabel.className = 'detail-section-label';
-  const liveText = getTaskLiveText(item);
-  const outTitle = document.createElement('span');
-  outTitle.textContent = dotInfo.active ? '实时流式输出' : '执行输出';
-  const outRight = document.createElement('span');
-  outRight.className = 'btn-row';
-  const outMeta = document.createElement('span');
-  outMeta.textContent = liveText ? `${liveText.length} 字符` : '等待输出';
-  outRight.append(outMeta);
-  if (liveText) {
+    const hasLiveText = Boolean(liveText && liveText.trim());
+    const outWrap = document.createElement('div');
+    outWrap.className = 'pipeline-console-wrap' + (hasLiveText ? '' : ' hidden');
+    const pre = document.createElement('pre');
+    pre.className = 'live-console pipeline-console';
+    pre.dataset.taskConsole = item.taskId || '';
+    pre.textContent = hasLiveText ? liveText : '';
+    outWrap.append(pre);
     const copyOutBtn = document.createElement('button');
     copyOutBtn.type = 'button';
-    copyOutBtn.className = 'text-btn';
+    copyOutBtn.className = 'text-btn pipeline-copy-btn';
     copyOutBtn.textContent = '复制输出';
-    copyOutBtn.onclick = () => copyToClipboard(liveText, copyOutBtn);
-    outRight.append(copyOutBtn);
+    copyOutBtn.onclick = e => {
+      e.stopPropagation();
+      const textToCopy = getTaskLiveText(item) || pre.textContent || '';
+      if (textToCopy) copyToClipboard(textToCopy, copyOutBtn);
+    };
+    outWrap.append(copyOutBtn);
+    children.push(outWrap);
   }
-  outLabel.append(outTitle, outRight);
-  const pre = document.createElement('pre');
-  pre.className = 'live-console' + (liveText ? '' : ' empty');
-  pre.dataset.taskConsole = item.taskId || '';
-  pre.textContent = liveText || (dotInfo.active ? 'Agent 已启动，正在等待流式输出…' : '暂无执行输出');
-  outBlock.append(outLabel, pre);
 
-  container.replaceChildren(head, brief, stepBlock, outBlock);
+  const defaultBriefOpen = !hasLiveOrDone;
+  const briefSection = buildPipelineDisclosure(
+    item.taskId || item.planKey || item.id,
+    'brief',
+    '任务说明',
+    item.objective || item.task,
+    defaultBriefOpen,
+    { omitIntro: true },
+  );
+  if (briefSection) children.push(briefSection);
+
+  const accSection = buildPipelineDisclosure(
+    item.taskId || item.planKey || item.id,
+    'acc',
+    '验收标准',
+    item.acceptance || '',
+    false,
+  );
+  if (accSection) children.push(accSection);
+
+  container.replaceChildren(...children);
 }
 
 function getEffectiveMessages(draft) {
@@ -7906,7 +8098,10 @@ function renderExecSummaryAndAlerts(draft, tasks, runId) {
   const replying = isDraftReplying(draft);
   const busy = isConversationBusy(draft);
   const progress = window.SuperAgentSidebar?.deriveLiveRunProgress
-    ? window.SuperAgentSidebar.deriveLiveRunProgress(draft, runDetail, { replying })
+    ? window.SuperAgentSidebar.deriveLiveRunProgress(draft, runDetail, {
+      replying,
+      workflowStarting: Boolean(runId && startingWorkflowRunIds.has(runId)),
+    })
     : {
       ownerKey: 'fallback',
       headline: tasks.length ? `${tasks.length} 个任务` : '处理中',
@@ -8035,12 +8230,7 @@ function renderExecSummaryAndAlerts(draft, tasks, runId) {
       retryBtn.type = 'button';
       retryBtn.className = 'exec-inline-btn neutral';
       retryBtn.textContent = '重试';
-      retryBtn.onclick = async () => {
-        retryBtn.disabled = true;
-        try { await window.desktop.retry(ft.taskId, ft.version); }
-        catch (err) { draft.error = `重试失败：${err.message}`; }
-        await refreshActiveRun();
-      };
+      retryBtn.onclick = () => void handleRetryButtonClick(retryBtn, ft.taskId, ft.version, draft);
       pill.append(retryBtn);
     }
 
@@ -9122,6 +9312,7 @@ function renderDuoProgressBar(draft, runDetailForBar) {
   el('assign').title = isBusy ? '加入当前会话待发送队列 (⌘↵)' : '发送 (⌘↵)';
   el('assign').disabled = !hasInput && !hasAttachments;
   el('assign').classList.toggle('is-queue', isBusy);
+  el('composer-box')?.classList.toggle('is-busy', isBusy);
 
   const steerBtn = el('btn-steer');
   if (steerBtn) {
@@ -9140,11 +9331,17 @@ function renderDuoProgressBar(draft, runDetailForBar) {
   renderExecSummaryAndAlerts(draft, tasks, runId);
 
   if (!hasTasks) {
+    const detailEl = el('agent-detail');
+    const splitEl = el('agents-split');
+    if (detailEl && splitEl && detailEl.parentNode !== splitEl) {
+      splitEl.append(detailEl);
+    }
     el('run-controls').classList.add('hidden');
     el('concurrent-bar').classList.add('hidden');
     el('agents-split').classList.add('hidden');
     el('plan').classList.add('hidden');
     el('feedback-bar').className = 'feedback-bar hidden';
+    closeRunControlsMenu();
     if (!showProgressBar && el('exec-approval-rows')) {
       el('exec-approval-rows').classList.add('hidden');
     }
@@ -9163,6 +9360,356 @@ function renderDuoProgressBar(draft, runDetailForBar) {
   pinBottomIfNeeded();
 }
 
+function closeRunControlsMenu() {
+  const menu = el('run-controls-menu');
+  const btn = el('btn-run-more');
+  if (menu) menu.classList.add('hidden');
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+}
+
+function makePipelineStateChip(tone, label, iconKind = null) {
+  const chip = document.createElement('span');
+  chip.className = `pipeline-state-chip ${tone || 'muted'}`;
+  if (iconKind) chip.append(makePipelineSvg(iconKind));
+  const txt = document.createElement('span');
+  txt.textContent = label;
+  chip.append(txt);
+  return chip;
+}
+
+function syncPipelineHeaderAndControls(tasks, runId, runDetail, draft = null) {
+  const orb = el('pipeline-status-orb');
+  const titleEl = el('pipeline-head-title');
+  const metaEl = el('pipeline-head-meta');
+
+  const runStatus = runDetail?.status || draft?.runStatus || null;
+  const deliveryStatus = runDetail?.delivery?.acceptanceStatus || draft?.delivery?.acceptanceStatus || null;
+  const isRunCompleted = runStatus === 'COMPLETED' || deliveryStatus === 'accepted';
+  const isRunCancelled = runStatus === 'CANCELLED' || runStatus === 'CANCELLING';
+  const pendingApprovals = (runDetail?.approvals || draft?.approvals || []).filter(a => a?.decision === 'pending');
+  const hasPendingApproval = pendingApprovals.length > 0 || tasks.some(t => t.state === 'WAITING_APPROVAL');
+  const workflowRunning = !isRunCompleted && !isRunCancelled && Boolean(
+    startingWorkflowRunIds.has(runId)
+    || runDetail?.workflowRunning
+    || (draft?.execution?.workflowRunning && (draft.execution.activeRunId === runId || (!draft.execution.activeRunId && draft.runId === runId))),
+  );
+
+  const readyCount = tasks.filter(t => t.state === 'READY' && t.kind !== 'merge').length;
+  const blockedCount = tasks.filter(t => t.state === 'BLOCKED').length;
+  const runningTasks = tasks.filter(t => ['RUNNING', 'CANCEL_REQUESTED', 'WAITING_AGENT'].includes(t.state));
+  const runningCount = runningTasks.length;
+  const doneCount = tasks.filter(t => t.state === 'SUCCEEDED').length;
+  const failedCount = tasks.filter(t => ['FAILED', 'INTERRUPTED'].includes(t.state)).length;
+  const cancelledCount = tasks.filter(t => t.state === 'CANCELLED').length;
+  const completedExec = tasks.filter(t => t.state === 'SUCCEEDED' && ['execute', 'repair'].includes(t.kind)).length;
+  const activeAny = workflowRunning || tasks.some(t => ['RUNNING', 'CANCEL_REQUESTED', 'WAITING_AGENT', 'READY', 'BLOCKED'].includes(t.state));
+  const workspaces = Array.isArray(runDetail?.workspaces) ? runDetail.workspaces : null;
+  const hasMergedBranch = Boolean(workspaces && workspaces.some(w => w.status === 'MERGED'));
+  const hasMergeableBranch = workspaces
+    ? workspaces.some(w => (w.taskId && w.branch && w.status === 'COMPLETED') || w.status === 'INTEGRATED')
+    : (completedExec > 0 && runStatus !== 'COMPLETED');
+  const allTasksDone = tasks.length > 0 && doneCount === tasks.length;
+  const hasNoRunnableWork = readyCount === 0 && blockedCount === 0 && runningCount === 0;
+  const isPartialCancelled = !workflowRunning && hasNoRunnableWork && failedCount === 0 && cancelledCount > 0;
+
+  const stages = computePipelineStages(tasks);
+  const flowLabel = stages.some(s => s.isParallel)
+    ? (stages.length > 1 ? '并行与汇合' : '并行执行')
+    : (tasks.length > 1 ? '顺序流水线' : '单任务');
+
+  if (orb) {
+    orb.className = 'pipeline-orb';
+    if (runningCount > 0 || workflowRunning) orb.classList.add('running');
+    else if (hasPendingApproval) orb.classList.add('waiting');
+    else if (isRunCompleted || allTasksDone) orb.classList.add('done');
+    else if (failedCount > 0) orb.classList.add('failed');
+    else if (isPartialCancelled || isRunCancelled) orb.classList.add(doneCount > 0 ? 'waiting' : 'muted');
+  }
+
+  if (titleEl) {
+    if (runningCount > 0) {
+      titleEl.textContent = `执行中 · 已完成 ${doneCount}/${tasks.length}`;
+    } else if (workflowRunning) {
+      titleEl.textContent = `监督调度中 · ${doneCount}/${tasks.length}`;
+    } else if (hasPendingApproval) {
+      titleEl.textContent = `等待人工审批 · ${doneCount}/${tasks.length}`;
+    } else if (isRunCompleted || allTasksDone) {
+      titleEl.textContent = allTasksDone
+        ? (isRunCompleted || hasMergedBranch ? `已完成 · ${tasks.length}/${tasks.length}` : `全部任务已完成 · ${tasks.length}/${tasks.length}`)
+        : `运行已结束 · ${doneCount}/${tasks.length}`;
+    } else if (failedCount > 0) {
+      titleEl.textContent = `${failedCount} 个异常 · 已完成 ${doneCount}/${tasks.length}`;
+    } else if (isPartialCancelled || isRunCancelled) {
+      titleEl.textContent = doneCount > 0
+        ? `部分完成 · ${doneCount}/${tasks.length}`
+        : `已取消 · 0/${tasks.length}`;
+    } else {
+      titleEl.textContent = doneCount > 0
+        ? `待继续 · 已完成 ${doneCount}/${tasks.length}`
+        : `${tasks.length} 个任务 · 待执行`;
+    }
+  }
+
+  if (metaEl) {
+    if (runningCount > 0) {
+      const activeNames = runningTasks.map(t => t.planKey || t.id).slice(0, 2).join(', ');
+      const parts = [flowLabel, activeNames ? `正在运行 ${activeNames}` : `${runningCount} 个执行中`];
+      if (workflowRunning) parts.push('监督循环运行中');
+      metaEl.textContent = parts.join(' · ');
+    } else if (workflowRunning) {
+      metaEl.textContent = `${flowLabel} · 主 Agent 正在分析进展并决定下一步…`;
+    } else if (hasPendingApproval) {
+      metaEl.textContent = `${flowLabel} · 请先在上方审批单确认后再继续`;
+    } else if (isRunCompleted || allTasksDone) {
+      if (deliveryStatus === 'accepted') {
+        metaEl.textContent = `${flowLabel} · 已验收通过`;
+      } else if (isRunCompleted || hasMergedBranch) {
+        metaEl.textContent = `${flowLabel} · 已完成并收敛`;
+      } else if (hasMergeableBranch && projectInfo?.isGit) {
+        metaEl.textContent = `${flowLabel} · 已产生代码变更，可审核并合入主分支`;
+      } else {
+        metaEl.textContent = `${flowLabel} · 所有任务已执行完毕`;
+      }
+    } else if (failedCount > 0) {
+      const parts = [flowLabel, `${failedCount} 个失败/中断`];
+      if (readyCount > 0) parts.push(`${readyCount} 个就绪`);
+      if (blockedCount > 0) parts.push(`${blockedCount} 个等待依赖`);
+      if (cancelledCount > 0) parts.push(`${cancelledCount} 个已取消`);
+      metaEl.textContent = parts.join(' · ');
+    } else if (isPartialCancelled || isRunCancelled) {
+      const parts = [flowLabel];
+      if (cancelledCount > 0) parts.push(`${cancelledCount} 个已取消`);
+      else if (runStatus === 'CANCELLING') parts.push('正在停止');
+      else parts.push('运行已手动停止');
+      if (hasMergeableBranch && projectInfo?.isGit && doneCount > 0) {
+        parts.push('已完成分支可审核合入');
+      }
+      metaEl.textContent = parts.join(' · ');
+    } else {
+      const parts = [flowLabel];
+      if (readyCount > 0) parts.push(`${readyCount} 个就绪`);
+      if (blockedCount > 0) parts.push(`${blockedCount} 个等待依赖`);
+      metaEl.textContent = parts.join(' · ');
+    }
+  }
+
+  const controls = el('run-controls');
+  controls.classList.toggle('hidden', !runId);
+  if (!runId) return;
+
+  const btnAuto = el('btn-run-auto');
+  const btnParallel = el('btn-run-parallel');
+  const btnTests = el('btn-run-tests');
+  const btnReview = el('btn-request-review');
+  const btnMerge = el('btn-request-merge');
+  const btnCancel = el('btn-cancel-run');
+  const btnToggleGrid = el('btn-toggle-grid-view');
+  const primarySlot = el('run-primary-slot');
+  const menu = el('run-controls-menu');
+  const sep = menu?.querySelector('.run-menu-sep');
+
+  let canAutoRun = false;
+  let autoDisabledReason = '';
+  if (workflowRunning || runningCount > 0) {
+    autoDisabledReason = '监督全流程正在运行中';
+  } else if (isRunCompleted) {
+    autoDisabledReason = '当前运行已完成，无需再次执行';
+  } else if (isRunCancelled) {
+    autoDisabledReason = '当前运行已取消';
+  } else if (hasPendingApproval) {
+    autoDisabledReason = '存在待人工审批事项，请先处理审批';
+  } else if (readyCount === 0 && failedCount > 0) {
+    autoDisabledReason = '存在失败/中断任务且无就绪任务，请先重试或排查';
+  } else if (readyCount === 0 && cancelledCount > 0) {
+    autoDisabledReason = '剩余任务已取消，无待执行任务';
+  } else if (allTasksDone && (!hasMergeableBranch || !projectInfo?.isGit)) {
+    autoDisabledReason = '所有任务已完成，无需再次执行';
+  } else if (readyCount === 0 && completedExec === 0) {
+    autoDisabledReason = '当前没有可执行的任务';
+  } else {
+    canAutoRun = readyCount > 0 || (allTasksDone && hasMergeableBranch && Boolean(projectInfo?.isGit));
+    if (!canAutoRun) autoDisabledReason = '当前没有需要自动监督执行的步骤';
+  }
+
+  btnAuto.disabled = !canAutoRun;
+  btnAuto.title = canAutoRun
+    ? '唤醒常驻 Orca 监督循环：执行 → 跑测试 → 独立审查 → 定向修复 → 合并审批'
+    : autoDisabledReason;
+  btnParallel.disabled = workflowRunning || readyCount === 0 || isRunCompleted || isRunCancelled;
+  btnReview.disabled = workflowRunning || runningCount > 0 || completedExec === 0 || isRunCompleted;
+  btnMerge.disabled = workflowRunning || runningCount > 0 || !hasMergeableBranch || !projectInfo?.isGit || hasPendingApproval || isRunCompleted;
+  if (!projectInfo?.isGit) {
+    btnMerge.title = '当前目录不是 Git 仓库，无法发起分支合并';
+  } else if (!hasMergeableBranch) {
+    btnMerge.title = '当前运行尚无产生代码变更的可合并分支（只读任务或无工作树变更）';
+  } else if (hasPendingApproval) {
+    btnMerge.title = '已有待处理的合并审批，请在上方审批单中确认';
+  } else if (isRunCompleted) {
+    btnMerge.title = '当前运行已完成并收敛';
+  } else {
+    btnMerge.title = '申请将已完成工作的 Git 分支合并至主分支';
+  }
+  btnCancel.disabled = !activeAny;
+
+  let primaryId = null;
+  let primaryChip = null;
+  if (workflowRunning || runningCount > 0) {
+    primaryId = 'btn-cancel-run';
+  } else if (hasPendingApproval) {
+    primaryChip = makePipelineStateChip('waiting', '待人工审批');
+  } else if (isRunCompleted || (allTasksDone && (!hasMergeableBranch || !projectInfo?.isGit))) {
+    const doneLabel = deliveryStatus === 'accepted'
+      ? '已验收通过'
+      : (hasMergedBranch ? '已完成并合入' : '已完成');
+    primaryChip = makePipelineStateChip('done', doneLabel, 'check');
+  } else if (readyCount === 0 && completedExec > 0 && hasMergeableBranch && projectInfo?.isGit) {
+    primaryId = 'btn-request-merge';
+  } else if (readyCount > 0) {
+    primaryId = 'btn-run-auto';
+  } else if (failedCount > 0) {
+    primaryChip = makePipelineStateChip('failed', '需重试 / 排查');
+  } else if (cancelledCount > 0 || isRunCancelled) {
+    primaryChip = makePipelineStateChip(doneCount > 0 ? 'waiting' : 'muted', doneCount > 0 ? '部分完成' : '已取消');
+  } else {
+    primaryChip = makePipelineStateChip('muted', '暂无可执行项');
+  }
+
+  let autoLabel = '开始执行全流程';
+  if (workflowRunning) {
+    autoLabel = '监督全流程运行中…';
+  } else if (allTasksDone && canAutoRun) {
+    autoLabel = '自动测试审查并合入';
+  } else if (doneCount > 0 && readyCount > 0) {
+    autoLabel = '继续执行全流程';
+  }
+
+  const menuDefs = [
+    { id: 'btn-run-auto', btn: btnAuto, label: autoLabel, icon: 'play', primaryCls: 'btn-primary small pipeline-primary-btn', danger: false },
+    { id: 'btn-run-parallel', btn: btnParallel, label: readyCount > 1 ? `并行执行 ${readyCount} 个就绪任务` : '执行就绪任务', icon: 'play', primaryCls: 'btn-secondary small pipeline-primary-btn', danger: false },
+    { id: 'btn-run-tests', btn: btnTests, label: '运行项目测试', icon: null, primaryCls: 'btn-secondary small pipeline-primary-btn', danger: false },
+    { id: 'btn-request-review', btn: btnReview, label: '发起独立审查', icon: null, primaryCls: 'btn-secondary small pipeline-primary-btn', danger: false },
+    { id: 'btn-request-merge', btn: btnMerge, label: '审核并合入主分支', icon: 'merge', primaryCls: 'btn-primary small pipeline-primary-btn', danger: false },
+  ];
+
+  const primaryNodes = primaryChip ? [primaryChip] : [];
+  const menuNodes = [];
+
+  for (const def of menuDefs) {
+    if (!def.btn) continue;
+    def.btn.setAttribute('role', def.id === primaryId ? '' : 'menuitem');
+    if (def.id === primaryId) {
+      def.btn.className = def.primaryCls;
+      def.btn.replaceChildren(
+        ...(def.icon ? [makePipelineSvg(def.icon), document.createTextNode(` ${def.label}`)] : [document.createTextNode(def.label)]),
+      );
+      primaryNodes.push(def.btn);
+    } else {
+      def.btn.className = 'run-menu-item';
+      def.btn.textContent = def.label;
+      menuNodes.push(def.btn);
+    }
+  }
+
+  if (btnToggleGrid) {
+    btnToggleGrid.classList.toggle('hidden', tasks.length <= 1);
+    btnToggleGrid.textContent = agentViewMode === 'grid' ? '返回流水线视图' : '切换到并行多窗视图';
+    menuNodes.push(btnToggleGrid);
+  }
+
+  if (btnCancel) {
+    if (primaryId === 'btn-cancel-run') {
+      btnCancel.removeAttribute('role');
+      btnCancel.className = 'btn-danger-ghost small pipeline-primary-btn';
+      btnCancel.replaceChildren(makePipelineSvg('stop'), document.createTextNode(' 停止运行'));
+      primaryNodes.push(btnCancel);
+      if (sep) sep.classList.add('hidden');
+    } else {
+      btnCancel.setAttribute('role', 'menuitem');
+      btnCancel.className = 'run-menu-item danger';
+      btnCancel.textContent = '停止 Run';
+      if (sep) {
+        sep.classList.remove('hidden');
+        menuNodes.push(sep);
+      }
+      menuNodes.push(btnCancel);
+    }
+  }
+
+  if (primarySlot) primarySlot.replaceChildren(...primaryNodes);
+  if (menu) menu.replaceChildren(...menuNodes);
+}
+
+function buildRowQuickAction(item, draft, runDetail) {
+  if (item.taskId && item.state === 'READY' && item.kind !== 'merge') {
+    const startBtn = document.createElement('button');
+    startBtn.type = 'button';
+    startBtn.className = 'btn-secondary small pipeline-row-action';
+    startBtn.textContent = '单独执行';
+    startBtn.onclick = async e => {
+      e.stopPropagation();
+      startBtn.disabled = true;
+      try { await window.desktop.dispatch(item.taskId, `${item.taskId}:v${item.version}`); }
+      catch (err) { draft.error = `派发失败：${err.message}`; }
+      await refreshActiveRun();
+    };
+    return startBtn;
+  }
+  if (item.taskId && item.state === 'RUNNING') {
+    const stopBtn = document.createElement('button');
+    stopBtn.type = 'button';
+    stopBtn.className = 'btn-danger-ghost small pipeline-row-action';
+    stopBtn.textContent = '停止';
+    stopBtn.onclick = async e => {
+      e.stopPropagation();
+      stopBtn.disabled = true;
+      try { await window.desktop.cancel(item.taskId); }
+      catch (err) { draft.error = `停止失败：${err.message}`; }
+      await refreshActiveRun();
+    };
+    return stopBtn;
+  }
+  if (item.taskId && ['FAILED', 'INTERRUPTED'].includes(item.state) && (item.retryCount ?? 0) < (item.maxRetries ?? 2)) {
+    const retryBtn = document.createElement('button');
+    retryBtn.type = 'button';
+    retryBtn.className = 'btn-secondary small pipeline-row-action';
+    retryBtn.textContent = '重试';
+    retryBtn.onclick = e => {
+      e.stopPropagation();
+      void handleRetryButtonClick(retryBtn, item.taskId, item.version, draft);
+    };
+    return retryBtn;
+  }
+  if (item.taskId && item.kind === 'review' && item.state === 'SUCCEEDED' && item.acceptanceState === 'pending') {
+    const evalBtn = document.createElement('button');
+    evalBtn.type = 'button';
+    evalBtn.className = 'btn-primary small pipeline-row-action';
+    evalBtn.textContent = '应用审查';
+    evalBtn.onclick = async e => {
+      e.stopPropagation();
+      evalBtn.disabled = true;
+      try { await window.desktop.evaluateReview(item.taskId); }
+      catch (err) { draft.error = `评估失败：${err.message}`; }
+      await refreshActiveRun();
+    };
+    return evalBtn;
+  }
+  const diffArt = (runDetail?.artifacts || []).find(a => a.taskId === item.taskId && a.kind === 'git_diff' && a.content);
+  if (diffArt && item.state === 'SUCCEEDED') {
+    const diffBtn = document.createElement('button');
+    diffBtn.type = 'button';
+    diffBtn.className = 'btn-secondary small pipeline-row-action';
+    diffBtn.textContent = 'Diff';
+    diffBtn.onclick = e => {
+      e.stopPropagation();
+      showInspector(true);
+      switchInspectorTab('changes');
+      renderUnifiedDiff(`${item.planKey} (${diffArt.metadata?.branch || 'worktree'})`, diffArt.content);
+    };
+    return diffBtn;
+  }
+  return null;
+}
+
 function renderExpandedExecutionDetails(draft) {
   const tasks = getDisplayedRunTasks(draft);
   const hasTasks = tasks.length > 0;
@@ -9178,45 +9725,27 @@ function renderExpandedExecutionDetails(draft) {
     fb.className = 'feedback-bar hidden';
   }
 
-  // Run controls
-  const controls = el('run-controls');
-  controls.classList.toggle('hidden', !runId);
-  if (runId) {
-    const readyCount = tasks.filter(t => t.state === 'READY' && t.kind !== 'merge').length;
-    const completedExec = tasks.filter(t => t.state === 'SUCCEEDED' && ['execute', 'repair'].includes(t.kind)).length;
-    const activeAny = tasks.some(t => ['RUNNING', 'CANCEL_REQUESTED', 'WAITING_AGENT', 'READY', 'BLOCKED'].includes(t.state));
-    const workspaces = Array.isArray(runDetail?.workspaces) ? runDetail.workspaces : null;
-    const hasMergeableBranch = workspaces
-      ? workspaces.some(w => (w.taskId && w.branch && w.status === 'COMPLETED') || w.status === 'INTEGRATED')
-      : completedExec > 0;
-    el('btn-run-auto').disabled = readyCount === 0 && completedExec === 0;
-    el('btn-run-parallel').disabled = readyCount === 0;
-    el('btn-run-parallel').textContent = readyCount > 1 ? `并行执行 ${readyCount} 个就绪任务` : '执行就绪任务';
-    el('btn-request-review').disabled = completedExec === 0;
-    const mergeBtn = el('btn-request-merge');
-    mergeBtn.disabled = !hasMergeableBranch || !projectInfo?.isGit;
-    if (!projectInfo?.isGit) {
-      mergeBtn.title = '当前目录不是 Git 仓库，无法发起分支合并';
-    } else if (!hasMergeableBranch) {
-      mergeBtn.title = '当前运行尚无产生代码变更的可合并分支（只读任务或无工作树变更）';
-    } else {
-      mergeBtn.title = '申请将已完成工作的 Git 分支合并至主分支';
-    }
-    el('btn-cancel-run').disabled = !activeAny;
-  }
+  // Context-aware pipeline header & overflow menu
+  syncPipelineHeaderAndControls(tasks, runId, runDetail, draft);
 
   renderApprovals(runDetail);
 
-  // Concurrent Filter Bar + View Mode
-  el('concurrent-bar').classList.toggle('hidden', !hasTasks);
+  // Only show the filter/view bar when there are >4 tasks or a filter/grid view is active
+  const showFilterBar = hasTasks && (tasks.length > 4 || agentFilter !== 'all' || agentViewMode === 'grid');
+  el('concurrent-bar').classList.toggle('hidden', !showFilterBar);
+  const detailEl = el('agent-detail');
+  const splitContainer = el('agents-split');
   if (!hasTasks) {
+    if (detailEl && splitContainer && detailEl.parentNode !== splitContainer) {
+      splitContainer.append(detailEl);
+    }
     el('agents-split').classList.add('hidden');
     el('plan').classList.add('hidden');
+    closeRunControlsMenu();
     return;
   }
 
-  // Auto-reset empty active filter back to 'all' (prevents empty split panes when tasks finish)
-  if (agentFilter !== 'all' && hasTasks && !tasks.some(t => matchesAgentFilter(t, agentFilter))) {
+  if (agentFilter !== 'all' && !tasks.some(t => matchesAgentFilter(t, agentFilter))) {
     agentFilter = 'all';
   }
 
@@ -9227,6 +9756,8 @@ function renderExpandedExecutionDetails(draft) {
     agentViewMode,
     agentFilter,
     selectedTaskId,
+    pipelineCollapsed,
+    pipelineUiRev,
     eventCursor,
     tasks.map(t => [t.taskId, t.state, t.acceptanceState, t.version, t.retryCount || 0, (t.result || '').length]),
   ]);
@@ -9234,6 +9765,11 @@ function renderExpandedExecutionDetails(draft) {
     return;
   }
   lastExpandedDetailSig = detailSig;
+
+  // Preserve #agent-detail node before modifying #agents-roster
+  if (detailEl && splitContainer && detailEl.parentNode !== splitContainer) {
+    splitContainer.append(detailEl);
+  }
 
   const runningCnt = tasks.filter(t => matchesAgentFilter(t, 'running')).length;
   const pendingCnt = tasks.filter(t => matchesAgentFilter(t, 'pending')).length;
@@ -9271,72 +9807,204 @@ function renderExpandedExecutionDetails(draft) {
 
   const filtered = tasks.filter(t => matchesAgentFilter(t, agentFilter));
   if (!filtered.some(t => t.taskId === selectedTaskId)) {
-    const preferred = filtered.find(t => t.state === 'RUNNING') || filtered[filtered.length - 1] || tasks[tasks.length - 1];
+    const preferred =
+      filtered.find(t => ['RUNNING', 'WAITING_AGENT'].includes(t.state))
+      || filtered.find(t => t.state === 'READY')
+      || filtered.find(t => t.state === 'WAITING_APPROVAL')
+      || filtered.find(t => ['FAILED', 'INTERRUPTED'].includes(t.state))
+      || filtered[0]
+      || tasks[0];
     selectedTaskId = preferred?.taskId || null;
   }
 
   if (agentViewMode === 'split') {
-    el('agents-split').classList.remove('hidden');
+    splitContainer.classList.remove('hidden');
     el('plan').classList.add('hidden');
 
-    // Left Concurrent Agent Roster
     const roster = el('agents-roster');
     if (!filtered.length) {
       const msg = document.createElement('div');
       msg.className = 'diff-empty';
-      msg.textContent = '当前筛选条件下暂无 Agent';
+      msg.textContent = '当前筛选条件下暂无任务';
       roster.replaceChildren(msg);
       renderAgentDetail(null, tasks, draft);
+      if (detailEl) detailEl.classList.add('hidden');
     } else {
-      roster.replaceChildren(...filtered.map(item => {
-        const dotInfo = taskDotInfo(item.state);
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = `roster-item${item.taskId === selectedTaskId ? ' selected' : ''}${dotInfo.active ? ' running' : ''}`;
-        btn.setAttribute('aria-selected', String(item.taskId === selectedTaskId));
+      const stages = computePipelineStages(filtered);
+      const showStageDividers = stages.length > 1 && stages.some(s => s.isParallel);
+      const nodes = [];
+      let expandedItemEl = null;
 
-        const top = document.createElement('div');
-        top.className = 'roster-top';
-        const title = document.createElement('span');
-        title.className = 'roster-title';
-        const dot = document.createElement('span');
-        dot.className = `roster-dot ${dotInfo.cls}`;
-        const name = document.createElement('span');
-        name.className = 'name';
-        name.textContent = item.roleName ? `@${item.roleName}` : (item.planKey || item.id);
-        title.append(dot, name);
-
-        const elapsed = document.createElement('span');
-        elapsed.className = 'roster-elapsed';
-        if (item.startedAt) {
-          if (dotInfo.active) elapsed.dataset.elapsedStart = item.startedAt;
-          elapsed.textContent = formatElapsed(item.startedAt, dotInfo.active ? null : item.endedAt);
+      stages.forEach(stage => {
+        if (showStageDividers) {
+          const divider = document.createElement('div');
+          divider.className = 'pipeline-stage-divider';
+          divider.textContent = stage.isParallel
+            ? `阶段 ${stage.depth + 1} · 并行执行（${stage.tasks.length} 个隔离 Worktree）`
+            : `阶段 ${stage.depth + 1} · 顺序推进`;
+          nodes.push(divider);
         }
-        top.append(title, elapsed);
 
-        const sub = document.createElement('div');
-        sub.className = 'roster-sub';
-        const subLeft = document.createElement('span');
-        subLeft.textContent = `${item.agent || item.agentId} · ${item.planKey || item.id}`;
-        const subRight = document.createElement('span');
-        subRight.textContent = STATE_LABELS[item.state] || item.state;
-        sub.append(subLeft, subRight);
+        stage.tasks.forEach((item, idx) => {
+          const isExpanded = !pipelineCollapsed && item.taskId === selectedTaskId;
+          const isLastInStage = idx === stage.tasks.length - 1;
+          const dotInfo = taskDotInfo(item.state);
+          const ws = (runDetail?.workspaces || []).find(w => w.taskId === item.taskId);
 
-        btn.append(top, sub);
+          const wrap = document.createElement('div');
+          wrap.className = `pipeline-item${isExpanded ? ' expanded' : ''}${dotInfo.active ? ' running' : ''}`;
+          wrap.setAttribute('role', 'option');
+          wrap.setAttribute('aria-selected', String(isExpanded));
 
-        const liveSnippet = getTaskLiveText(item).trim().split('\n').pop() || item.objective || '';
-        const snippet = document.createElement('div');
-        snippet.className = 'roster-snippet';
-        snippet.dataset.taskSnippet = item.taskId || '';
-        snippet.textContent = liveSnippet.slice(0, 60);
-        btn.append(snippet);
+          if (!isLastInStage) {
+            const connector = document.createElement('span');
+            connector.className = `pipeline-connector${stage.isParallel ? ' parallel' : ''}`;
+            connector.setAttribute('aria-hidden', 'true');
+            wrap.append(connector);
+          }
 
-        btn.onclick = () => selectAgentTask(item.taskId);
-        return btn;
-      }));
+          const row = document.createElement('div');
+          row.className = 'pipeline-row';
+          row.tabIndex = 0;
+          row.setAttribute('aria-expanded', String(isExpanded));
+
+          const railCol = document.createElement('div');
+          railCol.className = 'pipeline-rail-col';
+          const nodeDot = document.createElement('span');
+          const nodeKind = dotInfo.active
+            ? 'running'
+            : item.state === 'SUCCEEDED'
+              ? 'done'
+              : item.state === 'BLOCKED'
+                ? 'blocked'
+                : ['FAILED', 'INTERRUPTED'].includes(item.state)
+                  ? 'failed'
+                  : item.state === 'WAITING_APPROVAL'
+                    ? 'waiting'
+                    : 'ready';
+          nodeDot.className = `pipeline-node ${nodeKind}`;
+          if (nodeKind === 'done') nodeDot.append(makePipelineSvg('check'));
+          railCol.append(nodeDot);
+
+          const mainCol = document.createElement('div');
+          mainCol.className = 'pipeline-main';
+
+          const topLine = document.createElement('div');
+          topLine.className = 'pipeline-top';
+          const roleEl = document.createElement('span');
+          roleEl.className = 'pipeline-role';
+          roleEl.textContent = item.roleName ? `@${item.roleName}` : (item.planKey || item.id);
+          topLine.append(roleEl);
+
+          const idEl = document.createElement('span');
+          idEl.className = 'pipeline-task-id';
+          idEl.textContent = item.planKey || item.id;
+          topLine.append(idEl);
+
+          const inlineMeta = document.createElement('span');
+          inlineMeta.className = 'pipeline-inline-meta';
+          const worktreeLabel = ws?.branch || (item.mode === 'workspace-write' ? 'Worktree' : '只读');
+          inlineMeta.textContent = `${item.agent || item.agentId} · ${worktreeLabel}`;
+          topLine.append(inlineMeta);
+
+          if (Array.isArray(item.dependsOn) && item.dependsOn.length) {
+            for (const depKey of item.dependsOn) {
+              const depTask = tasks.find(t => (t.planKey || t.id) === depKey);
+              const chip = document.createElement('button');
+              chip.type = 'button';
+              chip.className = 'pipeline-dep-chip';
+              chip.title = `跳转到前置任务 ${depKey}`;
+              chip.textContent = `← ${depKey}`;
+              chip.onclick = e => {
+                e.stopPropagation();
+                if (depTask?.taskId) selectAgentTask(depTask.taskId, true);
+              };
+              topLine.append(chip);
+            }
+          }
+
+          if (isViewingHistoricalRun(draft)) {
+            const histTag = document.createElement('span');
+            histTag.className = 'pipeline-hist-tag';
+            histTag.textContent = '历史轮次';
+            topLine.append(histTag);
+          }
+
+          const oneliner = document.createElement('div');
+          oneliner.className = 'pipeline-oneliner';
+          oneliner.dataset.taskSnippet = item.taskId || '';
+          const liveSummary = getTaskLiveText(item).trim().split('\n').pop();
+          oneliner.textContent = dotInfo.active && liveSummary
+            ? liveSummary.slice(0, 110)
+            : (dotInfo.active && item.latestTool
+              ? `正在执行：${item.latestTool}`.slice(0, 110)
+              : extractPipelineOneliner(item.objective || item.task || ''));
+
+          mainCol.append(topLine, oneliner);
+
+          const rightCol = document.createElement('div');
+          rightCol.className = 'pipeline-right';
+
+          const stateEl = document.createElement('span');
+          stateEl.className = `pipeline-state ${nodeKind}`;
+          if (item.state === 'BLOCKED' && item.dependsOn?.length) {
+            stateEl.textContent = `等待 ${item.dependsOn.join(', ')}`;
+          } else if (dotInfo.active && item.startedAt) {
+            const elapsedSpan = document.createElement('span');
+            elapsedSpan.dataset.elapsedStart = item.startedAt;
+            elapsedSpan.textContent = formatElapsed(item.startedAt);
+            stateEl.append(document.createTextNode('执行中 · '), elapsedSpan);
+          } else if (item.state === 'SUCCEEDED' && item.startedAt) {
+            stateEl.textContent = `已完成 · ${formatElapsed(item.startedAt, item.endedAt)}`;
+          } else {
+            stateEl.textContent = STATE_LABELS[item.state] || item.state;
+          }
+          rightCol.append(stateEl);
+
+          const quickBtn = buildRowQuickAction(item, draft, runDetail);
+          if (quickBtn) rightCol.append(quickBtn);
+
+          const chev = makePipelineSvg('chevDown');
+          chev.classList.add('pipeline-caret');
+          rightCol.append(chev);
+
+          const toggleItem = () => {
+            if (isExpanded) {
+              pipelineCollapsed = true;
+              pipelineUiRev++;
+              displayDrafts({ skipAnimation: true });
+            } else {
+              selectAgentTask(item.taskId);
+            }
+          };
+          row.onclick = toggleItem;
+          row.onkeydown = e => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              toggleItem();
+            }
+          };
+
+          row.append(railCol, mainCol, rightCol);
+          wrap.append(row);
+          if (isExpanded) expandedItemEl = wrap;
+          nodes.push(wrap);
+        });
+      });
+
+      roster.replaceChildren(...nodes);
 
       const selected = filtered.find(t => t.taskId === selectedTaskId) || filtered[0];
       renderAgentDetail(selected, tasks, draft);
+      if (detailEl) {
+        if (!pipelineCollapsed && expandedItemEl) {
+          detailEl.classList.remove('hidden');
+          expandedItemEl.append(detailEl);
+        } else {
+          detailEl.classList.add('hidden');
+          splitContainer.append(detailEl);
+        }
+      }
     }
     return;
   }
@@ -9394,7 +10062,7 @@ function renderExpandedExecutionDetails(draft) {
     obj.textContent = item.objective || item.task;
     li.append(obj);
 
-    const stepCount = eventStream.filter(e => e.taskId === item.taskId && e.type !== 'message.delta').length;
+    const stepCount = eventStream.filter(e => e.taskId === item.taskId && !PIPELINE_IGNORED_TASK_EVENTS.has(e.type)).length;
     const sub = document.createElement('div');
     sub.className = 'task-subline';
     const metaParts = [item.mode === 'workspace-write' ? '隔离 Worktree' : '只读', `${stepCount} 条轨迹`];
@@ -9432,20 +10100,65 @@ el('btn-return-latest-run')?.addEventListener('click', () => {
   void refreshActiveRun();
 });
 
+el('btn-run-more')?.addEventListener('click', e => {
+  e.stopPropagation();
+  const menu = el('run-controls-menu');
+  const btn = el('btn-run-more');
+  if (!menu || !btn) return;
+  const hiddenNow = menu.classList.toggle('hidden');
+  btn.setAttribute('aria-expanded', String(!hiddenNow));
+});
+
+el('btn-toggle-grid-view')?.addEventListener('click', () => {
+  closeRunControlsMenu();
+  agentViewMode = agentViewMode === 'grid' ? 'split' : 'grid';
+  localStorage.setItem('super-agent.agentViewMode', agentViewMode);
+  displayDrafts();
+});
+
+document.addEventListener('click', e => {
+  if (!e.target?.closest?.('.run-more-wrap')) {
+    closeRunControlsMenu();
+  }
+});
+
 el('btn-run-auto').onclick = async () => {
+  closeRunControlsMenu();
   const draft = currentDraft();
   const runId = getDisplayedRunId(draft);
-  if (!runId) return;
+  if (!runId || startingWorkflowRunIds.has(runId)) return;
+  startingWorkflowRunIds.add(runId);
   el('btn-run-auto').disabled = true;
+  displayPlan(draft, { skipAnimation: true });
   try {
-    await window.desktop.startAutoWorkflow(runId, team().map(a => a.id));
+    const res = await window.desktop.startAutoWorkflow(runId, team().map(a => a.id));
+    if (res?.alreadyRunning) {
+      showSaveStatus('监督全流程已在后台运行中', { duration: 2200 });
+    } else if (res && res.started === false) {
+      startingWorkflowRunIds.delete(runId);
+      const reasonMessages = {
+        waiting_approval: '存在待人工审批事项，请先处理审批',
+        run_settled: '当前运行已结束，无需再次启动',
+        needs_intervention: '当前无可就绪任务，请先重试或排查异常任务',
+        no_actionable_tasks: '当前没有可执行的任务',
+      };
+      showSaveStatus(reasonMessages[res.reason] || '当前状态无法启动监督全流程', { duration: 2400 });
+    }
   } catch (err) {
+    startingWorkflowRunIds.delete(runId);
     draft.error = `启动监督全流程失败：${err.message}`;
+  } finally {
+    await refreshActiveRun();
+    startingWorkflowRunIds.delete(runId);
+    const cur = currentDraft();
+    if (cur && getDisplayedRunId(cur) === runId) {
+      displayPlan(cur, { skipAnimation: true });
+    }
   }
-  await refreshActiveRun();
 };
 
 el('btn-run-parallel').onclick = async () => {
+  closeRunControlsMenu();
   const draft = currentDraft();
   const runId = getDisplayedRunId(draft);
   if (!runId) return;
@@ -9456,6 +10169,7 @@ el('btn-run-parallel').onclick = async () => {
 };
 
 el('btn-request-review').onclick = async () => {
+  closeRunControlsMenu();
   const draft = currentDraft();
   const runId = getDisplayedRunId(draft);
   if (!runId) return;
@@ -9466,6 +10180,7 @@ el('btn-request-review').onclick = async () => {
 };
 
 el('btn-request-merge').onclick = async () => {
+  closeRunControlsMenu();
   const draft = currentDraft();
   const runId = getDisplayedRunId(draft);
   if (!runId) return;
@@ -9476,12 +10191,14 @@ el('btn-request-merge').onclick = async () => {
 };
 
 el('btn-cancel-run').onclick = async () => {
+  closeRunControlsMenu();
   const draft = currentDraft();
   const runId = getDisplayedRunId(draft);
   if (!runId) return;
   el('btn-cancel-run').disabled = true;
   try { await window.desktop.cancelRun(runId); }
   catch (err) { draft.error = `取消 Run 失败：${err.message}`; }
+  finally { startingWorkflowRunIds.delete(runId); }
   await refreshActiveRun();
 };
 
@@ -12285,6 +13002,14 @@ function ingestEvent(evt) {
   eventStream.push(evt);
   if (evt.seq > eventCursor) eventCursor = evt.seq;
 
+  if (evt.type === 'task.updated' && evt.taskId && evt.payload?.state === 'RUNNING') {
+    liveStreamByTask.delete(evt.taskId);
+    for (const pre of document.querySelectorAll(`[data-task-console="${CSS.escape(evt.taskId)}"]`)) {
+      pre.textContent = '';
+      pre.closest('.pipeline-console-wrap')?.classList.add('hidden');
+    }
+  }
+
   if (evt.type === 'message.delta' && evt.taskId && typeof evt.payload?.text === 'string') {
     const nextText = ((liveStreamByTask.get(evt.taskId) || '') + evt.payload.text).slice(-60000);
     liveStreamByTask.set(evt.taskId, nextText);
@@ -12292,6 +13017,7 @@ function ingestEvent(evt) {
     // Stream smoothly into active console & roster snippet without full DOM rebuild
     for (const pre of document.querySelectorAll(`[data-task-console="${CSS.escape(evt.taskId)}"]`)) {
       const nearBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 48;
+      if (nextText.trim()) pre.closest('.pipeline-console-wrap')?.classList.remove('hidden');
       pre.classList.remove('empty');
       pre.textContent = nextText;
       if (nearBottom) pre.scrollTop = pre.scrollHeight;
@@ -13016,11 +13742,25 @@ window.desktop.onRuntimeEvent(evt => {
 
   if (evt.type === 'execution.updated' && evt.conversationId) {
     const targetDraft = drafts.find(d => d.id === evt.conversationId);
+    const wasWorkflowRunning = Boolean(targetDraft?.execution?.workflowRunning);
+    const nowWorkflowRunning = Boolean(evt.payload?.workflowRunning);
     if (targetDraft && evt.payload) {
       targetDraft.execution = evt.payload;
+      if (activeRunDetail && activeRunDetail.conversationId === evt.conversationId) {
+        activeRunDetail.execution = evt.payload;
+        if (!nowWorkflowRunning || evt.payload.activeRunId === activeRunDetail.runId) {
+          activeRunDetail.workflowRunning = nowWorkflowRunning;
+        }
+      }
       if (currentDraft()?.id === targetDraft.id) {
         displayPlan(targetDraft, { skipAnimation: true });
       }
+    }
+    if (wasWorkflowRunning && !nowWorkflowRunning) {
+      const syncRunId = evt.runId || activeRunDetail?.runId || targetDraft?.runId || null;
+      if (syncRunId) pendingRunSyncIds.add(syncRunId);
+      else pendingHistorySync = true;
+      scheduleRunSyncBatch();
     }
     if (currentView === 'canvas' && conversationCanvas) {
       conversationCanvas.refresh({ preserveViewport: true });
@@ -13161,13 +13901,22 @@ window.desktop.onRuntimeEvent(evt => {
       const ovTask = inspectedRunOverride.tasks.find(t => t.taskId === evt.taskId);
       if (ovTask) ovTask.latestTool = toolVal;
     }
+    if (activeRunDetail?.runId === evt.runId && Array.isArray(activeRunDetail.tasks)) {
+      const detTask = activeRunDetail.tasks.find(t => t.taskId === evt.taskId);
+      if (detTask) detTask.latestTool = toolVal;
+    }
     const owner = drafts.find(d => (d.runId && d.runId === evt.runId) || (d.plan || []).some(t => t.taskId === evt.taskId));
     const task = owner?.plan?.find(t => t.taskId === evt.taskId);
     if (task) {
       task.latestTool = toolVal;
-      if (owner?.id === activeDraft?.id) {
-        renderExecSummaryAndAlerts(activeDraft, getDisplayedRunTasks(activeDraft), activeRunId);
+    }
+    if (activeDraft && activeRunId && evt.runId === activeRunId) {
+      renderExecSummaryAndAlerts(activeDraft, getDisplayedRunTasks(activeDraft), activeRunId);
+      if (isExecExpanded(activeDraft)) {
+        renderExpandedExecutionDetails(activeDraft);
       }
+      scheduleSidebarRender();
+    } else if (task) {
       scheduleSidebarRender();
     }
     return;
@@ -13196,6 +13945,13 @@ window.desktop.onRuntimeEvent(evt => {
   }
 
   if (evt.type === 'message.delta' || evt.type === 'usage.updated') {
+    return;
+  }
+
+  if (['session.opened', 'permission.auto_approved', 'permission.denied'].includes(evt.type)) {
+    if (activeDraft && activeRunId && evt.runId === activeRunId && isExecExpanded(activeDraft)) {
+      renderExpandedExecutionDetails(activeDraft);
+    }
     return;
   }
 

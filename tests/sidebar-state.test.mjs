@@ -474,3 +474,111 @@ test('groupThreadsByProject organizes threads under projects, preserves order, a
   assert.equal(aliased[0].name, '核心工作台');
   assert.equal(aliased[0].folderName, 'orca-workbench');
 });
+
+test('deriveLiveRunProgress and deriveThreadState distinguish running supervisor, partial cancellation, cancelled, and completed states', () => {
+  // 1. Supervisor workflow running while zero sub-tasks are running yet
+  const supDraft = {
+    id: 'conv-sup',
+    runId: 'run-sup',
+    runStatus: 'ACTIVE',
+    execution: {
+      isBusy: true,
+      workflowRunning: true,
+      activeRunId: 'run-sup',
+    },
+    plan: [
+      { taskId: 't1', state: 'SUCCEEDED', roleName: '后端工程师' },
+      { taskId: 't2', state: 'READY', roleName: '前端工程师' },
+    ],
+  };
+  const supThreadState = deriveThreadState(supDraft);
+  assert.equal(supThreadState.group, 'active');
+  assert.equal(supThreadState.dot, 'running pulse');
+  assert.equal(supThreadState.subtitle, 'Orca 正在监督调度');
+
+  const supProgress = deriveLiveRunProgress(
+    supDraft,
+    { runId: 'run-sup', status: 'ACTIVE', workflowRunning: true, tasks: supDraft.plan },
+    { replying: false },
+  );
+  assert.equal(supProgress.dotCls, 'roster-dot running pulse');
+  assert.equal(supProgress.pillText, '监督调度中');
+  assert.equal(supProgress.pillTone, 'info');
+  assert.equal(supProgress.canStop, true);
+  assert.equal(supProgress.stopLabel, '停止运行');
+  assert.match(supProgress.headline, /Orca 正在监督调度.*1\/2/);
+
+  // 2. Partial completion with downstream cancelled (t1 SUCCEEDED, t2 CANCELLED, runStatus ACTIVE)
+  const partialDraft = {
+    id: 'conv-partial',
+    runId: 'run-partial',
+    runStatus: 'ACTIVE',
+    execution: { isBusy: false, workflowRunning: false, activeRunId: null },
+    plan: [
+      { taskId: 't1', state: 'SUCCEEDED', roleName: '后端工程师' },
+      { taskId: 't2', state: 'CANCELLED', roleName: '前端工程师' },
+    ],
+  };
+  const partialThreadState = deriveThreadState(partialDraft);
+  assert.equal(partialThreadState.group, 'recent');
+  assert.equal(partialThreadState.subtitle, '已完成 1/2 · 1 项已取消');
+
+  const partialProgress = deriveLiveRunProgress(
+    partialDraft,
+    { runId: 'run-partial', status: 'ACTIVE', workflowRunning: false, tasks: partialDraft.plan },
+    { replying: false },
+  );
+  assert.equal(partialProgress.pillText, '部分完成');
+  assert.equal(partialProgress.pillTone, 'warn');
+  assert.equal(partialProgress.dotCls, 'roster-dot waiting');
+  assert.equal(partialProgress.canStop, false);
+  assert.equal(partialProgress.headline, '已完成 1/2 · 1 个已取消');
+
+  // 3. Explicit runStatus COMPLETED (even if one non-essential task was cancelled) & all-cancelled
+  const completedSettled = deriveLiveRunProgress(
+    partialDraft,
+    { runId: 'run-partial', status: 'COMPLETED', workflowRunning: false, tasks: partialDraft.plan },
+    { replying: false },
+  );
+  assert.equal(completedSettled.pillText, '已完成');
+  assert.equal(completedSettled.pillTone, 'success');
+  assert.equal(completedSettled.dotCls, 'roster-dot succeeded');
+  assert.equal(completedSettled.headline, '运行已结束 · 已完成 1/2');
+
+  const allCancelled = deriveLiveRunProgress(
+    {
+      id: 'conv-cancel',
+      runId: 'run-cancel',
+      runStatus: 'CANCELLED',
+      plan: [
+        { taskId: 't1', state: 'CANCELLED' },
+        { taskId: 't2', state: 'CANCELLED' },
+      ],
+    },
+    {
+      runId: 'run-cancel',
+      status: 'CANCELLED',
+      tasks: [
+        { taskId: 't1', state: 'CANCELLED' },
+        { taskId: 't2', state: 'CANCELLED' },
+      ],
+    },
+  );
+  assert.equal(allCancelled.pillText, '已取消');
+  assert.equal(allCancelled.pillTone, 'warn');
+  assert.equal(allCancelled.canStop, false);
+  assert.equal(allCancelled.headline, '已停止 · 共 2 个任务');
+
+  // 4. Stale workflowRunning flag must NOT mask explicit CANCELLED runStatus
+  const cancelledWithStaleWorkflow = deriveLiveRunProgress(
+    {
+      ...partialDraft,
+      runStatus: 'CANCELLED',
+      execution: { isBusy: true, workflowRunning: true, activeRunId: 'run-partial' },
+    },
+    { runId: 'run-partial', status: 'CANCELLED', workflowRunning: true, tasks: partialDraft.plan },
+    { replying: false, workflowStarting: true },
+  );
+  assert.equal(cancelledWithStaleWorkflow.pillText, '部分完成');
+  assert.equal(cancelledWithStaleWorkflow.canStop, false);
+});

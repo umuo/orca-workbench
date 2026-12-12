@@ -1159,3 +1159,75 @@ test('Regression: STEER_TARGET_CHANGED blocks stale handoff target and preserves
     cleanup();
   }
 });
+
+test('TurnQueueCoordinator exposes workflowRunning in getExecutionState and emits execution.updated on onWorkflowStarted', async () => {
+  const { store, cleanup } = makeTempStore();
+  const events = [];
+  const activeWorkflows = new Set();
+  const orchestrator = {
+    isWorkflowRunning: id => activeWorkflows.has(id),
+    cancelRun: () => {},
+  };
+  const turnQueue = new TurnQueueCoordinator({
+    store,
+    orchestrator,
+    emitEvent: evt => events.push(evt),
+  });
+
+  try {
+    const emptyExec = turnQueue.getExecutionState(null);
+    assert.equal(emptyExec.workflowRunning, false);
+
+    const convId = randomUUID();
+    const reqId = randomUUID();
+    store.reserve(reqId, convId, '监督状态测试', ['codex']);
+    const [task] = store.record(
+      '监督状态测试',
+      [{ id: 't1', agentId: 'codex', roleName: '后端工程师', kind: 'execute', mode: 'workspace-write', objective: '实现接口', acceptance: 'ok', dependsOn: [] }],
+      reqId,
+      { conversation: convId },
+    );
+    const runId = task.runId;
+
+    assert.equal(turnQueue.getExecutionState(convId).workflowRunning, false);
+
+    activeWorkflows.add(runId);
+    events.length = 0;
+    turnQueue.onWorkflowStarted(runId);
+
+    const execEvents = events.filter(e => e.type === 'execution.updated' && e.conversationId === convId);
+    assert.equal(execEvents.length, 1);
+    assert.equal(execEvents[0].payload.workflowRunning, true);
+    assert.equal(execEvents[0].payload.isBusy, true);
+    assert.equal(execEvents[0].payload.activeRunId, runId);
+    assert.equal(turnQueue.getExecutionState(convId).workflowRunning, true);
+
+    activeWorkflows.delete(runId);
+    events.length = 0;
+    turnQueue.onWorkflowSettled(runId);
+    const settledEvents = events.filter(e => e.type === 'execution.updated' && e.conversationId === convId);
+    assert.ok(settledEvents.length >= 1);
+    assert.equal(settledEvents.at(-1).payload.workflowRunning, false);
+    assert.equal(turnQueue.getExecutionState(convId).workflowRunning, false);
+
+    // Early-cancel race: manual stop before attachWorkflowLiveSession immediately aborts and keeps workflowRunning false
+    activeWorkflows.add(runId);
+    turnQueue.onWorkflowStarted(runId);
+    assert.equal(turnQueue.getExecutionState(convId).workflowRunning, true);
+    turnQueue.onRunManuallyStopped(runId);
+    assert.equal(turnQueue.getExecutionState(convId).workflowRunning, false);
+    let lateAbortCalled = false;
+    const unregisterLate = turnQueue.attachWorkflowLiveSession(runId, {
+      abortFn: () => { lateAbortCalled = true; },
+    });
+    assert.equal(lateAbortCalled, true);
+    assert.equal(turnQueue.workflowLiveByConv.has(convId), false);
+    unregisterLate();
+    activeWorkflows.delete(runId);
+    turnQueue.onWorkflowSettled(runId);
+    await new Promise(r => setImmediate(r));
+  } finally {
+    turnQueue.destroy();
+    cleanup();
+  }
+});

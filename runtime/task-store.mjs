@@ -4670,7 +4670,7 @@ export class TaskStore {
       const attemptNo = this.db.prepare('SELECT count(*) AS n FROM sa_attempts WHERE task=?').get(id).n + 1;
       const attemptId = randomUUID();
       const nowIso = new Date().toISOString();
-      this.db.prepare("UPDATE sa_tasks SET state='RUNNING', waiting_reason=NULL, version=version+1, updated=? WHERE id=?").run(nowIso, id);
+      this.db.prepare("UPDATE sa_tasks SET state='RUNNING', result=NULL, waiting_reason=NULL, version=version+1, updated=? WHERE id=?").run(nowIso, id);
       this.db.prepare("INSERT INTO sa_attempts(id,task,attempt_no,state,idempotency_key,started) VALUES(?,?,?,'RUNNING',?,?)")
         .run(attemptId, id, attemptNo, idempotencyKey, nowIso);
       this.event(id, attemptId, 'task.updated', { state: 'RUNNING', attemptNo });

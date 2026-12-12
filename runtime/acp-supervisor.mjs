@@ -620,6 +620,7 @@ export async function withAcpSupervisorSession(
       }
 
       const runWork = async () => {
+        if (turnState.manuallyAborted) return;
         if (!reusedSession) {
           turnState.stage = 'initialize';
           resetWatchdog();
