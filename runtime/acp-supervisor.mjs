@@ -19,6 +19,13 @@ import {
   normalizeInteractionMode,
   selectPermissionOptionId,
 } from './permission-policy.mjs';
+import { filterWorkerSkillContexts } from './skills.mjs';
+import {
+  ORCHESTRATION_NO_EXECUTORS_MESSAGE,
+  ORCHESTRATION_PLAN_REQUIRED_MESSAGE,
+  createOrchestrationError,
+  buildOrchestrationCoordinatorGuidance,
+} from './orchestration-directive.mjs';
 
 export function isAcpSupervisorModel(model) {
   return Boolean(model && typeof model === 'object' && model.transport === 'acp' && model.agentProfile);
@@ -863,10 +870,12 @@ export async function handleUserTurnWithAcp({
   resolvedMentions = [],
   historyMessages = [],
   skillContexts = [],
+  coordinatorSkillContexts = [],
   projectMemoryPrompt = '',
   workspaceSummary = '',
   schedulingGuidance = '',
   goalMode = false,
+  orchestrationMode = false,
   acpCommand = null,
   projectRoot = null,
   runtimeMode = DEFAULT_RUNTIME_MODE,
@@ -880,14 +889,21 @@ export async function handleUserTurnWithAcp({
   onRegisterLive = null,
   onProgress = null,
 }) {
+  const isOrchestration = Boolean(orchestrationMode);
+  if (isOrchestration && (!Array.isArray(team) || team.length === 0)) {
+    throw createOrchestrationError('ORCHESTRATION_NO_EXECUTORS', ORCHESTRATION_NO_EXECUTORS_MESSAGE);
+  }
   const effInteractionMode = normalizeInteractionMode(interactionMode, DEFAULT_INTERACTION_MODE);
   const isPlanOnly = effInteractionMode === 'plan';
-  const mustDelegate = !isPlanOnly && (resolvedMentions.length > 0 || (goalMode && team.length > 0));
+  const enforceReadOnly = isOrchestration && isPlanOnly;
+  const effectiveGoalMode = isOrchestration ? false : Boolean(goalMode);
+  const mustDelegate = isOrchestration || (!isPlanOnly && (resolvedMentions.length > 0 || (effectiveGoalMode && team.length > 0)));
+  const safeWorkerSkills = filterWorkerSkillContexts(skillContexts);
   const mentionHint = resolvedMentions.length
     ? `\n用户明确指派了以下成员（必须选择 action="create_plan" 并分配给对应执行者，禁止静默替换）：${resolvedMentions.map(m => `${m.label} -> agentId="${m.agentId}"${m.roleId ? ` (roleId="${m.roleId}")` : ''}`).join('；')}。`
     : '';
-  const skillsHint = skillContexts.length
-    ? `\n【本次启用的技能 Skills（请遵循规范，并在委派子任务 objective 中传达关键要求）】\n${skillContexts.map(s => `### Skill: ${s.name}\n${s.instructions.slice(0, 1500)}`).join('\n\n')}`
+  const skillsHint = safeWorkerSkills.length
+    ? `\n【本次启用的技能 Skills（请遵循规范，并在委派子任务 objective 中传达关键要求）】\n${safeWorkerSkills.map(s => `### Skill: ${s.name}\n${s.instructions.slice(0, 1500)}`).join('\n\n')}`
     : '';
   const memoryHint = typeof projectMemoryPrompt === 'string' && projectMemoryPrompt.trim()
     ? `\n${projectMemoryPrompt.trim().slice(0, 4800)}`
@@ -895,26 +911,35 @@ export async function handleUserTurnWithAcp({
   const workspaceHint = typeof workspaceSummary === 'string' && workspaceSummary.trim()
     ? `\n${workspaceSummary.trim()}`
     : '';
-  const schedulingHint = !isPlanOnly && team.length > 0 && typeof schedulingGuidance === 'string'
+  const schedulingHint = (isOrchestration || !isPlanOnly) && team.length > 0 && typeof schedulingGuidance === 'string'
     ? schedulingGuidance
     : '';
-  const goalHint = goalMode
+  const goalHint = effectiveGoalMode
     ? '\n【/goal 持续自治目标模式】用户期望彻底达成目标：请拆解为可验证、可闭环执行的清晰子任务（含实现与验收），不要半途而废。'
     : '';
-  const planModeHint = isPlanOnly
+  const orchestrationHint = buildOrchestrationCoordinatorGuidance({
+    orchestrationMode: isOrchestration,
+    interactionMode: effInteractionMode,
+    coordinatorSkillContexts,
+    team,
+    roles,
+  });
+  const planModeHint = (isPlanOnly && !isOrchestration)
     ? '\n【Plan 仅规划模式】你当前只能调研、分析并输出清晰的结构化方案，严禁修改文件、执行命令或返回 action="create_plan"，请返回 {"action":"direct","reply":"你的结构化实施计划"}。'
     : '';
-  const historyText = historyMessages.slice(-8)
+  const historyText = (isOrchestration ? [] : historyMessages).slice(-8)
     .map(m => `${m.role === 'user' ? '用户' : 'Orca'}: ${m.content.slice(0, 400)}`)
     .join('\n');
 
   const initialPrompt = [
     '你是用户的私人 AI 管家（Orca），随时响应用户的对话、咨询与团队管理需求。',
     team.length ? `你手底下当前可用的执行团队与职位绑定：\n${formatTeamCatalog(team, roles)}` : '当前暂无可用手下执行 Agent（请直接作为私人 AI 回答用户）。',
-    isPlanOnly
+    (isPlanOnly && !isOrchestration)
       ? planModeHint
       : (mustDelegate
-          ? '本次需要委派手下执行：请返回 action="create_plan" 及合法 tasks 数组（每个子任务目标清晰、验收明确）。'
+          ? (isOrchestration
+              ? '本次为显式 /orchestration 多智能体协作任务：必须返回 action="create_plan" 及合法 tasks 数组（明确职责、无冲突并行分工、显式依赖与独立验收审查），严禁返回 action="direct"。'
+              : '本次需要委派手下执行：请返回 action="create_plan" 及合法 tasks 数组（每个子任务目标清晰、验收明确）。')
           : '请先自然判断用户意图类型，不要强行拆解规划：\n' +
             '- 日常交流、概念咨询、方案讨论、头脑风暴、询问建议或询问手下团队情况：直接返回 {"action":"direct","reply":"你的自然中文回复"}，绝不强行建任务！\n' +
             '- 明确要求写代码、改造项目、审查代码、多步骤工程落地或明确委派执行：返回 {"action":"create_plan","reply":"向用户简短汇报你将安排哪些手下去做","tasks":[...]}（请依据工作区继承与并发原则合理设置 dependsOn）。'),
@@ -922,6 +947,7 @@ export async function handleUserTurnWithAcp({
     workspaceHint,
     schedulingHint,
     goalHint,
+    orchestrationHint,
     skillsHint,
     memoryHint,
     historyText ? `近期对话：\n${historyText}` : '',
@@ -929,10 +955,10 @@ export async function handleUserTurnWithAcp({
     '',
     '请仅输出一个 ```json 代码块：',
     '```json',
-    isPlanOnly
+    (isPlanOnly && !isOrchestration)
       ? '{"action":"direct","reply":"结构化的只读分析与实现方案"}'
       : (mustDelegate
-          ? '{"action":"create_plan","reply":"简短中文说明","tasks":[{"id":"t1","agentId":"...","roleId":null,"kind":"execute","mode":"read-only","objective":"...","acceptance":"...","dependsOn":[]}]}'
+          ? `{"action":"create_plan","reply":"简短中文说明","tasks":[{"id":"t1","agentId":"...","roleId":null,"kind":"${enforceReadOnly ? 'plan' : 'execute'}","mode":"read-only","objective":"...","acceptance":"...","dependsOn":[]}]}`
           : '{"action":"direct","reply":"自然清晰的中文回复"}  或  {"action":"create_plan","reply":"简短中文说明","tasks":[{"id":"t1","agentId":"...","roleId":null,"kind":"execute","mode":"read-only","objective":"...","acceptance":"...","dependsOn":[]}]}'),
     '```',
   ].filter(Boolean).join('\n');
@@ -940,7 +966,7 @@ export async function handleUserTurnWithAcp({
   const configValues = { ...(model.acpConfig || {}) };
   if (acpCommand === 'plan' || isPlanOnly) configValues.collaboration_mode = 'plan';
 
-  // T3-Code Direct-First UX: unless user explicitly @mentions an Agent/Role or triggers /goal,
+  // T3-Code Direct-First UX: unless user explicitly @mentions an Agent/Role, triggers /goal, or invokes /orchestration,
   // run directly in the workspace via the active ACP Agent without creating delegated sub-tasks (t1).
   if (!mustDelegate) {
     return withAcpSupervisorSession(model.agentProfile, async ({ prompt, sessionId, reusedSession }) => {
@@ -989,13 +1015,18 @@ export async function handleUserTurnWithAcp({
         if (!mustDelegate && raw.trim()) {
           return { mode: 'direct', plan: null, resolvedMentions, reply: raw.trim(), sessionId };
         }
-        if (attempt === 1) throw new Error('ACP 主 Agent 未返回合法 JSON 计划');
+        if (attempt === 1) {
+          if (isOrchestration) {
+            throw createOrchestrationError('ORCHESTRATION_PLAN_REQUIRED', 'ACP 主 Agent 未返回合法 JSON 协作计划（/orchestration 禁止静默降级为普通直答）。');
+          }
+          throw new Error('ACP 主 Agent 未返回合法 JSON 计划');
+        }
         onProgress?.({ kind: 'reset' });
-        raw = await prompt('请仅输出一个包含 action 和 tasks 的合法 ```json 代码块。');
+        raw = await prompt('请仅输出一个包含 action="create_plan" 和 tasks 的合法 ```json 代码块。');
         continue;
       }
 
-      if (isPlanOnly || (parsed.action === 'direct' && !mustDelegate)) {
+      if ((!isOrchestration && isPlanOnly) || (parsed.action === 'direct' && !mustDelegate)) {
         const reply = String(parsed.reply || raw || '').trim();
         if (!reply) throw new Error('Empty supervisor response');
         return { mode: 'direct', plan: null, resolvedMentions, reply, sessionId };
@@ -1003,7 +1034,12 @@ export async function handleUserTurnWithAcp({
 
       if (parsed.action === 'create_plan' || Array.isArray(parsed.tasks)) {
         try {
-          const validated = validatePlan({ tasks: parsed.tasks }, team, { roles, resolvedMentions });
+          const validated = validatePlan({ tasks: parsed.tasks }, team, {
+            roles,
+            resolvedMentions,
+            orchestrationMode: isOrchestration,
+            enforceReadOnly,
+          });
           return {
             mode: 'orchestrate',
             plan: validated,
@@ -1014,11 +1050,15 @@ export async function handleUserTurnWithAcp({
         } catch (err) {
           if (attempt === 1) {
             const wrapped = new Error(`ACP 主 Agent 计划校验失败：${err.message}`);
-            wrapped.code = 'ACP_SUPERVISOR_INVALID_RESPONSE';
+            wrapped.code = err?.code || 'ACP_SUPERVISOR_INVALID_RESPONSE';
             throw wrapped;
           }
           onProgress?.({ kind: 'reset' });
-          raw = await prompt(`计划校验失败：${err.message}。\n请修正并仅重新输出合法的 \`\`\`json 代码块。`);
+          raw = await prompt(
+            isOrchestration
+              ? `计划校验失败：${err.message}。\n请按协作约束修正（review/plan 必须 read-only；所有 workspace-write 任务必须被后续只读 review 的 dependsOn 依赖链覆盖）并仅重新输出合法的 \`\`\`json 代码块。`
+              : `计划校验失败：${err.message}。\n请修正并仅重新输出合法的 \`\`\`json 代码块。`,
+          );
           continue;
         }
       }
@@ -1026,9 +1066,18 @@ export async function handleUserTurnWithAcp({
       if (!mustDelegate && typeof parsed.reply === 'string' && parsed.reply.trim()) {
         return { mode: 'direct', plan: null, resolvedMentions, reply: parsed.reply.trim(), sessionId };
       }
-      if (attempt === 1) throw new Error('No validated plan created for explicit @mention delegation');
+      if (attempt === 1) {
+        if (isOrchestration) {
+          throw createOrchestrationError('ORCHESTRATION_PLAN_REQUIRED', ORCHESTRATION_PLAN_REQUIRED_MESSAGE);
+        }
+        throw new Error('No validated plan created for explicit @mention delegation');
+      }
       onProgress?.({ kind: 'reset' });
-      raw = await prompt('本次需要委派执行，请输出合法的 {"action":"create_plan","tasks":[...]} JSON 代码块。');
+      raw = await prompt(
+        isOrchestration
+          ? '当前为 /orchestration 多智能体协作模式，禁止静默直接回复；请输出合法的 {"action":"create_plan","reply":"...","tasks":[...]} JSON 代码块。'
+          : '本次需要委派执行，请输出合法的 {"action":"create_plan","tasks":[...]} JSON 代码块。',
+      );
     }
     throw new Error('Empty supervisor response');
   }, {
@@ -1209,12 +1258,12 @@ export async function superviseRunWithAcp({
 }) {
   let turns = 0;
   let lastSummary = '';
+  let pausedForUserQuestion = false;
   const resolvedAutopilot = typeof autopilotMode === 'boolean'
     ? autopilotMode
     : Boolean(orchestrator.isAutopilotForRun?.(store.getRun(runId)));
 
   while (turns < maxTurns) {
-    turns++;
     const run = store.getRun(runId);
     if (['CANCELLED', 'CANCELLING', 'COMPLETED', 'REPAIR_LIMIT_REACHED'].includes(run.status)) {
       break;
@@ -1222,6 +1271,16 @@ export async function superviseRunWithAcp({
     if (run.approvals.some(a => a.decision === 'pending')) {
       break;
     }
+    const hasWaitingUserInput = Boolean(
+      (run.questions || []).some(q => q.status === 'pending')
+      || run.tasks.some(t => t.state === 'WAITING_USER_INPUT'),
+    );
+    const hasReadyNonMerge = run.tasks.some(t => t.state === 'READY' && t.kind !== 'merge');
+    if (hasWaitingUserInput && !hasReadyNonMerge) {
+      pausedForUserQuestion = true;
+      break;
+    }
+    turns++;
 
     const claimedSteers = typeof store.claimPendingSteersForRun === 'function'
       ? store.claimPendingSteersForRun(runId)
@@ -1319,6 +1378,17 @@ export async function superviseRunWithAcp({
       }
     }
 
+    const postTurnRun = store.getRun(runId);
+    const postWaitingQuestion = Boolean(
+      (postTurnRun.questions || []).some(q => q.status === 'pending')
+      || postTurnRun.tasks.some(t => t.state === 'WAITING_USER_INPUT'),
+    );
+    const postHasReady = postTurnRun.tasks.some(t => t.state === 'READY' && t.kind !== 'merge');
+    if (postWaitingQuestion && !postHasReady) {
+      pausedForUserQuestion = true;
+      break;
+    }
+
     const hasMoreSteers = typeof store.hasPendingSteersForRun === 'function' && store.hasPendingSteersForRun(runId);
     if (!tookAction && !hasMoreSteers) break;
   }
@@ -1328,12 +1398,13 @@ export async function superviseRunWithAcp({
     finalRun.status === 'ACTIVE' &&
     finalRun.tasks.length > 0 &&
     finalRun.tasks.every(t => t.state === 'SUCCEEDED') &&
-    !finalRun.approvals.some(a => a.decision === 'pending')
+    !finalRun.approvals.some(a => a.decision === 'pending') &&
+    !(finalRun.questions || []).some(q => q.status === 'pending')
   ) {
     store.setRunStatus(runId, 'COMPLETED');
   }
   try {
     orchestrator.maybeAutoAcceptDelivery?.(runId, { autopilotMode: resolvedAutopilot });
   } catch {}
-  return { run: store.getRun(runId), turns, summary: lastSummary };
+  return { run: store.getRun(runId), turns, summary: lastSummary, pausedForUserQuestion };
 }

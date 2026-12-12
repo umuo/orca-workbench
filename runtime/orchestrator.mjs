@@ -1,5 +1,5 @@
 import { listAgents } from '../agents.mjs';
-import { dispatch, dispatchParallel, cancel, cancelRun, awaitTasks, resolvePermissionApproval } from './executor.mjs';
+import { dispatch, dispatchParallel, cancel, cancelRun, awaitTasks, resolvePermissionApproval, answerTaskQuestion } from './executor.mjs';
 import { inspectRepository, integrateBranches, applyApprovedMerge } from './workspace.mjs';
 import { redactText } from './policy.mjs';
 import { findRoleByCapability } from './roles.mjs';
@@ -122,9 +122,13 @@ export class Orchestrator {
         if (run?.conversationId) {
           const done = run.tasks.filter(t => t.state === 'SUCCEEDED').length;
           const waitingApproval = run.approvals.some(a => a.decision === 'pending');
-          const summary = waitingApproval
-            ? `⚡ 自动编排已推进至合并审批阶段（${done}/${run.tasks.length} 完成），请核对审批卡片后决定是否合并。`
-            : `⚡ 自动编排流程已结束（当前状态：${run.status}，${done}/${run.tasks.length} 任务完成）。`;
+          const waitingQuestion = (run.questions || []).some(q => q.status === 'pending')
+            || run.tasks.some(t => t.state === 'WAITING_USER_INPUT');
+          const summary = waitingQuestion
+            ? `自动编排已暂停等待用户答复（${done}/${run.tasks.length} 完成），请在任务区卡片中回复后继续执行。`
+            : waitingApproval
+              ? `⚡ 自动编排已推进至合并审批阶段（${done}/${run.tasks.length} 完成），请核对审批卡片后决定是否合并。`
+              : `⚡ 自动编排流程已结束（当前状态：${run.status}，${done}/${run.tasks.length} 任务完成）。`;
           try {
             this.store.addMessage({
               conversationId: run.conversationId,
@@ -216,6 +220,10 @@ export class Orchestrator {
       mode: 'next_turn',
     });
     return { queued: true, eventId: evt.eventId, taskId };
+  }
+
+  answerTaskQuestion(payload = {}) {
+    return answerTaskQuestion(this.store, payload);
   }
 
   cancelTask(taskId, options = {}) {

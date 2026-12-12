@@ -156,6 +156,7 @@ contextBridge.exposeInMainWorld('desktop', {
   requestReview: (runId, options) => ipcRenderer.invoke('tasks:review', runId, options),
   evaluateReview: reviewTaskId => ipcRenderer.invoke('tasks:evaluate_review', reviewTaskId),
   requestMerge: (runId, targetBranch) => ipcRenderer.invoke('tasks:merge', runId, targetBranch),
+  answerTaskQuestion: payload => ipcRenderer.invoke('tasks:answer_question', payload),
 
   // Approvals, Deliveries & Event Replay
   resolveApproval: (approvalId, decision, actionDigest) =>

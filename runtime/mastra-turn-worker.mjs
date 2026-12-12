@@ -4,6 +4,14 @@ import { z } from 'zod';
 import { summarizeRolesForAgent } from './roles.mjs';
 import { validatePlan, DAG_SCHEDULING_GUIDANCE } from './planner.mjs';
 import { runSteerableMastraSession } from './supervisor.mjs';
+import { DEFAULT_INTERACTION_MODE, normalizeInteractionMode } from './permission-policy.mjs';
+import { filterWorkerSkillContexts } from './skills.mjs';
+import {
+  ORCHESTRATION_NO_EXECUTORS_MESSAGE,
+  ORCHESTRATION_PLAN_REQUIRED_MESSAGE,
+  createOrchestrationError,
+  buildOrchestrationCoordinatorGuidance,
+} from './orchestration-directive.mjs';
 
 let mastraCorePromise = null;
 
@@ -82,14 +90,27 @@ async function runHandleUserTurn(reqId, payload) {
     resolvedMentions = [],
     historyMessages = [],
     skillContexts = [],
+    coordinatorSkillContexts = [],
     projectMemoryPrompt = '',
     workspaceSummary = '',
     goalMode = false,
+    orchestrationMode = false,
+    interactionMode = DEFAULT_INTERACTION_MODE,
     model,
     timeoutMs = 120000,
   } = payload;
 
+  const isOrchestration = Boolean(orchestrationMode);
+  if (isOrchestration && (!Array.isArray(team) || team.length === 0)) {
+    throw createOrchestrationError('ORCHESTRATION_NO_EXECUTORS', ORCHESTRATION_NO_EXECUTORS_MESSAGE);
+  }
+  const effInteractionMode = normalizeInteractionMode(interactionMode, DEFAULT_INTERACTION_MODE);
+  const isPlanOnly = effInteractionMode === 'plan';
+  const effectiveGoalMode = isOrchestration ? false : Boolean(goalMode);
+  const safeWorkerSkills = filterWorkerSkillContexts(skillContexts);
+
   let createdPlan = null;
+  let lastPlanValidationError = null;
   let directReply = '';
   const emitProgress = evt => parentPort.postMessage({ type: 'progress', reqId, evt });
 
@@ -111,19 +132,37 @@ async function runHandleUserTurn(reqId, payload) {
       description: 'Delegate work by recording a validated structured task plan with owners, roles, dependencies, and acceptance criteria.',
       inputSchema: planSchema,
       execute: async input => {
-        const tasks = validatePlan(input, team, { roles, resolvedMentions });
-        createdPlan = tasks;
-        return { accepted: true, taskIds: tasks.map(t => t.id) };
+        try {
+          const tasks = validatePlan(input, team, {
+            roles,
+            resolvedMentions,
+            orchestrationMode: isOrchestration,
+            enforceReadOnly: isOrchestration && isPlanOnly,
+          });
+          createdPlan = tasks;
+          lastPlanValidationError = null;
+          return { accepted: true, taskIds: tasks.map(t => t.id) };
+        } catch (err) {
+          if (isOrchestration) {
+            lastPlanValidationError = err;
+            return {
+              accepted: false,
+              error: err?.message || '计划校验失败',
+              retryHint: '请根据上述校验错误修正 tasks（review/plan 必须 read-only，所有 workspace-write 任务必须被后续只读 review 的 dependsOn 依赖链覆盖）后重新调用 create_plan。',
+            };
+          }
+          throw err;
+        }
       },
     }),
   };
 
-  const mustDelegate = resolvedMentions.length > 0 || (goalMode && team.length > 0);
+  const mustDelegate = isOrchestration || resolvedMentions.length > 0 || (effectiveGoalMode && team.length > 0);
   const mentionPrompt = resolvedMentions.length
     ? `\n用户明确指派了以下成员（必须调用 create_plan 委派给对应执行者，禁止静默替换）：${resolvedMentions.map(m => `${m.label} -> agentId="${m.agentId}"${m.roleId ? ` (roleId="${m.roleId}")` : ''}`).join('；')}。`
     : '';
-  const skillsPrompt = skillContexts.length
-    ? `\n【本次启用的技能 Skills】\n${skillContexts.map(s => `### ${s.name}\n${s.instructions.slice(0, 1500)}`).join('\n\n')}`
+  const skillsPrompt = safeWorkerSkills.length
+    ? `\n【本次启用的技能 Skills】\n${safeWorkerSkills.map(s => `### ${s.name}\n${s.instructions.slice(0, 1500)}`).join('\n\n')}`
     : '';
   const memoryPrompt = typeof projectMemoryPrompt === 'string' && projectMemoryPrompt.trim()
     ? `\n${projectMemoryPrompt.trim().slice(0, 4800)}`
@@ -132,11 +171,18 @@ async function runHandleUserTurn(reqId, payload) {
     ? `\n${workspaceSummary.trim()}`
     : '';
   const schedulingPrompt = team.length > 0 ? DAG_SCHEDULING_GUIDANCE : '';
-  const goalPrompt = goalMode
+  const goalPrompt = effectiveGoalMode
     ? '\n【/goal 持续自治目标模式】请将目标拆解为完整、可闭环验证的子任务并准备由监督循环持续推进直到达成。'
     : '';
+  const orchestrationPrompt = buildOrchestrationCoordinatorGuidance({
+    orchestrationMode: isOrchestration,
+    interactionMode: effInteractionMode,
+    coordinatorSkillContexts,
+    team,
+    roles,
+  });
 
-  const historyText = historyMessages.slice(-8)
+  const historyText = (isOrchestration ? [] : historyMessages).slice(-8)
     .map(m => `${m.role === 'user' ? '用户' : 'Orca'}: ${m.content.slice(0, 400)}`)
     .join('\n');
 
@@ -148,11 +194,13 @@ async function runHandleUserTurn(reqId, payload) {
       '你是用户的私人 AI 管家（Orca），随时响应用户的对话、咨询、状态查询与团队管理指令。\n' +
       '重要定位：你本身不是亲自写代码干活的人，而是帮用户管理手底下执行 Agent 的私人主管——不要动不动强行拆任务！\n' +
       (mustDelegate
-        ? '本次需要委派手下执行：请先调用 list_agents，再调用 create_plan 生成清晰、可验收的结构化任务计划后结束。'
+        ? (isOrchestration
+            ? '本次为显式 /orchestration 多智能体协作任务：必须先调用 list_agents，再调用 create_plan 生成包含清晰职责、无冲突并行拆分、显式依赖与独立验收审查的结构化任务计划后结束，严禁直接聊天回复。'
+            : '本次需要委派手下执行：请先调用 list_agents，再调用 create_plan 生成清晰、可验收的结构化任务计划后结束。')
         : '请先自然判断用户意图：\n' +
           '- 日常对话、概念解答、方案讨论、头脑风暴、建议咨询或闲聊：直接用自然清晰的中文回答，绝对不要强行调用 create_plan。\n' +
           '- 明确需要工程落地、代码改造、深度审查、多步骤执行或明确要求安排手下去干活：先调用 list_agents，再调用 create_plan 委派给合适的手下（请依据工作区继承与并发原则合理设置 dependsOn）。') +
-      mentionPrompt + workspacePrompt + schedulingPrompt + goalPrompt + skillsPrompt + memoryPrompt,
+      mentionPrompt + workspacePrompt + schedulingPrompt + goalPrompt + orchestrationPrompt + skillsPrompt + memoryPrompt,
   });
 
   const controller = new AgentController({
@@ -160,7 +208,7 @@ async function runHandleUserTurn(reqId, payload) {
     agent: supervisor,
     tools: team.length > 0 ? tools : {},
     storage: new InMemoryStore({ id: 'router-session' }),
-    maxSteps: 4,
+    maxSteps: isOrchestration ? 6 : 4,
     modes: [{ id: 'route', name: '路由与规划', availableTools: team.length > 0 ? Object.keys(tools) : [] }],
   });
 
@@ -172,7 +220,7 @@ async function runHandleUserTurn(reqId, payload) {
     }
 
     const content = historyText ? `【近期对话】\n${historyText}\n\n【用户消息】\n${goal}` : goal;
-    emitProgress({ kind: 'stage', stage: 'waiting', label: '主 Agent 正在思考…' });
+    emitProgress({ kind: 'stage', stage: 'waiting', label: isOrchestration ? '主导 Agent 正在拆解多智能体协作计划…' : '主 Agent 正在思考…' });
     const outcome = await runSteerableMastraSession({
       session,
       content,
@@ -188,6 +236,15 @@ async function runHandleUserTurn(reqId, payload) {
 
     if (createdPlan) {
       return { mode: 'orchestrate', plan: createdPlan, resolvedMentions, reply: directReply.trim() };
+    }
+    if (isOrchestration) {
+      if (lastPlanValidationError) {
+        throw createOrchestrationError(
+          lastPlanValidationError.code || 'ORCHESTRATION_PLAN_INVALID',
+          `协作计划校验失败：${lastPlanValidationError.message}`,
+        );
+      }
+      throw createOrchestrationError('ORCHESTRATION_PLAN_REQUIRED', ORCHESTRATION_PLAN_REQUIRED_MESSAGE);
     }
     if (mustDelegate) {
       throw new Error('No validated plan created for explicit @mention delegation');

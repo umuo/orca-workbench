@@ -11,6 +11,10 @@ import {
   normalizeInteractionMode,
   selectPermissionOptionId,
 } from './permission-policy.mjs';
+import {
+  parseExclusiveTaskQuestionOutput,
+  buildTaskQuestionContinuationPrompt,
+} from './task-question-protocol.mjs';
 
 const PLAN_MODE_SYSTEM_NOTICE = [
   '【当前处于 Plan 仅规划模式】',
@@ -29,8 +33,10 @@ process.once('message', async ({
   interactionMode = null,
   sessionGrantedKeys = [],
   autoApprovePermissions = false,
+  allowUserQuestions = false,
 }) => {
   const pendingPermissions = new Map();
+  let pendingUserQuestion = null;
   let cancelling = false;
 
   const effectiveRuntimeMode = autoApprovePermissions === true
@@ -153,11 +159,35 @@ process.once('message', async ({
       }
       return;
     }
+    if (message.type === 'user_answer' && message.requestId) {
+      if (pendingUserQuestion && pendingUserQuestion.requestId === message.requestId) {
+        const active = pendingUserQuestion;
+        pendingUserQuestion = null;
+        active.cleanup?.();
+        active.resolve(String(message.answer ?? ''));
+      }
+      return;
+    }
+    if (message.type === 'user_question_rejected' && message.requestId) {
+      if (pendingUserQuestion && pendingUserQuestion.requestId === message.requestId) {
+        const active = pendingUserQuestion;
+        pendingUserQuestion = null;
+        active.cleanup?.();
+        active.reject(new Error(message.reason || 'Task question rejected by main process'));
+      }
+      return;
+    }
     if (message.type === 'cancel') {
       cancelling = true;
       for (const [reqId, resolver] of pendingPermissions.entries()) {
         pendingPermissions.delete(reqId);
         resolver({ outcome: { outcome: 'cancelled' } });
+      }
+      if (pendingUserQuestion) {
+        const active = pendingUserQuestion;
+        pendingUserQuestion = null;
+        active.cleanup?.();
+        active.reject(new Error('Task cancelled while waiting for user answer'));
       }
       void agent.connection.cancel().catch(() => {});
     }
@@ -211,81 +241,171 @@ process.once('message', async ({
     const basePromptPayload = typeof promptText === 'string' && promptText.trim()
       ? promptText
       : JSON.stringify(context);
-    const promptPayload = effectiveInteractionMode === 'plan'
+    const initialPromptPayload = effectiveInteractionMode === 'plan'
       ? `${PLAN_MODE_SYSTEM_NOTICE}\n\n${basePromptPayload}`
       : basePromptPayload;
-    let output = '';
     const toolMeta = new Map();
-    for await (const chunk of agent.connection.promptStream(promptPayload)) {
-      if (agent.connection.sessionId && !sessionSent) {
-        sessionSent = true;
-        process.send({ type: 'session', session: agent.connection.sessionId });
-      }
-      if (chunk.type === 'session-update' && chunk.update && typeof chunk.update === 'object') {
-        const update = chunk.update;
-        if (update.sessionUpdate === 'tool_call') {
-          const name = String(update.title || update.kind || 'tool').slice(0, 160);
-          const locations = Array.isArray(update.locations)
-            ? update.locations.slice(0, 8).map(l => (typeof l?.path === 'string' ? l.path : '')).filter(Boolean)
-            : [];
-          const kind = typeof update.kind === 'string' ? update.kind : null;
-          if (update.toolCallId) toolMeta.set(update.toolCallId, { name, kind, locations });
+
+    async function runPromptTurn(payload) {
+      let turnOutput = '';
+      for await (const chunk of agent.connection.promptStream(payload)) {
+        if (agent.connection.sessionId && !sessionSent) {
+          sessionSent = true;
+          process.send({ type: 'session', session: agent.connection.sessionId });
+        }
+        if (chunk.type === 'session-update' && chunk.update && typeof chunk.update === 'object') {
+          const update = chunk.update;
+          if (update.sessionUpdate === 'tool_call') {
+            const name = String(update.title || update.kind || 'tool').slice(0, 160);
+            const locations = Array.isArray(update.locations)
+              ? update.locations.slice(0, 8).map(l => (typeof l?.path === 'string' ? l.path : '')).filter(Boolean)
+              : [];
+            const kind = typeof update.kind === 'string' ? update.kind : null;
+            if (update.toolCallId) toolMeta.set(update.toolCallId, { name, kind, locations });
+            process.send({
+              type: 'tool',
+              phase: 'started',
+              toolCallId: update.toolCallId ?? null,
+              kind,
+              locations,
+              toolName: redactText(name),
+              session: agent.connection.sessionId ?? null,
+            });
+          } else if (
+            update.sessionUpdate === 'tool_call_update' &&
+            (update.status === 'completed' || update.status === 'failed')
+          ) {
+            const prev = update.toolCallId ? toolMeta.get(update.toolCallId) : null;
+            const name = String(update.title || prev?.name || update.kind || 'tool').slice(0, 160);
+            const locations = Array.isArray(update.locations)
+              ? update.locations.slice(0, 8).map(l => (typeof l?.path === 'string' ? l.path : '')).filter(Boolean)
+              : (prev?.locations || []);
+            const kind = typeof update.kind === 'string' ? update.kind : (prev?.kind || null);
+            process.send({
+              type: 'tool',
+              phase: update.status === 'failed' ? 'failed' : 'finished',
+              toolCallId: update.toolCallId ?? null,
+              kind,
+              locations,
+              toolName: redactText(name),
+              session: agent.connection.sessionId ?? null,
+            });
+          } else {
+            emitHeartbeat(update.sessionUpdate || 'session_update');
+          }
+          continue;
+        }
+        if (chunk.type === 'tool_call') {
           process.send({
             type: 'tool',
             phase: 'started',
-            toolCallId: update.toolCallId ?? null,
-            kind,
-            locations,
-            toolName: redactText(name),
+            toolName: redactText(String(chunk.toolName ?? chunk.title ?? 'tool').slice(0, 160)),
             session: agent.connection.sessionId ?? null,
           });
-        } else if (
-          update.sessionUpdate === 'tool_call_update' &&
-          (update.status === 'completed' || update.status === 'failed')
-        ) {
-          const prev = update.toolCallId ? toolMeta.get(update.toolCallId) : null;
-          const name = String(update.title || prev?.name || update.kind || 'tool').slice(0, 160);
-          const locations = Array.isArray(update.locations)
-            ? update.locations.slice(0, 8).map(l => (typeof l?.path === 'string' ? l.path : '')).filter(Boolean)
-            : (prev?.locations || []);
-          const kind = typeof update.kind === 'string' ? update.kind : (prev?.kind || null);
+          continue;
+        }
+        if (chunk.type === 'tool_result') {
           process.send({
             type: 'tool',
-            phase: update.status === 'failed' ? 'failed' : 'finished',
-            toolCallId: update.toolCallId ?? null,
-            kind,
-            locations,
-            toolName: redactText(name),
+            phase: 'finished',
+            toolName: redactText(String(chunk.toolName ?? chunk.title ?? 'tool').slice(0, 160)),
             session: agent.connection.sessionId ?? null,
           });
-        } else {
-          emitHeartbeat(update.sessionUpdate || 'session_update');
+          continue;
         }
-        continue;
+        if (chunk.type !== 'text') continue;
+        const safeChunk = redactText(chunk.text);
+        turnOutput += safeChunk;
+        pending += safeChunk;
+        if (turnOutput.length > 160000) throw new Error('Output limit exceeded');
       }
-      if (chunk.type === 'tool_call') {
-        process.send({
-          type: 'tool',
-          phase: 'started',
-          toolName: redactText(String(chunk.toolName ?? chunk.title ?? 'tool').slice(0, 160)),
-          session: agent.connection.sessionId ?? null,
-        });
-        continue;
+      return turnOutput;
+    }
+
+    function waitForUserAnswer(parsedQuestion) {
+      if (cancelling) {
+        return Promise.reject(new Error('Task cancelled while waiting for user answer'));
       }
-      if (chunk.type === 'tool_result') {
-        process.send({
-          type: 'tool',
-          phase: 'finished',
-          toolName: redactText(String(chunk.toolName ?? chunk.title ?? 'tool').slice(0, 160)),
-          session: agent.connection.sessionId ?? null,
-        });
-        continue;
+      const proc = agent.connection.agentProcess;
+      if (proc && (proc.exitCode !== null || proc.signalCode !== null)) {
+        const err = new Error(`ACP agent process exited before user answered (code: ${proc.exitCode}, signal: ${proc.signalCode})`);
+        err.code = 'ACP_PROCESS_LOST';
+        return Promise.reject(err);
       }
-      if (chunk.type !== 'text') continue;
-      const safeChunk = redactText(chunk.text);
-      output += safeChunk;
-      pending += safeChunk;
-      if (output.length > 160000) throw new Error('Output limit exceeded');
+      const requestId = randomUUID();
+      return new Promise((resolve, reject) => {
+        const onProcExit = (code, signal) => {
+          if (pendingUserQuestion?.requestId !== requestId) return;
+          pendingUserQuestion = null;
+          cleanup();
+          const err = new Error(`ACP 执行进程在等待用户答复期间退出 (code: ${code}, signal: ${signal})`);
+          err.code = 'ACP_PROCESS_LOST';
+          reject(err);
+        };
+        const onProcError = procErr => {
+          if (pendingUserQuestion?.requestId !== requestId) return;
+          pendingUserQuestion = null;
+          cleanup();
+          const err = new Error(`ACP 执行进程在等待用户答复期间出错：${procErr?.message || procErr}`);
+          err.code = 'ACP_PROCESS_LOST';
+          reject(err);
+        };
+        const cleanup = () => {
+          try { proc?.off('exit', onProcExit); } catch {}
+          try { proc?.off('error', onProcError); } catch {}
+        };
+        proc?.once('exit', onProcExit);
+        proc?.once('error', onProcError);
+        pendingUserQuestion = { requestId, resolve, reject, cleanup };
+        try {
+          process.send({
+            type: 'user_question',
+            requestId,
+            question: parsedQuestion.question,
+            context: parsedQuestion.context ?? null,
+            placeholder: parsedQuestion.placeholder ?? null,
+            session: agent.connection.sessionId ?? null,
+          });
+        } catch (sendErr) {
+          pendingUserQuestion = null;
+          cleanup();
+          reject(sendErr);
+        }
+      });
+    }
+
+    let currentPayload = initialPromptPayload;
+    let output = '';
+    let questionRounds = 0;
+    const MAX_QUESTION_ROUNDS = 8;
+    while (true) {
+      const turnOutput = await runPromptTurn(currentPayload);
+      flush();
+      if (cancelling) {
+        throw new Error('ACP prompt cancelled');
+      }
+      const parsedQuestion = allowUserQuestions === true
+        ? parseExclusiveTaskQuestionOutput(turnOutput)
+        : null;
+      if (!parsedQuestion) {
+        output = turnOutput;
+        break;
+      }
+      questionRounds += 1;
+      if (questionRounds > MAX_QUESTION_ROUNDS) {
+        throw new Error(`单次任务向用户提问次数超过上限（${MAX_QUESTION_ROUNDS}）`);
+      }
+      const userAnswer = await waitForUserAnswer(parsedQuestion);
+      if (cancelling) {
+        throw new Error('ACP prompt cancelled');
+      }
+      currentPayload = buildTaskQuestionContinuationPrompt({
+        question: parsedQuestion.question,
+        context: parsedQuestion.context,
+        answer: userAnswer,
+        interactionMode: effectiveInteractionMode,
+        mode,
+      });
     }
     flush();
     process.send({
@@ -304,17 +424,23 @@ process.once('message', async ({
   } catch (error) {
     flush();
     const message = String(error?.message ?? '');
+    const isProcessLost = error?.code === 'ACP_PROCESS_LOST';
     const acknowledged = cancelling && (
       message.includes('cancelled') ||
       message.includes('canceled')
     );
     process.send({
-      type: acknowledged ? 'cancelled' : 'failed',
+      type: acknowledged ? 'cancelled' : (isProcessLost ? 'process_lost' : 'failed'),
       session: agent.connection.sessionId ?? null,
       error: redactText(message),
     });
   } finally {
     clearInterval(interval);
+    if (pendingUserQuestion) {
+      const active = pendingUserQuestion;
+      pendingUserQuestion = null;
+      active.cleanup?.();
+    }
     for (const [reqId, resolver] of pendingPermissions.entries()) {
       pendingPermissions.delete(reqId);
       resolver({ outcome: { outcome: 'cancelled' } });

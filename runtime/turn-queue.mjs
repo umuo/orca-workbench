@@ -166,6 +166,8 @@ export class TurnQueueCoordinator {
         activeRunId: null,
         activeTurnId: null,
         runningTaskCount: 0,
+        waitingQuestionTaskCount: 0,
+        pendingQuestionCount: 0,
         pendingApprovalCount: 0,
         activeTestCount: 0,
         pendingDeliveryCount: 0,
@@ -207,7 +209,10 @@ export class TurnQueueCoordinator {
     );
     const tasks = run?.tasks || [];
     const approvals = run?.approvals || [];
+    const questions = run?.questions || [];
     const runningTasks = tasks.filter(t => RUNNING_TASK_STATES.has(t.state));
+    const waitingUserInputTasks = tasks.filter(t => t.state === 'WAITING_USER_INPUT');
+    const pendingQuestions = questions.filter(q => q.status === 'pending');
     const pendingApprovals = approvals.filter(a => a.decision === 'pending');
     const activeTestCount = (latestRunId && typeof this.store.listActiveTests === 'function')
       ? this.store.listActiveTests(latestRunId).length
@@ -228,11 +233,12 @@ export class TurnQueueCoordinator {
       workflowRunning ||
       workflowSessionActive ||
       runningTasks.length > 0 ||
+      waitingUserInputTasks.length > 0 ||
       activeTestCount > 0,
     );
     const activeRunId = activeTurn?.runId
       || workflowLive?.runId
-      || ((workflowRunning || workflowSessionActive || runningTasks.length > 0 || activeTestCount > 0) ? (workflowSession?.currentRunId || latestRunId) : null);
+      || ((workflowRunning || workflowSessionActive || runningTasks.length > 0 || waitingUserInputTasks.length > 0 || activeTestCount > 0) ? (workflowSession?.currentRunId || latestRunId) : null);
     const activeTurnId = activeTurn?.turnId || workflowLive?.turnId || null;
 
     const meta = this.#resolveCoordinatorFallbackMeta();
@@ -240,8 +246,9 @@ export class TurnQueueCoordinator {
       ? activeTurn
       : ((workflowLive?.supportsLiveDelivery && typeof workflowLive?.steerFn === 'function') ? workflowLive : null);
 
-    const activeTaskLabel = runningTasks[0]
-      ? `${runningTasks[0].roleName || runningTasks[0].agent || runningTasks[0].agentId}`
+    const focusTask = runningTasks[0] || waitingUserInputTasks[0] || null;
+    const activeTaskLabel = focusTask
+      ? `${focusTask.roleName || focusTask.agent || focusTask.agentId}`
       : null;
 
     let steering;
@@ -328,23 +335,31 @@ export class TurnQueueCoordinator {
       const refTurn = activeTurn || workflowLive;
       const tAgentId = refTurn?.targetAgentId || meta.agentId;
       const tAgentName = refTurn?.targetAgentName || meta.agentName;
-      const tTaskId = runningTasks[0]?.taskId || null;
-      const targetAmbiguous = runningTasks.length > 0;
+      const tTaskId = focusTask?.taskId || null;
+      const onlyWaitingInput = runningTasks.length === 0 && waitingUserInputTasks.length > 0;
+      const targetAmbiguous = runningTasks.length > 0 || waitingUserInputTasks.length > 0;
+      const waitingPhase = onlyWaitingInput ? 'waiting_user_input' : 'checkpoint';
       steering = {
         available: true,
         targetKind: 'coordinator',
         targetAgentId: tAgentId,
         targetAgentName: tAgentName,
-        targetPhase: 'checkpoint',
+        targetPhase: waitingPhase,
         targetRoundNo: Number(run?.deliveryRound || 1),
         targetTaskId: tTaskId,
         targetExecutorKey: `turn:${activeTurnId || ''}:run:${activeRunId || ''}:agent:${tAgentId}:task:${tTaskId || ''}`,
-        targetSummary: targetAmbiguous ? `发给 ${tAgentName}（当前执行：${activeTaskLabel}）` : '',
+        targetSummary: targetAmbiguous
+          ? (onlyWaitingInput
+              ? `发给 ${tAgentName}（当前待答复：${activeTaskLabel}）`
+              : `发给 ${tAgentName}（当前执行：${activeTaskLabel}）`)
+          : '',
         targetAmbiguous,
         driverKind: refTurn?.driverKind || meta.driverKind,
         supportsLiveDelivery: false,
         deliveryMode: 'checkpoint',
-        deliveryCapabilityLabel: '待下一检查点投递（当前执行驱动不支持运行中即时注入）',
+        deliveryCapabilityLabel: onlyWaitingInput
+          ? '协作任务等待答复中，新消息将入队保留，待当前任务完成后处理'
+          : '待下一检查点投递（当前执行驱动不支持运行中即时注入）',
         runId: activeRunId,
         turnId: activeTurnId,
         activeTaskLabel,
@@ -358,6 +373,8 @@ export class TurnQueueCoordinator {
       activeRunId,
       activeTurnId,
       runningTaskCount: runningTasks.length,
+      waitingQuestionTaskCount: waitingUserInputTasks.length,
+      pendingQuestionCount: Math.max(pendingQuestions.length, waitingUserInputTasks.filter(t => Boolean(t.pendingQuestion)).length),
       pendingApprovalCount: pendingApprovals.length,
       activeTestCount,
       pendingDeliveryCount: hasPendingDelivery ? 1 : 0,
@@ -536,6 +553,102 @@ export class TurnQueueCoordinator {
     this.store.setQueuePaused(conversationId, { paused: true, reason, detail });
   }
 
+  #pauseQueueForWaitingUserInput(conversationId) {
+    if (!conversationId) return;
+    if (this.manualStopByConv.has(conversationId)) return;
+    const queue = this.store.getQueueState(conversationId);
+    if (!queue.items.length) return;
+    if (queue.paused && ['manual_stop', 'waiting_approval', 'approval_rejected', 'task_failed'].includes(queue.pauseReason)) {
+      return;
+    }
+    this.#pauseQueueIfNonEmpty(conversationId, 'waiting_user_input', '存在待用户答复的协作任务提问，排队消息已暂停等待回复。');
+  }
+
+  #hasConversationWaitingUserInput(conversationId) {
+    if (!conversationId) return false;
+    try {
+      const waitingTask = this.store.db.prepare(`
+        SELECT 1
+        FROM sa_tasks t
+        JOIN sa_runs r ON r.id = t.run
+        WHERE r.conversation = ?
+          AND t.state = 'WAITING_USER_INPUT'
+        LIMIT 1
+      `).get(conversationId);
+      if (waitingTask) return true;
+
+      const pendingQuestion = this.store.db.prepare(`
+        SELECT 1
+        FROM sa_task_questions q
+        JOIN sa_runs r ON r.id = q.run_id
+        WHERE (r.conversation = ? OR q.conversation_id = ?)
+          AND q.status = 'pending'
+        LIMIT 1
+      `).get(conversationId, conversationId);
+      return Boolean(pendingQuestion);
+    } catch {
+      const exec = this.getExecutionState(conversationId);
+      return Boolean(exec.waitingQuestionTaskCount > 0 || exec.pendingQuestionCount > 0);
+    }
+  }
+
+  #hasConversationPendingApproval(conversationId) {
+    if (!conversationId) return false;
+    try {
+      const waitingApprovalTask = this.store.db.prepare(`
+        SELECT 1
+        FROM sa_tasks t
+        JOIN sa_runs r ON r.id = t.run
+        WHERE r.conversation = ?
+          AND t.state = 'WAITING_APPROVAL'
+        LIMIT 1
+      `).get(conversationId);
+      if (waitingApprovalTask) return true;
+
+      const pendingApproval = this.store.db.prepare(`
+        SELECT 1
+        FROM sa_approvals a
+        JOIN sa_runs r ON r.id = a.run_id
+        WHERE r.conversation = ?
+          AND a.decision = 'pending'
+        LIMIT 1
+      `).get(conversationId);
+      return Boolean(pendingApproval);
+    } catch {
+      const exec = this.getExecutionState(conversationId);
+      return exec.pendingApprovalCount > 0;
+    }
+  }
+
+  #maybeClearWaitingUserInputPause(conversationId, evtRunId = null) {
+    if (!conversationId) return false;
+    if (this.manualStopByConv.has(conversationId)) return false;
+    const queue = this.store.getQueueState(conversationId);
+    if (!queue.paused || queue.pauseReason !== 'waiting_user_input') return false;
+
+    const latestRunId = this.#resolveLatestRunId(conversationId);
+    if (evtRunId && latestRunId && evtRunId !== latestRunId) return false;
+
+    if (this.#hasConversationWaitingUserInput(conversationId)) return false;
+
+    const exec = this.getExecutionState(conversationId);
+    if (exec.pendingApprovalCount > 0 || this.#hasConversationPendingApproval(conversationId)) {
+      this.#pauseQueueIfNonEmpty(conversationId, 'waiting_approval', '存在待人工审批操作，排队消息已暂停等待审批处理。');
+      return false;
+    }
+    if (exec.pendingDeliveryCount > 0) {
+      this.#pauseQueueIfNonEmpty(
+        conversationId,
+        'waiting_acceptance',
+        '当前工程交付等待人工验收，队列中后续需求已按原顺序保留，验收通过后继续执行。',
+      );
+      return false;
+    }
+
+    this.store.setQueuePaused(conversationId, { paused: false });
+    return true;
+  }
+
   #handleStoreEvent(evt) {
     if (!evt || typeof evt !== 'object') return;
     let convId = evt.conversationId || null;
@@ -550,6 +663,12 @@ export class TurnQueueCoordinator {
       const isAckedOldRun = Boolean(evt.runId && this.acknowledgedRunIdByConv.get(convId) === evt.runId);
       if (state === 'WAITING_APPROVAL') {
         this.#pauseQueueIfNonEmpty(convId, 'waiting_approval', '存在待人工审批操作，排队消息已暂停等待审批处理。');
+      } else if (state === 'WAITING_USER_INPUT') {
+        this.#pauseQueueForWaitingUserInput(convId);
+      } else if (state === 'RUNNING') {
+        if (evt.payload?.resumedFromSlotQueue === true || Boolean(evt.payload?.questionId)) {
+          this.#maybeClearWaitingUserInputPause(convId, evt.runId);
+        }
       } else if (state === 'FAILED' || state === 'INTERRUPTED') {
         if (isAckedOldRun) {
           if (!this.manualStopByConv.has(convId) && !this.getExecutionState(convId).isBusy) {
@@ -574,6 +693,23 @@ export class TurnQueueCoordinator {
         }
         this.#scheduleSettleCheck(convId, evt.runId);
       }
+      return;
+    }
+
+    if (evt.type === 'task.question_requested') {
+      this.#emitExecutionUpdated(convId);
+      this.#pauseQueueForWaitingUserInput(convId);
+      return;
+    }
+
+    if (evt.type === 'task.question_answered') {
+      this.#emitExecutionUpdated(convId);
+      this.#maybeClearWaitingUserInputPause(convId, evt.runId);
+      return;
+    }
+
+    if (evt.type === 'task.question_resolved') {
+      this.#emitExecutionUpdated(convId);
       return;
     }
 
@@ -775,7 +911,7 @@ export class TurnQueueCoordinator {
           const q = this.store.getQueueState(conversationId);
           if (q.paused) return;
         }
-        if (run.status === 'WAITING_APPROVAL' || run.tasks.some(t => t.state === 'WAITING_APPROVAL')) {
+        if (run.status === 'WAITING_APPROVAL' || run.tasks.some(t => t.state === 'WAITING_APPROVAL' || t.state === 'WAITING_USER_INPUT')) {
           return;
         }
         if (run.status === 'ACTIVE' && run.tasks.some(t => t.state === 'READY' || t.state === 'BLOCKED')) {
@@ -1448,7 +1584,7 @@ export class TurnQueueCoordinator {
         this.orchestrator?.isWorkflowRunning?.(fallbackLatestRunId)
         || (latestRun && (
           ['ACTIVE', 'WAITING_APPROVAL'].includes(latestRun.status)
-          || latestRun.tasks?.some(t => ['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED', 'READY', 'BLOCKED'].includes(t.state))
+          || latestRun.tasks?.some(t => ['RUNNING', 'WAITING_AGENT', 'WAITING_USER_INPUT', 'CANCEL_REQUESTED', 'READY', 'BLOCKED'].includes(t.state))
         ))
       );
       if (hasLiveWork) runIdToCancel = fallbackLatestRunId;

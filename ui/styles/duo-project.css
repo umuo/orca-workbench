@@ -1457,3 +1457,237 @@ body:not(.closed) .chat-anchor-popover {
   animation: chat-anchor-flash 900ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
+/* ===== Main-area responsive topbar (container query) & empty-state polish ===== */
+.main-area {
+  container-type: inline-size;
+  container-name: main-area;
+}
+
+/* 基础防重叠：确保面包屑可收缩、项目名与标题可省略、工具区不被挤压、间距至少 8px */
+.main-area .topbar {
+  gap: 10px;
+}
+
+.main-area .topbar .breadcrumb {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.main-area #crumb-project-btn {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.main-area #crumb-project {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.main-area #crumb-project-git {
+  flex: 0 0 auto;
+  max-width: 96px;
+}
+
+.main-area #title {
+  flex: 0 16 auto;
+  min-width: 42px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.main-area .topbar-actions {
+  flex-shrink: 0;
+}
+
+/* 提前切换紧凑搜索（≤800px，覆盖侧栏折叠 720px 与双侧栏 464px，保留宽屏完整搜索栏） */
+@container main-area (max-width: 800px) {
+  .main-area .topbar {
+    padding-left: 12px;
+    padding-right: 12px;
+  }
+
+  .main-area #topbar-view-switch {
+    margin-right: 0;
+  }
+
+  .main-area #topbar-view-switch .topbar-seg-btn {
+    padding: 3px 7px;
+  }
+
+  .main-area #cmd-palette-trigger {
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    gap: 0;
+    justify-content: center;
+    border-color: transparent;
+    border-radius: 8px;
+    background: transparent;
+  }
+
+  .main-area #cmd-palette-trigger:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .main-area #cmd-palette-trigger .ico {
+    width: 14px;
+    height: 14px;
+  }
+
+  .main-area #cmd-palette-trigger > span,
+  .main-area #cmd-palette-trigger > .topbar-kbd {
+    display: none;
+  }
+
+  .main-area #crumb-project-git {
+    max-width: 84px;
+  }
+}
+
+/* 双侧栏窄主区（≤560px，覆盖 1100px 窗口 464px 宽 main-area）：按需收起装饰图标并缩短分支槽 */
+@container main-area (max-width: 560px) {
+  .main-area .topbar {
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+
+  .main-area .topbar .icon-btn,
+  .main-area #cmd-palette-trigger {
+    width: 28px;
+    height: 28px;
+  }
+
+  .main-area #topbar-view-switch .topbar-seg-btn {
+    padding: 3px 6px;
+    font-size: 11.5px;
+  }
+
+  .main-area #crumb-project,
+  .main-area #title {
+    font-size: 12.5px;
+  }
+
+  .main-area #run-status-pill {
+    padding: 1px 6px;
+    font-size: 10.5px;
+  }
+
+  body:not(.sidebar-collapsed) .main-area .breadcrumb {
+    gap: 4px;
+  }
+
+  body:not(.sidebar-collapsed) .main-area #crumb-project-btn {
+    padding: 3px 6px;
+    gap: 4px;
+  }
+
+  body:not(.sidebar-collapsed) .main-area #crumb-project-btn > .crumb-caret,
+  body:not(.sidebar-collapsed) .main-area .breadcrumb:has(#run-status-pill:not(.hidden)) #crumb-project-btn > .ico {
+    display: none;
+  }
+
+  body:not(.sidebar-collapsed) .main-area #crumb-project-git {
+    max-width: 56px;
+    padding: 1px 5px;
+    font-size: 10.5px;
+  }
+}
+
+/* 左侧栏折叠且主区较窄（≤640px，覆盖右栏拖至 600px 时 500px 主区）：保留 82px 交通灯留白并切为两行顶栏 */
+@container main-area (max-width: 640px) {
+  body.sidebar-collapsed .main-area .topbar {
+    height: auto;
+    min-height: 52px;
+    flex-wrap: wrap;
+    row-gap: 8px;
+    padding: 8px 10px 8px 82px;
+  }
+
+  body.sidebar-collapsed .main-area .breadcrumb {
+    flex: 1 0 100%;
+  }
+
+  body.sidebar-collapsed .main-area .topbar-actions {
+    margin-left: auto;
+  }
+}
+
+/* 极窄兜底（未折叠左侧栏且主区 ≤448px）：自动折为两行避免裁切 */
+@container main-area (max-width: 448px) {
+  body:not(.sidebar-collapsed) .main-area .topbar {
+    height: auto;
+    min-height: 52px;
+    flex-wrap: wrap;
+    row-gap: 8px;
+    padding-top: 8px;
+    padding-bottom: 8px;
+  }
+
+  body:not(.sidebar-collapsed) .main-area .breadcrumb {
+    flex: 1 0 100%;
+  }
+
+  body:not(.sidebar-collapsed) .main-area .topbar-actions {
+    margin-left: auto;
+  }
+}
+
+/* 空态标题 20px，Git 分支可见时隐藏重复的项目操作行 */
+.main-area #hero h1 {
+  font-size: 20px;
+  line-height: 1.35;
+  margin-bottom: 8px;
+}
+
+.main-area #hero-project {
+  overflow-wrap: anywhere;
+}
+
+.main-area:has(#crumb-project-git:not(.hidden):not(:empty)) #hero .hero-project-actions {
+  display: none;
+}
+
+/* 简化 .starter-chip 边框与视觉噪声（明暗主题自动走 CSS 变量），保留 hover 与键盘焦点反馈 */
+.main-area .starter-chip {
+  border: 1px solid transparent;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+}
+
+.main-area .starter-chip:hover {
+  background: var(--bg-hover);
+  border-color: var(--border);
+  color: var(--text-primary);
+}
+
+.main-area .starter-chip:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--focus-ring) 75%, transparent);
+  outline-offset: 1px;
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+/* 简化 .composer 阴影（含深色主题），保留 :focus-within 焦点反馈 */
+:root .main-area .composer,
+:root[data-theme="dark"] .main-area .composer {
+  box-shadow: var(--shadow-sm);
+}
+
+:root .main-area .composer:focus-within {
+  border-color: color-mix(in srgb, var(--text-primary) 26%, var(--border-strong));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--focus-ring) 14%, transparent), var(--shadow-sm);
+}
+
+:root[data-theme="dark"] .main-area .composer:focus-within {
+  border-color: color-mix(in srgb, var(--text-primary) 28%, var(--border-strong));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--focus-ring) 22%, transparent), var(--shadow-sm);
+}
+

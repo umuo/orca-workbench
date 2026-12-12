@@ -18,6 +18,11 @@ import { logger } from './logger.mjs';
 import { applyRoleOverrides, loadRoleSkillInstructions } from './roles.mjs';
 import { loadSkillBody } from './skills.mjs';
 import { defaultAcpComplianceGuard, ACP_COMPLIANCE_SYSTEM_NOTICE } from './acp-compliance.mjs';
+import { WORKFLOW_MODE_ORCHESTRATION } from './orchestration-directive.mjs';
+import {
+  ORCHESTRATION_TASK_QUESTION_INSTRUCTION,
+  TASK_QUESTION_ANSWER_MAX_LENGTH,
+} from './task-question-protocol.mjs';
 import {
   DEFAULT_RUNTIME_MODE,
   DEFAULT_INTERACTION_MODE,
@@ -140,10 +145,17 @@ async function resolveUpstreamWorktreeBase(store, task, { projectRoot, worktreeB
 
 const workers = new Map();
 const pendingPermissionApprovals = new Map();
+const pendingTaskQuestions = new Map();
+const queuedAnsweredResumes = new Map();
+const slotDrainSubscribedStores = new WeakSet();
 export const sessionPermissionGrants = new SessionPermissionGrants();
 
 export function getActiveWorkerCount() {
-  return workers.size;
+  let count = 0;
+  for (const w of workers.values()) {
+    if (!w.waitingUserQuestion) count += 1;
+  }
+  return count;
 }
 
 export function isWorkerActive(taskId) {
@@ -167,10 +179,303 @@ export function shutdownAllWorkers() {
     workers.delete(taskId);
   }
   pendingPermissionApprovals.clear();
+  pendingTaskQuestions.clear();
+  queuedAnsweredResumes.clear();
   if (count > 0) {
     logger.info('executor', `Shutdown terminated ${count} active worker(s)`);
   }
   return count;
+}
+
+function clearPendingQuestionsForTask(store, taskId, status = 'cancelled', reason = '任务已结束，提问已关闭。') {
+  queuedAnsweredResumes.delete(taskId);
+  for (const [questionId, bridge] of pendingTaskQuestions.entries()) {
+    if (bridge.taskId === taskId) {
+      pendingTaskQuestions.delete(questionId);
+    }
+  }
+  try {
+    store?.resolvePendingQuestionsForTask?.(taskId, status, reason);
+  } catch {}
+}
+
+function deliverAnswerToLiveWorker(store, { worker, questionId, taskId, attemptId, requestId, answer }) {
+  worker.waitingUserQuestion = false;
+  worker.queuedForSlot = false;
+  worker.activeQuestionId = null;
+  worker.resumeTimer?.();
+  try {
+    worker.child.send({
+      type: 'user_answer',
+      requestId,
+      answer,
+    });
+    return true;
+  } catch {
+    const deliveryErrMsg = '向原执行进程投递答复失败（进程连接已断开），任务已标记为中断待核查（不会自动重执行）。';
+    try {
+      store.markTaskQuestionInterrupted(questionId, deliveryErrMsg);
+      store.complete(taskId, attemptId, 'INTERRUPTED', deliveryErrMsg);
+    } catch {}
+    return false;
+  }
+}
+
+export function drainQueuedAnsweredResumes(store) {
+  if (!store || queuedAnsweredResumes.size === 0) return 0;
+  let resumedCount = 0;
+  for (const [taskId, entry] of [...queuedAnsweredResumes.entries()]) {
+    if (entry.store !== store) continue;
+    const worker = workers.get(taskId);
+    const workerAlive = Boolean(
+      worker &&
+      !worker.stopping &&
+      worker.attempt === entry.attemptId &&
+      worker.child?.connected,
+    );
+    if (!workerAlive) {
+      queuedAnsweredResumes.delete(taskId);
+      const lostReason = '已收到答复但原执行进程在等待并发空位期间退出，任务已标记为中断待核查（不会自动重执行）。';
+      try {
+        store.markTaskQuestionInterrupted(entry.questionId, lostReason);
+        const t = store.get(taskId);
+        if (t.state === 'WAITING_USER_INPUT') {
+          if (t.attemptId) store.complete(taskId, t.attemptId, 'INTERRUPTED', lostReason);
+          else store.transitionTask(taskId, 'INTERRUPTED', { waitingReason: null });
+        }
+      } catch {}
+      continue;
+    }
+
+    let claim;
+    try {
+      claim = store.claimSlotForAnsweredTask({
+        taskId,
+        attemptId: entry.attemptId,
+        questionId: entry.questionId,
+        maxConcurrency: entry.maxConcurrency,
+      });
+    } catch {
+      queuedAnsweredResumes.delete(taskId);
+      continue;
+    }
+
+    if (claim?.stale) {
+      queuedAnsweredResumes.delete(taskId);
+      continue;
+    }
+    if (!claim?.claimed) {
+      // Concurrency cap is still full; preserve FIFO order and wait for next slot release.
+      break;
+    }
+
+    queuedAnsweredResumes.delete(taskId);
+    if (deliverAnswerToLiveWorker(store, {
+      worker,
+      questionId: entry.questionId,
+      taskId,
+      attemptId: entry.attemptId,
+      requestId: entry.requestId,
+      answer: entry.answer,
+    })) {
+      resumedCount += 1;
+    }
+  }
+  return resumedCount;
+}
+
+function ensureSlotDrainListener(store) {
+  if (!store || typeof store.subscribe !== 'function' || slotDrainSubscribedStores.has(store)) return;
+  slotDrainSubscribedStores.add(store);
+  store.subscribe(evt => {
+    if (evt?.type !== 'task.updated') return;
+    if (!['SUCCEEDED', 'FAILED', 'INTERRUPTED', 'CANCELLED', 'WAITING_USER_INPUT'].includes(evt.payload?.state)) return;
+    if (queuedAnsweredResumes.size === 0) return;
+    queueMicrotask(() => {
+      try { drainQueuedAnsweredResumes(store); } catch {}
+    });
+  });
+}
+
+/**
+ * Authoritative main-process handler for answering a pending orchestration task question.
+ * Validates association, state, non-empty answer, and live worker continuity before resuming
+ * the exact same attempt & ACP session. Enforces maxConcurrency strictly by queuing answered
+ * resumes until a slot frees up rather than exceeding the global concurrency limit.
+ */
+export function answerTaskQuestion(store, {
+  questionId,
+  answer,
+  conversationId,
+  runId = null,
+  taskId = null,
+  maxConcurrency = undefined,
+} = {}) {
+  if (typeof answer !== 'string' || !answer.trim()) {
+    const err = new Error('请输入有效的答复内容后再继续。');
+    err.code = 'TASK_QUESTION_EMPTY_ANSWER';
+    throw err;
+  }
+  const trimmedAnswer = answer.trim();
+  if (trimmedAnswer.length > TASK_QUESTION_ANSWER_MAX_LENGTH) {
+    const err = new Error(`答复内容过长（最多 ${TASK_QUESTION_ANSWER_MAX_LENGTH} 字符）。`);
+    err.code = 'TASK_QUESTION_ANSWER_TOO_LONG';
+    throw err;
+  }
+  if (typeof questionId !== 'string' || !questionId.trim()) {
+    const err = new Error('未找到对应的待答复提问。');
+    err.code = 'TASK_QUESTION_NOT_FOUND';
+    throw err;
+  }
+  if (typeof conversationId !== 'string' || !conversationId.trim()) {
+    const err = new Error('缺少当前会话标识，拒绝跨会话答复。');
+    err.code = 'TASK_QUESTION_CONVERSATION_MISMATCH';
+    throw err;
+  }
+
+  const cleanQid = questionId.trim();
+  const cleanConvId = conversationId.trim();
+  const q = store.getTaskQuestion(cleanQid);
+
+  if (!q.conversationId || q.conversationId !== cleanConvId) {
+    const err = new Error('不能跨会话答复其他会话的任务提问。');
+    err.code = 'TASK_QUESTION_CONVERSATION_MISMATCH';
+    throw err;
+  }
+  if (runId && q.runId !== runId) {
+    const err = new Error('提问与目标运行不匹配，已拒绝答复。');
+    err.code = 'TASK_QUESTION_ASSOCIATION_MISMATCH';
+    throw err;
+  }
+  if (taskId && q.taskId !== taskId) {
+    const err = new Error('提问与目标任务不匹配，已拒绝答复。');
+    err.code = 'TASK_QUESTION_ASSOCIATION_MISMATCH';
+    throw err;
+  }
+  if (q.status === 'answered') {
+    const err = new Error('该问题已答复并提交，请勿重复提交。');
+    err.code = 'TASK_QUESTION_ALREADY_ANSWERED';
+    throw err;
+  }
+  if (q.status !== 'pending') {
+    const err = new Error(q.resolutionReason || '该提问已过期、取消或中断，无法继续答复。');
+    err.code = 'TASK_QUESTION_EXPIRED';
+    throw err;
+  }
+
+  const runRow = store.db.prepare('SELECT id, conversation, status, workflow_mode FROM sa_runs WHERE id=?').get(q.runId);
+  if (!runRow || runRow.workflow_mode !== WORKFLOW_MODE_ORCHESTRATION) {
+    const err = new Error('仅原生 /orchestration 协作任务支持答复续跑。');
+    err.code = 'TASK_QUESTION_NOT_ORCHESTRATION';
+    throw err;
+  }
+  if (runRow.conversation !== cleanConvId) {
+    const err = new Error('不能跨会话答复其他会话的任务提问。');
+    err.code = 'TASK_QUESTION_CONVERSATION_MISMATCH';
+    throw err;
+  }
+
+  const bridge = pendingTaskQuestions.get(cleanQid);
+  const worker = workers.get(q.taskId);
+  const workerAlive = Boolean(
+    bridge &&
+    worker &&
+    !worker.stopping &&
+    worker.attempt === q.attemptId &&
+    bridge.requestId === q.requestId &&
+    worker.child?.connected,
+  );
+
+  if (!workerAlive) {
+    pendingTaskQuestions.delete(cleanQid);
+    const lostReason = '原执行进程已退出或连接断开，该提问已失效，任务已标记为中断待核查（不会自动重执行）。';
+    store.resolvePendingQuestionsForTask(q.taskId, 'interrupted', lostReason);
+    try {
+      const currentTask = store.get(q.taskId);
+      if (currentTask.state === 'WAITING_USER_INPUT') {
+        if (currentTask.attemptId) {
+          store.complete(q.taskId, currentTask.attemptId, 'INTERRUPTED', lostReason);
+        } else {
+          store.transitionTask(q.taskId, 'INTERRUPTED', { waitingReason: null });
+        }
+      }
+    } catch {}
+    const err = new Error(lostReason);
+    err.code = 'TASK_QUESTION_EXPIRED';
+    throw err;
+  }
+
+  // Synchronously claim the in-memory bridge to block concurrent duplicate submits.
+  pendingTaskQuestions.delete(cleanQid);
+
+  const effMaxConcurrency = maxConcurrency ?? store.policy?.maxConcurrency;
+  let updatedQuestion;
+  try {
+    updatedQuestion = store.answerTaskQuestion({
+      questionId: cleanQid,
+      answer: trimmedAnswer,
+      conversationId: cleanConvId,
+      runId: runId || q.runId,
+      taskId: taskId || q.taskId,
+      maxConcurrency: effMaxConcurrency,
+    });
+  } catch (dbErr) {
+    // Only restore bridge if the question is somehow still pending and worker is still alive.
+    try {
+      const latest = store.getTaskQuestion(cleanQid);
+      if (latest.status === 'pending' && workers.get(q.taskId) === worker && !worker.stopping && worker.child?.connected) {
+        pendingTaskQuestions.set(cleanQid, bridge);
+      }
+    } catch {}
+    throw dbErr;
+  }
+
+  if (updatedQuestion.queuedForSlot) {
+    worker.waitingUserQuestion = true;
+    worker.queuedForSlot = true;
+    worker.activeQuestionId = cleanQid;
+    ensureSlotDrainListener(store);
+    queuedAnsweredResumes.set(q.taskId, {
+      store,
+      questionId: cleanQid,
+      taskId: q.taskId,
+      runId: q.runId,
+      attemptId: q.attemptId,
+      requestId: bridge.requestId,
+      answer: updatedQuestion.answer,
+      maxConcurrency: effMaxConcurrency,
+    });
+    // Immediately check in case a slot was released concurrently right after the transaction.
+    const drainedNow = drainQueuedAnsweredResumes(store);
+    const stillQueued = queuedAnsweredResumes.has(q.taskId);
+    return {
+      ok: true,
+      queuedForSlot: stillQueued && drainedNow === 0,
+      waitingReason: stillQueued ? '已答复，等待并发空位后沿原会话继续' : null,
+      question: updatedQuestion,
+      task: store.get(q.taskId),
+    };
+  }
+
+  if (!deliverAnswerToLiveWorker(store, {
+    worker,
+    questionId: cleanQid,
+    taskId: q.taskId,
+    attemptId: q.attemptId,
+    requestId: bridge.requestId,
+    answer: updatedQuestion.answer,
+  })) {
+    const err = new Error('原执行进程连接已断开，未能送达答复，任务已标记为中断待核查。');
+    err.code = 'TASK_QUESTION_DELIVERY_FAILED';
+    throw err;
+  }
+
+  return {
+    ok: true,
+    queuedForSlot: false,
+    question: updatedQuestion,
+    task: store.get(q.taskId),
+  };
 }
 
 export function resolvePermissionApproval(store, approval) {
@@ -239,6 +544,16 @@ export function cancel(store, id, options = {}) {
   const worker = workers.get(id);
   if (!worker) {
     const task = store.get(id);
+    if (task.state === 'WAITING_USER_INPUT') {
+      clearPendingPermissionsForTask(store, id);
+      clearPendingQuestionsForTask(store, id, 'cancelled', '任务已取消，待答复提问已关闭。');
+      if (task.attemptId) {
+        store.complete(id, task.attemptId, 'CANCELLED', '任务已取消。');
+      } else {
+        store.transitionTask(id, 'CANCELLED');
+      }
+      return { accepted: true, state: 'CANCELLED' };
+    }
     if (['CREATED', 'BLOCKED', 'READY', 'WAITING_APPROVAL'].includes(task.state)) {
       clearPendingPermissionsForTask(store, id);
       store.transitionTask(id, 'CANCELLED');
@@ -248,6 +563,12 @@ export function cancel(store, id, options = {}) {
   }
   if (worker.stopping) return { accepted: true, state: 'CANCEL_REQUESTED' };
   clearPendingPermissionsForTask(store, id);
+  if (worker.waitingUserQuestion || worker.queuedForSlot || worker.activeQuestionId) {
+    clearPendingQuestionsForTask(store, id, 'cancelled', '任务已取消，待答复提问已关闭。');
+    worker.waitingUserQuestion = false;
+    worker.queuedForSlot = false;
+    worker.activeQuestionId = null;
+  }
   store.markCancelRequested(id, worker.attempt);
   worker.stopping = true;
   try {
@@ -268,7 +589,10 @@ export function cancelRun(store, runId, options = {}) {
     if (workers.has(task.taskId)) {
       cancel(store, task.taskId, options);
       activeCancels.push(task.taskId);
-    } else if (['RUNNING', 'WAITING_AGENT'].includes(task.state)) {
+    } else if (['RUNNING', 'WAITING_AGENT', 'WAITING_USER_INPUT'].includes(task.state)) {
+      if (task.state === 'WAITING_USER_INPUT') {
+        clearPendingQuestionsForTask(store, task.taskId, 'cancelled', '协作运行已取消，待答复提问已关闭。');
+      }
       if (task.attemptId) {
         store.complete(task.taskId, task.attemptId, 'INTERRUPTED', '未确认子进程停止，已标记为中断待核查。');
       } else {
@@ -320,8 +644,12 @@ export async function dispatch(store, id, options = {}) {
     ...store.buildContextPackage(task),
     compliancePolicy: ACP_COMPLIANCE_SYSTEM_NOTICE,
   };
-  const runRow = store.db.prepare('SELECT project_root, conversation FROM sa_runs WHERE id=?').get(task.runId);
+  const runRow = store.db.prepare('SELECT project_root, conversation, workflow_mode FROM sa_runs WHERE id=?').get(task.runId);
   const projectRoot = options.projectRoot ?? runRow?.project_root ?? null;
+  const isOrchestrationTask = runRow?.workflow_mode === WORKFLOW_MODE_ORCHESTRATION && task.kind !== 'merge';
+  if (isOrchestrationTask) {
+    context.constraints = [...(context.constraints || []), ORCHESTRATION_TASK_QUESTION_INSTRUCTION];
+  }
 
   // Role personalisation (P2): per-role model / ACP config overrides and role Skills, taken from the
   // snapshot frozen at task creation so later role edits don't change already-planned work.
@@ -451,6 +779,9 @@ export async function dispatch(store, id, options = {}) {
       runId: task.runId,
       stopping: false,
       forceKilled: false,
+      waitingUserQuestion: false,
+      queuedForSlot: false,
+      activeQuestionId: null,
       startedAtMs,
       lastActivityAt: startedAtMs,
       donePromise: null,
@@ -615,12 +946,79 @@ export async function dispatch(store, id, options = {}) {
               child.send({ type: 'permission_response', requestId: message.requestId, decision: 'rejected' });
             } catch {}
           }
+        } else if (message.type === 'user_question') {
+          const reqId = typeof message.requestId === 'string' ? message.requestId.trim() : '';
+          const qText = typeof message.question === 'string' ? message.question.trim() : '';
+          const liveRun = store.db.prepare('SELECT workflow_mode, status, conversation FROM sa_runs WHERE id=?').get(task.runId);
+          const validSource = Boolean(
+            isOrchestrationTask &&
+            workers.get(id) === worker &&
+            !worker.stopping &&
+            !timedOut &&
+            reqId &&
+            qText &&
+            liveRun?.workflow_mode === WORKFLOW_MODE_ORCHESTRATION &&
+            !['CANCELLED', 'CANCELLING', 'COMPLETED', 'APPROVAL_REJECTED'].includes(liveRun.status),
+          );
+          if (!validSource) {
+            logger.warn('executor', 'Rejected task user_question from non-orchestration or invalid source', {
+              runId: task.runId,
+              taskId: id,
+              workflowMode: liveRun?.workflow_mode ?? null,
+            });
+            try {
+              child.send({
+                type: 'user_question_rejected',
+                requestId: reqId || message.requestId,
+                reason: '仅原生 /orchestration 协作模式下的活动子任务允许向用户提问。',
+              });
+            } catch {}
+            return;
+          }
+          try {
+            worker.pauseTimer?.();
+            worker.waitingUserQuestion = true;
+            const createdQ = store.createTaskQuestion({
+              runId: task.runId,
+              taskId: id,
+              attemptId: attempt,
+              requestId: reqId,
+              sessionRef: message.session ?? null,
+              question: qText,
+              context: message.context ?? null,
+              placeholder: message.placeholder ?? null,
+            });
+            worker.activeQuestionId = createdQ.id;
+            pendingTaskQuestions.set(createdQ.id, {
+              questionId: createdQ.id,
+              taskId: id,
+              runId: task.runId,
+              conversationId: createdQ.conversationId,
+              attemptId: attempt,
+              requestId: reqId,
+            });
+            // Releasing a running slot may allow an already-answered waiting task to resume.
+            queueMicrotask(() => {
+              try { drainQueuedAnsweredResumes(store); } catch {}
+            });
+          } catch (qErr) {
+            worker.waitingUserQuestion = false;
+            worker.activeQuestionId = null;
+            worker.resumeTimer?.();
+            try {
+              child.send({
+                type: 'user_question_rejected',
+                requestId: reqId,
+                reason: qErr?.message || '持久化任务提问失败',
+              });
+            } catch {}
+          }
         } else {
           reply = message;
         }
       } catch {
         // Task/conversation may have been deleted concurrently while worker was winding down
-        if (!['session', 'activity', 'tool', 'permission_request', 'permission_auto_approved', 'permission_denied'].includes(message.type)) {
+        if (!['session', 'activity', 'tool', 'permission_request', 'permission_auto_approved', 'permission_denied', 'user_question'].includes(message.type)) {
           reply = message;
         }
       }
@@ -632,8 +1030,27 @@ export async function dispatch(store, id, options = {}) {
 
     worker.donePromise = new Promise(resolve => {
       child.once('close', async code => {
+        const wasWaitingUserQuestion = Boolean(worker.waitingUserQuestion || worker.activeQuestionId);
+        const wasQueuedForSlot = Boolean(worker.queuedForSlot);
+        const lostQuestionId = worker.activeQuestionId || null;
         workers.delete(id);
         clearPendingPermissionsForTask(store, id);
+        if (worker.stopping) {
+          clearPendingQuestionsForTask(store, id, 'cancelled', '任务已取消，待答复提问已关闭。');
+        } else {
+          clearPendingQuestionsForTask(store, id, 'interrupted', '执行进程已退出，待答复提问已中断失效；请核查后决定是否重试。');
+          if (wasQueuedForSlot && lostQuestionId) {
+            try {
+              store.markTaskQuestionInterrupted(
+                lostQuestionId,
+                '已收到答复但原执行进程在等待并发空位期间退出，任务已标记为中断待核查（不会自动重执行）。',
+              );
+            } catch {}
+          }
+        }
+        worker.waitingUserQuestion = false;
+        worker.queuedForSlot = false;
+        worker.activeQuestionId = null;
         clearTimeout(worker.grace);
         clearTimers();
         const endedAtMs = Date.now();
@@ -653,7 +1070,7 @@ export async function dispatch(store, id, options = {}) {
             store.db.prepare('UPDATE sa_attempts SET session=? WHERE id=?').run(reply.session, attempt);
           }
 
-          const ok = !timedOut && !worker.stopping && code === 0 && reply?.type === 'result' && typeof reply.text === 'string';
+          const ok = !timedOut && !worker.stopping && !wasWaitingUserQuestion && code === 0 && reply?.type === 'result' && typeof reply.text === 'string';
           let finalState;
           let finalResult;
           if (worker.stopping) {
@@ -662,6 +1079,16 @@ export async function dispatch(store, id, options = {}) {
             finalResult = confirmedCancel
               ? '任务已确认取消。'
               : '未收到外部 Agent 取消确认（已强制终止），状态标记为中断待核查。';
+          } else if (wasQueuedForSlot) {
+            finalState = 'INTERRUPTED';
+            finalResult = reply?.error
+              ? `已收到答复但原执行进程在等待并发空位期间退出：${reply.error}（已标记为中断待核查，未自动重执行）。`
+              : '已收到答复但原执行进程在等待并发空位期间退出，已标记为中断待核查（未自动重执行）。';
+          } else if (wasWaitingUserQuestion || reply?.type === 'process_lost') {
+            finalState = 'INTERRUPTED';
+            finalResult = reply?.error
+              ? `执行进程在等待用户答复期间退出：${reply.error}（已标记为中断待核查，未自动重执行）。`
+              : '执行进程在等待用户答复期间退出，已标记为中断待核查（未自动重执行）。';
           } else if (ok) {
             finalState = 'SUCCEEDED';
             finalResult = reply.text;
@@ -753,6 +1180,7 @@ export async function dispatch(store, id, options = {}) {
           }
 
           store.complete(id, attempt, finalState, finalResult);
+          try { drainQueuedAnsweredResumes(store); } catch {}
           complianceLease.release({
             ok: finalState === 'SUCCEEDED',
             errorMessage: finalState === 'SUCCEEDED' ? '' : finalResult,
@@ -803,6 +1231,7 @@ export async function dispatch(store, id, options = {}) {
       interactionMode: resolvedInteractionMode,
       sessionGrantedKeys: sessionPermissionGrants.list(scopeKey),
       autoApprovePermissions: options.autoApprovePermissions === true,
+      allowUserQuestions: isOrchestrationTask,
     });
 
     return {
@@ -839,7 +1268,7 @@ export async function dispatchParallel(store, taskIds, options = {}) {
   return results;
 }
 
-const TERMINAL_OR_WAITING = new Set(['SUCCEEDED', 'FAILED', 'INTERRUPTED', 'CANCELLED', 'WAITING_APPROVAL']);
+const TERMINAL_OR_WAITING = new Set(['SUCCEEDED', 'FAILED', 'INTERRUPTED', 'CANCELLED', 'WAITING_APPROVAL', 'WAITING_USER_INPUT']);
 
 export function awaitTasks(store, taskIds, { timeoutMs = 300000, maxTotalMs } = {}) {
   const targets = new Set(taskIds);

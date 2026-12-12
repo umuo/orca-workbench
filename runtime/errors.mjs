@@ -39,6 +39,24 @@ export function formatUserError(error) {
   if (code === 'PLUGIN_INVALID_RESULT') return raw || '插件返回的结果格式无效。';
   if (code === 'ACP_SUPERVISOR_UNAVAILABLE') return raw;
   if (code === 'ACP_SUPERVISOR_INVALID_RESPONSE') return raw;
+  if ([
+    'ORCHESTRATION_GOAL_REQUIRED',
+    'ORCHESTRATION_NO_EXECUTORS',
+    'ORCHESTRATION_PLAN_REQUIRED',
+    'ORCHESTRATION_PLAN_INVALID',
+    'PLAN_MODE_WRITE_FORBIDDEN',
+    'TASK_QUESTION_EMPTY_ANSWER',
+    'TASK_QUESTION_ANSWER_TOO_LONG',
+    'TASK_QUESTION_NOT_FOUND',
+    'TASK_QUESTION_NOT_ORCHESTRATION',
+    'TASK_QUESTION_CONVERSATION_MISMATCH',
+    'TASK_QUESTION_ASSOCIATION_MISMATCH',
+    'TASK_QUESTION_ALREADY_ANSWERED',
+    'TASK_QUESTION_EXPIRED',
+    'TASK_QUESTION_DELIVERY_FAILED',
+  ].includes(code)) {
+    return raw;
+  }
   if (code === 'INVALID_ROLE_ID') return '职位 ID 需以小写字母开头，仅含小写字母/数字/-/_，最长 40 位。';
   if (code === 'INVALID_ROLE_NAME') return '职位名称不能为空，且不能包含空格或 @。';
   if (code === 'INVALID_PROFILE_ID') return '请为职位选择绑定的执行 Agent。';

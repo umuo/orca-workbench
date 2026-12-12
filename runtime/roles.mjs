@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { isCoordinatorOnlySkill } from './skills.mjs';
 
 /**
  * Role capabilities let workflow code pick a role by *what it does* instead of
@@ -265,6 +266,7 @@ export async function loadRoleSkillInstructions(snapshot, loadSkill, existingIns
     let skill = null;
     try { skill = await loadSkill(id); } catch {}
     if (!skill?.instructions) { missing.push(id); continue; }
+    if (isCoordinatorOnlySkill(skill)) continue;
     const name = skill.name || id;
     loaded.push(id);
     if (existing.some(line => line.startsWith(`[Skill: ${name}]`))) continue;

@@ -5,6 +5,17 @@ import { validatePlan, validateAdditionalTasks, DAG_SCHEDULING_GUIDANCE } from '
 import { runWorkspaceTests } from './test-runner.mjs';
 import { summarizeWorkspaceForPlanner } from './workspace.mjs';
 import { isSerializableHttpModel, runMastraWorkerRequest } from './mastra-worker-host.mjs';
+import { DEFAULT_INTERACTION_MODE, normalizeInteractionMode } from './permission-policy.mjs';
+import { filterWorkerSkillContexts, loadBuiltinSkill } from './skills.mjs';
+import {
+  ORCHESTRATION_SLASH_COMMAND,
+  ORCHESTRATION_EMPTY_GOAL_MESSAGE,
+  ORCHESTRATION_NO_EXECUTORS_MESSAGE,
+  ORCHESTRATION_PLAN_REQUIRED_MESSAGE,
+  createOrchestrationError,
+  parseSlashOrchestrationInput,
+  buildOrchestrationCoordinatorGuidance,
+} from './orchestration-directive.mjs';
 import {
   isAcpSupervisorModel,
   handleUserTurnWithAcp,
@@ -309,8 +320,10 @@ export async function handleUserTurn({
   agents = null,
   historyMessages = [],
   skillContexts = [],
+  coordinatorSkillContexts = [],
   projectMemoryPrompt = '',
   goalMode = false,
+  orchestrationMode = false,
   acpCommand = null,
   projectRoot = null,
   runtimeMode = null,
@@ -322,13 +335,39 @@ export async function handleUserTurn({
   onRegisterLive = null,
   onProgress = null,
 }) {
-  z.string().trim().min(1).max(16000).parse(goal);
+  const parsedOrch = parseSlashOrchestrationInput(goal, { orchestrationMode: Boolean(orchestrationMode) });
+  if (parsedOrch.isOrchestration && parsedOrch.emptyGoal) {
+    throw createOrchestrationError('ORCHESTRATION_GOAL_REQUIRED', ORCHESTRATION_EMPTY_GOAL_MESSAGE);
+  }
+  const effectiveOrchestrationMode = parsedOrch.isOrchestration;
+  const effectiveGoal = effectiveOrchestrationMode ? parsedOrch.goalText : goal;
+  const effectiveGoalMode = effectiveOrchestrationMode ? false : Boolean(goalMode);
+  const effectiveAcpCommand = effectiveOrchestrationMode ? null : acpCommand;
+  const effectiveHistoryMessages = effectiveOrchestrationMode ? [] : historyMessages;
+  const effInteractionMode = normalizeInteractionMode(interactionMode, DEFAULT_INTERACTION_MODE);
+  const isPlanOnly = effInteractionMode === 'plan';
+
+  z.string().trim().min(1).max(16000).parse(effectiveGoal);
   z.array(z.string()).max(16).parse(teamIds);
-  if (!model) throw new Error('SUPERVISOR_MODEL_REQUIRED');
 
   const allAgents = agents ?? await listAgents();
   const resolvedMentions = resolveMentions(mentions, roles, allAgents, teamIds);
   const team = allAgents.filter(a => a.canExecute && teamIds.includes(a.id));
+
+  if (effectiveOrchestrationMode && team.length === 0) {
+    throw createOrchestrationError('ORCHESTRATION_NO_EXECUTORS', ORCHESTRATION_NO_EXECUTORS_MESSAGE);
+  }
+  if (!model) throw new Error('SUPERVISOR_MODEL_REQUIRED');
+
+  const safeWorkerSkillContexts = filterWorkerSkillContexts(skillContexts);
+  let effectiveCoordinatorSkills = Array.isArray(coordinatorSkillContexts)
+    ? coordinatorSkillContexts.filter(s => s && s.instructions)
+    : [];
+  if (effectiveOrchestrationMode && effectiveCoordinatorSkills.length === 0) {
+    const builtinOrch = await loadBuiltinSkill(ORCHESTRATION_SLASH_COMMAND, 6000).catch(() => null);
+    if (builtinOrch) effectiveCoordinatorSkills = [builtinOrch];
+  }
+
   const workspaceSummary = projectRoot
     ? await summarizeWorkspaceForPlanner(projectRoot).catch(() => '')
     : '';
@@ -336,20 +375,22 @@ export async function handleUserTurn({
 
   if (isAcpSupervisorModel(model)) {
     return handleUserTurnWithAcp({
-      goal,
+      goal: effectiveGoal,
       team,
       roles,
       resolvedMentions,
-      historyMessages,
-      skillContexts,
+      historyMessages: effectiveHistoryMessages,
+      skillContexts: safeWorkerSkillContexts,
+      coordinatorSkillContexts: effectiveCoordinatorSkills,
       projectMemoryPrompt,
       workspaceSummary,
       schedulingGuidance,
-      goalMode,
-      acpCommand,
+      goalMode: effectiveGoalMode,
+      orchestrationMode: effectiveOrchestrationMode,
+      acpCommand: effectiveAcpCommand,
       projectRoot,
       runtimeMode,
-      interactionMode,
+      interactionMode: effInteractionMode,
       sessionGrants,
       scopeKey,
       onPermissionRequest,
@@ -363,15 +404,18 @@ export async function handleUserTurn({
 
   if (isSerializableHttpModel(model)) {
     return runMastraWorkerRequest('handleUserTurn', {
-      goal,
+      goal: effectiveGoal,
       team,
       roles,
       resolvedMentions,
-      historyMessages,
-      skillContexts,
+      historyMessages: effectiveHistoryMessages,
+      skillContexts: safeWorkerSkillContexts,
+      coordinatorSkillContexts: effectiveCoordinatorSkills,
       projectMemoryPrompt,
       workspaceSummary,
-      goalMode,
+      goalMode: effectiveGoalMode,
+      orchestrationMode: effectiveOrchestrationMode,
+      interactionMode: effInteractionMode,
       model,
       timeoutMs,
     }, {
@@ -382,6 +426,7 @@ export async function handleUserTurn({
 
   const { Agent, AgentController, InMemoryStore, createTool } = await loadMastraCore();
   let createdPlan = null;
+  let lastPlanValidationError = null;
   let directReply = '';
 
   const tools = {
@@ -402,19 +447,37 @@ export async function handleUserTurn({
       description: 'Delegate work by recording a validated structured task plan with owners, roles, dependencies, and acceptance criteria.',
       inputSchema: planSchema,
       execute: async input => {
-        const tasks = validatePlan(input, team, { roles, resolvedMentions });
-        createdPlan = tasks;
-        return { accepted: true, taskIds: tasks.map(t => t.id) };
+        try {
+          const tasks = validatePlan(input, team, {
+            roles,
+            resolvedMentions,
+            orchestrationMode: effectiveOrchestrationMode,
+            enforceReadOnly: effectiveOrchestrationMode && isPlanOnly,
+          });
+          createdPlan = tasks;
+          lastPlanValidationError = null;
+          return { accepted: true, taskIds: tasks.map(t => t.id) };
+        } catch (err) {
+          if (effectiveOrchestrationMode) {
+            lastPlanValidationError = err;
+            return {
+              accepted: false,
+              error: err?.message || '计划校验失败',
+              retryHint: '请根据上述校验错误修正 tasks（review/plan 必须 read-only，所有 workspace-write 任务必须被后续只读 review 的 dependsOn 依赖链覆盖）后重新调用 create_plan。',
+            };
+          }
+          throw err;
+        }
       },
     }),
   };
 
-  const mustDelegate = resolvedMentions.length > 0 || (goalMode && team.length > 0);
+  const mustDelegate = effectiveOrchestrationMode || resolvedMentions.length > 0 || (effectiveGoalMode && team.length > 0);
   const mentionPrompt = resolvedMentions.length
     ? `\n用户明确指派了以下成员（必须调用 create_plan 委派给对应执行者，禁止静默替换）：${resolvedMentions.map(m => `${m.label} -> agentId="${m.agentId}"${m.roleId ? ` (roleId="${m.roleId}")` : ''}`).join('；')}。`
     : '';
-  const skillsPrompt = skillContexts.length
-    ? `\n【本次启用的技能 Skills】\n${skillContexts.map(s => `### ${s.name}\n${s.instructions.slice(0, 1500)}`).join('\n\n')}`
+  const skillsPrompt = safeWorkerSkillContexts.length
+    ? `\n【本次启用的技能 Skills】\n${safeWorkerSkillContexts.map(s => `### ${s.name}\n${s.instructions.slice(0, 1500)}`).join('\n\n')}`
     : '';
   const memoryPrompt = typeof projectMemoryPrompt === 'string' && projectMemoryPrompt.trim()
     ? `\n${projectMemoryPrompt.trim().slice(0, 4800)}`
@@ -423,11 +486,18 @@ export async function handleUserTurn({
     ? `\n${workspaceSummary.trim()}`
     : '';
   const schedulingPrompt = schedulingGuidance;
-  const goalPrompt = goalMode
+  const goalPrompt = effectiveGoalMode
     ? '\n【/goal 持续自治目标模式】请将目标拆解为完整、可闭环验证的子任务并准备由监督循环持续推进直到达成。'
     : '';
+  const orchestrationPrompt = buildOrchestrationCoordinatorGuidance({
+    orchestrationMode: effectiveOrchestrationMode,
+    interactionMode: effInteractionMode,
+    coordinatorSkillContexts: effectiveCoordinatorSkills,
+    team,
+    roles,
+  });
 
-  const historyText = historyMessages.slice(-8)
+  const historyText = effectiveHistoryMessages.slice(-8)
     .map(m => `${m.role === 'user' ? '用户' : 'Orca'}: ${m.content.slice(0, 400)}`)
     .join('\n');
 
@@ -439,11 +509,13 @@ export async function handleUserTurn({
       '你是用户的私人 AI 管家（Orca），随时响应用户的对话、咨询、状态查询与团队管理指令。\n' +
       '重要定位：你本身不是亲自写代码干活的人，而是帮用户管理手底下执行 Agent 的私人主管——不要动不动强行拆任务！\n' +
       (mustDelegate
-        ? '本次需要委派手下执行：请先调用 list_agents，再调用 create_plan 生成清晰、可验收的结构化任务计划后结束。'
+        ? (effectiveOrchestrationMode
+            ? '本次为显式 /orchestration 多智能体协作任务：必须先调用 list_agents，再调用 create_plan 生成包含清晰职责、无冲突并行拆分、显式依赖与独立验收审查的结构化任务计划后结束，严禁直接聊天回复。'
+            : '本次需要委派手下执行：请先调用 list_agents，再调用 create_plan 生成清晰、可验收的结构化任务计划后结束。')
         : '请先自然判断用户意图：\n' +
           '- 日常对话、概念解答、方案讨论、头脑风暴、建议咨询或闲聊：直接用自然清晰的中文回答，绝对不要强行调用 create_plan。\n' +
           '- 明确需要工程落地、代码改造、深度审查、多步骤执行或明确要求安排手下去干活：先调用 list_agents，再调用 create_plan 委派给合适的手下（请依据工作区继承与并发原则合理设置 dependsOn）。') +
-      mentionPrompt + workspacePrompt + schedulingPrompt + goalPrompt + skillsPrompt + memoryPrompt,
+      mentionPrompt + workspacePrompt + schedulingPrompt + goalPrompt + orchestrationPrompt + skillsPrompt + memoryPrompt,
   });
 
   const controller = new AgentController({
@@ -451,7 +523,7 @@ export async function handleUserTurn({
     agent: supervisor,
     tools: team.length > 0 ? tools : {},
     storage: new InMemoryStore({ id: 'router-session' }),
-    maxSteps: 4,
+    maxSteps: effectiveOrchestrationMode ? 6 : 4,
     modes: [{ id: 'route', name: '路由与规划', availableTools: team.length > 0 ? Object.keys(tools) : [] }],
   });
 
@@ -462,8 +534,8 @@ export async function handleUserTurn({
       if (team.length > 0) await session.permissions.setForTool({ toolName, policy: 'allow' });
     }
 
-    const content = historyText ? `【近期对话】\n${historyText}\n\n【用户消息】\n${goal}` : goal;
-    onProgress?.({ kind: 'stage', stage: 'waiting', label: '主 Agent 正在思考…' });
+    const content = historyText ? `【近期对话】\n${historyText}\n\n【用户消息】\n${effectiveGoal}` : effectiveGoal;
+    onProgress?.({ kind: 'stage', stage: 'waiting', label: effectiveOrchestrationMode ? '主导 Agent 正在拆解多智能体协作计划…' : '主 Agent 正在思考…' });
     const outcome = await runSteerableMastraSession({
       session,
       content,
@@ -479,6 +551,15 @@ export async function handleUserTurn({
 
     if (createdPlan) {
       return { mode: 'orchestrate', plan: createdPlan, resolvedMentions, reply: directReply.trim() };
+    }
+    if (effectiveOrchestrationMode) {
+      if (lastPlanValidationError) {
+        throw createOrchestrationError(
+          lastPlanValidationError.code || 'ORCHESTRATION_PLAN_INVALID',
+          `协作计划校验失败：${lastPlanValidationError.message}`,
+        );
+      }
+      throw createOrchestrationError('ORCHESTRATION_PLAN_REQUIRED', ORCHESTRATION_PLAN_REQUIRED_MESSAGE);
     }
     if (mustDelegate) {
       throw new Error('No validated plan created for explicit @mention delegation');
@@ -514,6 +595,7 @@ export function buildEvidenceDigest(store, runId) {
   ).join('\n');
 
   const pendingApprovals = run.approvals.filter(a => a.decision === 'pending');
+  const pendingQuestions = (run.questions || []).filter(q => q.status === 'pending');
   const memPrompt = run.projectRoot && typeof store.getEffectiveProjectMemoryPrompt === 'function'
     ? store.getEffectiveProjectMemoryPrompt(run.projectRoot)
     : '';
@@ -525,6 +607,7 @@ export function buildEvidenceDigest(store, runId) {
     `\n【任务状态】\n${taskLines || '(无)'}`,
     testLines ? `\n【真实测试证据】\n${testLines}` : '',
     diffLines ? `\n【Git Diff 与冲突证据】\n${diffLines}` : '',
+    pendingQuestions.length ? `\n【待用户答复提问】${pendingQuestions.map(q => `${q.taskId}:${q.question.slice(0, 120)}`).join('; ')}` : '',
     pendingApprovals.length ? `\n【待人工审批】${pendingApprovals.map(a => `${a.kind}:${a.title}`).join('; ')}` : '',
   ].filter(Boolean).join('\n');
 }
@@ -575,9 +658,9 @@ export async function superviseRun({
 
   let turns = 0;
   let lastSummary = '';
+  let pausedForUserQuestion = false;
 
   while (turns < maxTurns) {
-    turns++;
     const run = store.getRun(runId);
     if (['CANCELLED', 'CANCELLING', 'COMPLETED', 'REPAIR_LIMIT_REACHED'].includes(run.status)) {
       break;
@@ -585,6 +668,16 @@ export async function superviseRun({
     if (run.approvals.some(a => a.decision === 'pending')) {
       break;
     }
+    const hasWaitingUserInput = Boolean(
+      (run.questions || []).some(q => q.status === 'pending')
+      || run.tasks.some(t => t.state === 'WAITING_USER_INPUT'),
+    );
+    const hasReadyNonMerge = run.tasks.some(t => t.state === 'READY' && t.kind !== 'merge');
+    if (hasWaitingUserInput && !hasReadyNonMerge) {
+      pausedForUserQuestion = true;
+      break;
+    }
+    turns++;
 
     const claimedSteers = typeof store.claimPendingSteersForRun === 'function'
       ? store.claimPendingSteersForRun(runId)
@@ -792,6 +885,17 @@ export async function superviseRun({
       }
     }
 
+    const postTurnRun = store.getRun(runId);
+    const postWaitingQuestion = Boolean(
+      (postTurnRun.questions || []).some(q => q.status === 'pending')
+      || postTurnRun.tasks.some(t => t.state === 'WAITING_USER_INPUT'),
+    );
+    const postHasReady = postTurnRun.tasks.some(t => t.state === 'READY' && t.kind !== 'merge');
+    if (postWaitingQuestion && !postHasReady) {
+      pausedForUserQuestion = true;
+      break;
+    }
+
     const hasMoreSteers = typeof store.hasPendingSteersForRun === 'function' && store.hasPendingSteersForRun(runId);
     if (!tookAction && !hasMoreSteers) break;
   }
@@ -801,12 +905,13 @@ export async function superviseRun({
     finalRun.status === 'ACTIVE' &&
     finalRun.tasks.length > 0 &&
     finalRun.tasks.every(t => t.state === 'SUCCEEDED') &&
-    !finalRun.approvals.some(a => a.decision === 'pending')
+    !finalRun.approvals.some(a => a.decision === 'pending') &&
+    !(finalRun.questions || []).some(q => q.status === 'pending')
   ) {
     store.setRunStatus(runId, 'COMPLETED');
   }
   try {
     orchestrator.maybeAutoAcceptDelivery?.(runId, { autopilotMode: resolvedAutopilot });
   } catch {}
-  return { run: store.getRun(runId), turns, summary: lastSummary };
+  return { run: store.getRun(runId), turns, summary: lastSummary, pausedForUserQuestion };
 }

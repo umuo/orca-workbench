@@ -76,6 +76,17 @@ export function validatePlan(input, team, options = {}) {
   const normalized = tasks.map(task => {
     const owner = team.find(a => a.id === task.agentId);
     if (!owner) throw new Error('Agent unavailable');
+    const kind = task.kind || 'execute';
+    if (options.orchestrationMode === true && kind === 'merge') {
+      const err = new Error('协作规划阶段不能直接创建 merge 合并任务，合并需在验收后通过审批流程发起');
+      err.code = 'ORCHESTRATION_PLAN_INVALID';
+      throw err;
+    }
+    if (options.enforceReadOnly === true && task.mode === 'workspace-write') {
+      const err = new Error('当前处于 Plan 仅规划模式，禁止创建 workspace-write 写入任务，请将所有任务 mode 设为 read-only');
+      err.code = 'PLAN_MODE_WRITE_FORBIDDEN';
+      throw err;
+    }
     if (task.roleId && lockedRoleAgents.has(task.roleId)) {
       const expectedAgentId = lockedRoleAgents.get(task.roleId);
       if (task.agentId !== expectedAgentId) {
@@ -84,10 +95,17 @@ export function validatePlan(input, team, options = {}) {
     }
     visit(task);
     const role = task.roleId ? roleById.get(task.roleId) : null;
-    const mode = task.mode || role?.mode || (task.kind === 'plan' || task.kind === 'review' ? 'read-only' : 'read-only');
+    const mode = options.enforceReadOnly === true
+      ? 'read-only'
+      : (task.mode || role?.mode || (kind === 'plan' || kind === 'review' ? 'read-only' : 'read-only'));
+    if (options.orchestrationMode === true && (kind === 'review' || kind === 'plan') && mode === 'workspace-write') {
+      const err = new Error(`协作规划中任务「${task.id}」的 kind 为 ${kind}，不允许使用 workspace-write 写入模式，请将其 mode 设为 read-only`);
+      err.code = 'ORCHESTRATION_PLAN_INVALID';
+      throw err;
+    }
     return {
       ...task,
-      kind: task.kind || 'execute',
+      kind,
       roleId: task.roleId ?? null,
       roleName: role?.name ?? null,
       mode,
@@ -96,6 +114,40 @@ export function validatePlan(input, team, options = {}) {
       state: task.dependsOn.length ? 'BLOCKED' : 'READY',
     };
   });
+
+  if (options.orchestrationMode === true) {
+    const writeTasks = normalized.filter(t => t.mode === 'workspace-write');
+    if (writeTasks.length > 0) {
+      const normalizedById = new Map(normalized.map(t => [t.id, t]));
+      const readOnlyReviews = normalized.filter(t => t.kind === 'review' && t.mode === 'read-only');
+      const coveredByReview = new Set();
+      const collectAncestors = startId => {
+        const stack = [...(normalizedById.get(startId)?.dependsOn || [])];
+        while (stack.length > 0) {
+          const depId = stack.pop();
+          if (coveredByReview.has(depId)) continue;
+          coveredByReview.add(depId);
+          const depTask = normalizedById.get(depId);
+          if (depTask?.dependsOn?.length) {
+            for (const upstream of depTask.dependsOn) {
+              if (!coveredByReview.has(upstream)) stack.push(upstream);
+            }
+          }
+        }
+      };
+      for (const rev of readOnlyReviews) {
+        collectAncestors(rev.id);
+      }
+      const uncoveredWrites = writeTasks.filter(t => !coveredByReview.has(t.id));
+      if (uncoveredWrites.length > 0) {
+        const err = new Error(
+          `协作计划包含写入任务（${uncoveredWrites.map(t => t.id).join('、')}），但缺少依赖它们的下游只读独立审查任务（kind: "review", mode: "read-only"）；请补充覆盖这些写入任务依赖链的 review 任务。`,
+        );
+        err.code = 'ORCHESTRATION_PLAN_INVALID';
+        throw err;
+      }
+    }
+  }
 
   // Verify every explicitly mentioned agent/role appears in the validated plan (no silent drop/swap).
   for (const m of resolvedMentions) {

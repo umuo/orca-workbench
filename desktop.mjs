@@ -45,6 +45,18 @@ import { registerProvidersIpc } from './runtime/ipc/providers-ipc.mjs';
 import { runWorkspaceTests } from './runtime/test-runner.mjs';
 import { extractMentionsFromText, resolveMentions } from './runtime/roles.mjs';
 import { discoverSkills, loadSkillBody } from './runtime/skills.mjs';
+import {
+  WORKFLOW_MODE_ORCHESTRATION,
+  ORCHESTRATION_EMPTY_GOAL_MESSAGE,
+  ORCHESTRATION_NO_EXECUTORS_MESSAGE,
+  ORCHESTRATION_PLAN_REQUIRED_MESSAGE,
+  createOrchestrationError,
+  parseSlashOrchestrationInput,
+  parseTurnDirectives as parseTurnDirectivesShared,
+  resolveOrchestrationExecutionPolicy,
+  resolveOrchestrationTargetConversation,
+  buildWorkerTaskInstructions,
+} from './runtime/orchestration-directive.mjs';
 import { PluginRegistry } from './runtime/plugins/registry.mjs';
 import { logger } from './runtime/logger.mjs';
 import { formatUserError } from './runtime/errors.mjs';
@@ -527,7 +539,8 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
             run.status === 'ACTIVE' &&
             run.tasks.length > 0 &&
             run.tasks.every(t => t.state === 'SUCCEEDED') &&
-            !run.approvals.some(a => a.decision === 'pending')
+            !run.approvals.some(a => a.decision === 'pending') &&
+            !(run.questions || []).some(q => q.status === 'pending')
           ) {
             store.setRunStatus(run.runId, 'COMPLETED');
           }
@@ -814,6 +827,21 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
         const team = item.team?.length
           ? item.team
           : allAgents.filter(a => a.canExecute).map(a => a.id);
+        const parsedOrch = parseSlashOrchestrationInput(item.content, {
+          orchestrationMode: Boolean(item.directives?.orchestrationMode),
+        });
+        if (parsedOrch.isOrchestration) {
+          const res = await executeAllocateTurn({
+            goal: item.content,
+            team,
+            request: randomUUID(),
+            conversation: conversationId,
+            mentions: item.mentions || [],
+            executionMode: item.executionMode || 'step',
+            extra: { ...(item.directives || {}), orchestrationMode: true, goalMode: false },
+          });
+          return { outcome: res?.cancelled ? 'cancelled' : 'succeeded', runId: res?.runId ?? null };
+        }
         const convRow = store.db.prepare('SELECT latest_run_id FROM sa_conversations WHERE id=?').get(conversationId);
         let run = null;
         if (convRow?.latest_run_id) {
@@ -1759,6 +1787,13 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
         }
         const tasks = run.tasks || [];
         const hasReady = tasks.some(t => t.state === 'READY' && t.kind !== 'merge');
+        const hasWaitingQuestion = Boolean(
+          (run.questions || []).some(q => q.status === 'pending')
+          || tasks.some(t => t.state === 'WAITING_USER_INPUT'),
+        );
+        if (hasWaitingQuestion && !hasReady) {
+          return { started: false, alreadyRunning: false, reason: 'waiting_user_input', runId };
+        }
         const hasRunning = tasks.some(t => ['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED'].includes(t.state));
         const allDone = tasks.length > 0 && tasks.every(t => t.state === 'SUCCEEDED');
         const hasCompletedExec = tasks.some(t => t.state === 'SUCCEEDED' && ['execute', 'repair'].includes(t.kind));
@@ -1812,42 +1847,12 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     }
 
     async function parseTurnDirectives(rawText, extra = {}) {
-      let text = String(rawText ?? '').trim();
-      let goalMode = Boolean(extra?.goalMode);
-      let acpCommand = typeof extra?.acpCommand === 'string' && extra.acpCommand.trim() ? extra.acpCommand.trim() : null;
-      const skillIds = new Set(Array.isArray(extra?.skillIds) ? extra.skillIds.filter(s => typeof s === 'string' && s.trim()) : []);
-
-      // Detect leading slash directives like `/goal ...`, `/plan ...`, or `/<skill-id> ...`
-      const slashMatch = text.match(/^\/([a-zA-Z0-9_-]+)(?:\s+([\s\S]*))?$/);
-      if (slashMatch) {
-        const cmd = slashMatch[1].toLowerCase();
-        const rest = (slashMatch[2] || '').trim();
-        if (cmd === 'goal') {
-          goalMode = true;
-          if (rest) text = rest;
-        } else if (cmd === 'plan') {
-          acpCommand = 'plan';
-          if (rest) text = rest;
-        } else {
-          const skills = await discoverSkills(activeProjectRoot, { extraSkills: pluginRegistry.getEnabledSkills() }).catch(() => []);
-          const matchedSkill = skills.find(s => s.id === cmd || s.name.toLowerCase() === cmd);
-          if (matchedSkill) {
-            skillIds.add(matchedSkill.id);
-            if (rest) text = rest;
-          } else if (!acpCommand) {
-            acpCommand = cmd;
-          }
-        }
-      }
-
-      const skillContexts = [];
-      for (const sid of skillIds) {
-        try {
-          const loaded = await loadSkillBody(sid, activeProjectRoot, 6000, { extraSkills: pluginRegistry.getEnabledSkills() });
-          if (loaded) skillContexts.push(loaded);
-        } catch {}
-      }
-      return { text, goalMode, acpCommand, skillContexts, skillIds: [...skillIds] };
+      return parseTurnDirectivesShared(rawText, extra, {
+        projectRoot: activeProjectRoot,
+        extraSkills: pluginRegistry.getEnabledSkills(),
+        discoverSkills,
+        loadSkillBody,
+      });
     }
 
     handle('runs:auto', (runId, teamIds) => {
@@ -1858,6 +1863,46 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     async function executeFollowUpTurn({ runId, text, team, mentions, executionMode, extra = {} }) {
       const run = store.getRun(runId);
       const isSteerCheckpoint = Boolean(extra?.isSteerCheckpoint);
+      if (!isSteerCheckpoint) {
+        const parsedOrch = parseSlashOrchestrationInput(text, {
+          orchestrationMode: Boolean(extra?.orchestrationMode),
+        });
+        if (parsedOrch.isOrchestration) {
+          if (parsedOrch.emptyGoal) {
+            throw createOrchestrationError('ORCHESTRATION_GOAL_REQUIRED', ORCHESTRATION_EMPTY_GOAL_MESSAGE);
+          }
+          const sourceModes = run.conversationId ? store.getConversationModes(run.conversationId) : null;
+          const sourceProjectRoot = resolveConversationProjectRoot(run.conversationId, run.projectRoot);
+          const freshConversationId = randomUUID();
+          const allocRes = await executeAllocateTurn({
+            goal: text,
+            team,
+            request: randomUUID(),
+            conversation: freshConversationId,
+            mentions,
+            executionMode,
+            extra: {
+              ...extra,
+              orchestrationMode: true,
+              goalMode: false,
+              projectRoot: extra?.projectRoot ?? sourceProjectRoot,
+              ...(extra?.runtimeMode === undefined && sourceModes?.runtimeMode != null ? { runtimeMode: sourceModes.runtimeMode } : {}),
+              ...(extra?.interactionMode === undefined && sourceModes?.interactionMode != null ? { interactionMode: sourceModes.interactionMode } : {}),
+              ...(extra?.autopilotMode === undefined && typeof sourceModes?.autopilotMode === 'boolean' ? { autopilotMode: sourceModes.autopilotMode } : {}),
+            },
+          });
+          const newRun = allocRes?.runId ? store.getRun(allocRes.runId) : null;
+          return {
+            ...allocRes,
+            redirectedToNewConversation: true,
+            redirectedFromRunId: runId,
+            conversationId: allocRes?.conversationId || freshConversationId,
+            reply: allocRes?.reply || `已在新协作会话中启动 /orchestration 多智能体协作任务（${(allocRes?.tasks || []).length} 个子任务）。`,
+            addedTasks: allocRes?.tasks || [],
+            run: newRun,
+          };
+        }
+      }
       if (!isSteerCheckpoint && isDuoWorkflowMode(run.workflowSession?.mode) && !['completed', 'aborted', 'stopped'].includes(run.workflowSession.phase)) {
         const wasWaitingInput = run.workflowSession.phase === 'waiting_user_input';
         const guidanceRes = orchestrator.addDuoGuidance(run.workflowSession.workId, text.trim(), {
@@ -2035,9 +2080,15 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     handle('runs:message', async (runId, text, team, mentions, executionMode, extra = {}) => {
       if (
         typeof runId !== 'string' || !runId ||
-        typeof text !== 'string' || !text.trim() || text.length > 16000 ||
+        typeof text !== 'string' || text.length > 16000 ||
         !Array.isArray(team) || team.length > 12 || team.some(id => typeof id !== 'string')
       ) {
+        throw new Error('Invalid follow-up input');
+      }
+      if (!text.trim()) {
+        if (extra?.orchestrationMode) {
+          throw createOrchestrationError('ORCHESTRATION_GOAL_REQUIRED', ORCHESTRATION_EMPTY_GOAL_MESSAGE);
+        }
         throw new Error('Invalid follow-up input');
       }
       return executeFollowUpTurn({ runId, text, team, mentions, executionMode, extra });
@@ -2051,45 +2102,80 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
         ? mentions
         : extractMentionsFromText(directives.text, roles, allAgents);
 
-      // Enforce T02 immediately before reserving or calling the supervisor model.
-      const isDuoMode = isDuoWorkflowMode(executionMode);
+      const targetConv = resolveOrchestrationTargetConversation({
+        store,
+        requestedConversationId: conversation,
+        requestId: request,
+        orchestrationMode: directives.orchestrationMode,
+      });
+      const effectiveConversation = targetConv.conversationId;
+      const modeSourceExtra = {
+        ...extra,
+        ...(extra?.runtimeMode === undefined && targetConv.inheritedModes?.runtimeMode != null ? { runtimeMode: targetConv.inheritedModes.runtimeMode } : {}),
+        ...(extra?.interactionMode === undefined && targetConv.inheritedModes?.interactionMode != null ? { interactionMode: targetConv.inheritedModes.interactionMode } : {}),
+        ...(extra?.autopilotMode === undefined && typeof targetConv.inheritedModes?.autopilotMode === 'boolean' ? { autopilotMode: targetConv.inheritedModes.autopilotMode } : {}),
+      };
+      const resolvedModes = resolveEffectiveConversationModes(effectiveConversation, modeSourceExtra);
+      const policy = resolveOrchestrationExecutionPolicy({
+        orchestrationMode: directives.orchestrationMode,
+        goalMode: directives.goalMode,
+        executionMode,
+        interactionMode: resolvedModes.interactionMode,
+        runtimeMode: resolvedModes.runtimeMode,
+        autopilotMode: resolvedModes.autopilotMode,
+        autoDispatchReady: currentSettings.autoDispatchReady,
+      });
+      const { runtimeMode, interactionMode, autopilotMode, isDuoMode } = policy;
+
+      // Enforce T02 and team availability immediately before reserving or calling the supervisor model.
       const resolvedMentions = isDuoMode
         ? []
         : resolveMentions(rawMentions, roles, allAgents, team);
+      const allowedTeam = allAgents.filter(a => a.canExecute && team.includes(a.id));
+      if (directives.orchestrationMode && allowedTeam.length === 0) {
+        throw createOrchestrationError('ORCHESTRATION_NO_EXECUTORS', ORCHESTRATION_NO_EXECUTORS_MESSAGE);
+      }
       const coordMeta = await syncCoordinatorMeta(allAgents);
 
-      const previous = store.reserve(request, conversation, goal, team);
+      const previous = store.reserve(request, effectiveConversation, goal, team);
       if (previous) return previous;
 
-      const historyMessages = store.listMessages(conversation);
-      const { runtimeMode, interactionMode, autopilotMode } = resolveEffectiveConversationModes(conversation, extra);
+      const historyMessages = directives.orchestrationMode ? [] : store.listMessages(effectiveConversation);
       const { contextText, cleanAttachments, cleanFileRefs } = await buildTurnAttachmentAndFileContext(extra);
       const turnProjectRoot = resolveConversationProjectRoot(
-        conversation,
-        typeof extra?.projectRoot === 'string' && extra.projectRoot.trim() ? extra.projectRoot.trim() : null,
+        effectiveConversation,
+        (typeof extra?.projectRoot === 'string' && extra.projectRoot.trim() ? extra.projectRoot.trim() : null)
+          || targetConv.inheritedProjectRoot
+          || null,
       );
+      const convTitleSource = directives.orchestrationMode ? directives.text : goal.trim();
       store.upsertConversation({
-        id: conversation,
-        title: goal.trim().slice(0, 120) || '新对话',
+        id: effectiveConversation,
+        title: convTitleSource.slice(0, 120) || '新对话',
         projectRoot: turnProjectRoot,
       });
-      if (extra?.runtimeMode !== undefined || extra?.interactionMode !== undefined || extra?.autopilotMode !== undefined) {
-        store.setConversationModes(conversation, {
-          ...(extra?.runtimeMode !== undefined ? { runtimeMode: extra.runtimeMode } : {}),
-          ...(extra?.interactionMode !== undefined ? { interactionMode: extra.interactionMode } : {}),
-          ...(extra?.autopilotMode !== undefined ? { autopilotMode: extra.autopilotMode } : {}),
+      if (
+        modeSourceExtra?.runtimeMode !== undefined
+        || modeSourceExtra?.interactionMode !== undefined
+        || modeSourceExtra?.autopilotMode !== undefined
+      ) {
+        store.setConversationModes(effectiveConversation, {
+          ...(modeSourceExtra?.runtimeMode !== undefined ? { runtimeMode: modeSourceExtra.runtimeMode } : {}),
+          ...(modeSourceExtra?.interactionMode !== undefined ? { interactionMode: modeSourceExtra.interactionMode } : {}),
+          ...(modeSourceExtra?.autopilotMode !== undefined ? { autopilotMode: modeSourceExtra.autopilotMode } : {}),
         });
       }
       const userMsg = store.addMessage({
-        conversationId: conversation,
+        conversationId: effectiveConversation,
         runId: null,
         role: 'user',
-        content: goal.trim(),
+        content: (directives.orchestrationMode ? directives.text : goal.trim()),
         mentions: resolvedMentions,
         metadata: {
           kind: 'direct_user',
           skills: directives.skillIds,
-          goalMode: directives.goalMode,
+          goalMode: policy.goalMode,
+          orchestrationMode: directives.orchestrationMode,
           runtimeMode,
           interactionMode,
           ...(cleanAttachments.length ? { attachments: cleanAttachments } : {}),
@@ -2104,13 +2190,13 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       const directWorkLogEvents = [];
       const turnStartedAtMs = Date.now();
       const turnHandle = turnQueue.beginTurn({
-        conversationId: conversation,
+        conversationId: effectiveConversation,
         runId: null,
         kind: 'allocate',
         meta: coordMeta,
       });
-      activeDirectConversations.add(conversation);
-      emitConversationReplying(conversation, true, null);
+      activeDirectConversations.add(effectiveConversation);
+      emitConversationReplying(effectiveConversation, true, null);
       try {
         if (isDuoMode) {
           const duoCfg = extra?.duoConfig && typeof extra.duoConfig === 'object' ? extra.duoConfig : {};
@@ -2118,7 +2204,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
             ...duoCfg,
             mode: executionMode,
             goal: `${directives.text || goal.trim()}${contextText}`,
-            conversationId: conversation,
+            conversationId: effectiveConversation,
             projectRoot: turnProjectRoot,
             request,
             mentions: resolvedMentions,
@@ -2143,7 +2229,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
             runId: started.runId,
             workflowSession: started.workflowSession,
             tasks: started.tasks,
-            messages: store.listMessages(conversation),
+            messages: store.listMessages(effectiveConversation),
           };
         }
 
@@ -2158,30 +2244,35 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
           mentions: rawMentions,
           agents: allAgents,
           historyMessages,
-          skillContexts: directives.skillContexts,
+          skillContexts: directives.workerSkillContexts,
+          coordinatorSkillContexts: directives.coordinatorSkillContexts,
           projectMemoryPrompt: store.getEffectiveProjectMemoryPrompt(turnProjectRoot || ''),
-          goalMode: directives.goalMode,
+          goalMode: policy.goalMode,
+          orchestrationMode: directives.orchestrationMode,
           acpCommand: directives.acpCommand,
           projectRoot: turnProjectRoot,
           runtimeMode,
           interactionMode,
           sessionGrants: sessionPermissionGrants,
-          scopeKey: conversation,
-          onPermissionRequest: createDirectPermissionHandler(conversation),
+          scopeKey: effectiveConversation,
+          onPermissionRequest: createDirectPermissionHandler(effectiveConversation),
           timeoutMs: currentSettings.planningTimeoutSec * 1000,
           onRegisterLive: live => turnHandle.registerLiveSession(live),
           onProgress: evt => {
             if (evt && ['tool', 'permission'].includes(evt.kind)) {
               directWorkLogEvents.push({ ...evt, ts: Date.now() });
             }
-            emitConversationStream(conversation, evt, emittedRunId);
+            emitConversationStream(effectiveConversation, evt, emittedRunId);
           },
         });
 
         if (outcome.mode === 'direct') {
+          if (directives.orchestrationMode) {
+            throw createOrchestrationError('ORCHESTRATION_PLAN_REQUIRED', ORCHESTRATION_PLAN_REQUIRED_MESSAGE);
+          }
           store.db.prepare("UPDATE sa_requests SET state='DIRECT' WHERE request=?").run(request);
           store.addMessage({
-            conversationId: conversation,
+            conversationId: effectiveConversation,
             runId: null,
             role: 'assistant',
             content: outcome.reply,
@@ -2200,43 +2291,47 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
             reply: outcome.reply,
             ...(outcome.sessionId ? { sessionId: outcome.sessionId } : {}),
             tasks: [],
-            messages: store.listMessages(conversation),
+            messages: store.listMessages(effectiveConversation),
           };
         }
 
-        const skillInstructions = directives.skillContexts.map(
-          s => `[Skill: ${s.name}]\n${s.instructions.slice(0, 1500)}`,
-        );
-        const contextInstructions = contextText ? [contextText.trim()] : [];
-        const extraInstructions = [...skillInstructions, ...contextInstructions];
+        const extraInstructions = buildWorkerTaskInstructions({
+          workerSkillContexts: directives.workerSkillContexts,
+          contextText,
+        });
         const enrichedPlan = extraInstructions.length
           ? outcome.plan.map(t => ({ ...t, instructions: [...(t.instructions || []), ...extraInstructions] }))
           : outcome.plan;
 
-        const recorded = store.record(goal, enrichedPlan, request, {
-          conversation,
+        const recordedGoal = directives.orchestrationMode ? directives.text : goal;
+        const recorded = store.record(recordedGoal, enrichedPlan, request, {
+          conversation: effectiveConversation,
           mentions: resolvedMentions,
           projectRoot: turnProjectRoot,
           budget: store.policy,
           skipUserMessage: true,
           userMessageId: userMsg.id,
+          ...(directives.orchestrationMode ? { workflowMode: WORKFLOW_MODE_ORCHESTRATION } : {}),
         });
         const runId = recorded[0]?.runId;
         emittedRunId = runId || null;
         turnHandle.updateRunId(emittedRunId);
-        if (runId && (executionMode === 'auto' || directives.goalMode || autopilotMode || currentSettings.autoDispatchReady)) {
-          if (executionMode === 'auto' || directives.goalMode || autopilotMode) {
-            launchSupervisorLoop(runId, team, { maxTurns: directives.goalMode ? 10 : 6, autopilotMode });
-          } else {
+        if (runId) {
+          if (policy.shouldLaunchSupervisorLoop) {
+            launchSupervisorLoop(runId, team, { maxTurns: policy.supervisorMaxTurns, autopilotMode });
+          } else if (policy.shouldAutoDispatchReady) {
             void orchestrator.dispatchAllReady(runId).catch(() => {});
           }
         }
         return {
           mode: 'orchestrate',
+          conversationId: effectiveConversation,
+          ...(targetConv.redirectedFromConversationId ? { redirectedFromConversationId: targetConv.redirectedFromConversationId } : {}),
           runId,
-          goalMode: directives.goalMode,
+          goalMode: policy.goalMode,
+          orchestrationMode: directives.orchestrationMode,
           tasks: recorded,
-          messages: store.listMessages(conversation),
+          messages: store.listMessages(effectiveConversation),
         };
       } catch (err) {
         if (err?.code === 'TURN_CANCELLED' || turnHandle.isManuallyStopped()) {
@@ -2245,31 +2340,48 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
           return {
             mode: 'cancelled',
             cancelled: true,
+            conversationId: effectiveConversation,
             runId: emittedRunId,
             tasks: emittedRunId ? store.tasks(emittedRunId) : [],
-            messages: store.listMessages(conversation),
+            messages: store.listMessages(effectiveConversation),
           };
         }
         outcomeState = 'failed';
         errorMessage = err?.message || 'PLANNING_FAILED';
         store.db.prepare("UPDATE sa_requests SET state='FAILED' WHERE request=?").run(request);
-        if (['MENTION_AGENT_UNAVAILABLE', 'WORKFLOW_DRIVER_UNAVAILABLE', 'WORKFLOW_GIT_REQUIRED'].includes(err?.code)) {
+        if ([
+          'MENTION_AGENT_UNAVAILABLE',
+          'WORKFLOW_DRIVER_UNAVAILABLE',
+          'WORKFLOW_GIT_REQUIRED',
+          'ORCHESTRATION_GOAL_REQUIRED',
+          'ORCHESTRATION_NO_EXECUTORS',
+          'ORCHESTRATION_PLAN_REQUIRED',
+          'ORCHESTRATION_PLAN_INVALID',
+          'PLAN_MODE_WRITE_FORBIDDEN',
+          'ACP_SUPERVISOR_INVALID_RESPONSE',
+        ].includes(err?.code)) {
           throw err;
         }
         throw new Error(err?.message || 'PLANNING_FAILED');
       } finally {
-        clearPendingDirectApprovalsForConversation(conversation);
-        activeDirectConversations.delete(conversation);
-        emitConversationReplying(conversation, false, emittedRunId);
+        clearPendingDirectApprovalsForConversation(effectiveConversation);
+        activeDirectConversations.delete(effectiveConversation);
+        emitConversationReplying(effectiveConversation, false, emittedRunId);
         turnHandle.finish({ outcome: outcomeState, runId: emittedRunId, errorMessage });
       }
     }
 
     handle('agents:allocate', async (goal, team, request, conversation, mentions, executionMode, extra = {}) => {
       if (
-        typeof goal !== 'string' || !goal.trim() || goal.length > 16000 ||
+        typeof goal !== 'string' || goal.length > 16000 ||
         !Array.isArray(team) || team.length > 12 || team.some(id => typeof id !== 'string')
       ) {
+        throw new Error('Invalid plan input');
+      }
+      if (!goal.trim()) {
+        if (extra?.orchestrationMode) {
+          throw createOrchestrationError('ORCHESTRATION_GOAL_REQUIRED', ORCHESTRATION_EMPTY_GOAL_MESSAGE);
+        }
         throw new Error('Invalid plan input');
       }
       return executeAllocateTurn({ goal, team, request, conversation, mentions, executionMode, extra });
@@ -2337,6 +2449,20 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     handle('tasks:merge', (runId, targetBranch) =>
       orchestrator.requestMerge(runId, { targetBranch: typeof targetBranch === 'string' ? targetBranch : undefined })
     );
+    handle('tasks:answer_question', payload => {
+      if (!payload || typeof payload !== 'object') {
+        const err = new Error('无效的答复请求参数。');
+        err.code = 'TASK_QUESTION_NOT_FOUND';
+        throw err;
+      }
+      return orchestrator.answerTaskQuestion({
+        questionId: payload.questionId,
+        answer: payload.answer,
+        conversationId: payload.conversationId,
+        runId: typeof payload.runId === 'string' && payload.runId.trim() ? payload.runId.trim() : null,
+        taskId: typeof payload.taskId === 'string' && payload.taskId.trim() ? payload.taskId.trim() : null,
+      });
+    });
     handle('approval:resolve', (approvalId, decision, actionDigest) => {
       const directEntry = pendingDirectApprovals.get(approvalId);
       if (directEntry) {

@@ -251,6 +251,7 @@ export function createConversationRepo({
         db.prepare('DELETE FROM sa_deliveries WHERE run_id=?').run(runId);
         db.prepare('DELETE FROM sa_artifacts WHERE run_id=?').run(runId);
         db.prepare('DELETE FROM sa_approvals WHERE run_id=?').run(runId);
+        db.prepare('DELETE FROM sa_task_questions WHERE run_id=?').run(runId);
         db.prepare('DELETE FROM sa_usage WHERE run_id=?').run(runId);
         db.prepare('DELETE FROM sa_workspaces WHERE run_id=?').run(runId);
         db.prepare('DELETE FROM sa_attempts WHERE task IN (SELECT id FROM sa_tasks WHERE run=?)').run(runId);
@@ -263,6 +264,7 @@ export function createConversationRepo({
       db.prepare('DELETE FROM sa_handoffs WHERE conversation_id=?').run(id);
       db.prepare('DELETE FROM sa_workflow_sessions WHERE conversation_id=?').run(id);
       db.prepare('DELETE FROM sa_deliveries WHERE conversation_id=?').run(id);
+      db.prepare('DELETE FROM sa_task_questions WHERE conversation_id=?').run(id);
       db.prepare('DELETE FROM sa_queued_messages WHERE conversation_id=?').run(id);
       db.prepare('DELETE FROM sa_conversation_queue_state WHERE conversation_id=?').run(id);
       db.prepare('DELETE FROM sa_steers WHERE conversation_id=?').run(id);

@@ -34,6 +34,20 @@ let pendingDeliveryFocus = null;
 const mountedPluginViews = new Map();
 const pluginViewEventSubscribers = new Set();
 let lastCatalog = null;
+let composerCatalogState = 'loading'; // 'loading' | 'ready' | 'error'
+let composerCatalogHasModels = false;
+let pendingModelConfigReturn = null;
+let preClickComposerFocusSnap = null;
+let lastDraftFocusedWithinComposer = false;
+
+function hasAnyAvailableModelInCatalog(catalog) {
+  const groups = Array.isArray(catalog?.groups) ? catalog.groups : [];
+  return groups.some(g => Array.isArray(g?.models) && g.models.some(m => m && m.id && m.id !== '__settings__'));
+}
+
+function isModelCatalogEmptyConfigured() {
+  return composerCatalogState === 'ready' && !composerCatalogHasModels;
+}
 
 function getActivePluginViewSubscriptionCount() {
   return pluginViewEventSubscribers.size;
@@ -206,6 +220,7 @@ const STATE_LABELS = {
   RUNNING: '执行中',
   WAITING_APPROVAL: '待审批',
   WAITING_AGENT: '等待 Agent',
+  WAITING_USER_INPUT: '待答复',
   SUCCEEDED: '已完成',
   FAILED: '执行失败',
   INTERRUPTED: '中断待核查',
@@ -217,6 +232,7 @@ const STATE_TONE = {
   RUNNING: 'info',
   WAITING_AGENT: 'info',
   WAITING_APPROVAL: 'warn',
+  WAITING_USER_INPUT: 'warn',
   CANCEL_REQUESTED: 'warn',
   SUCCEEDED: 'success',
   FAILED: 'danger',
@@ -225,6 +241,17 @@ const STATE_TONE = {
   READY: '',
   BLOCKED: '',
 };
+
+const QUESTION_STATUS_LABELS = {
+  pending: '待答复',
+  answered: '已答复',
+  cancelled: '已取消',
+  interrupted: '已中断失效',
+  expired: '已过期',
+};
+const taskQuestionDraftsById = new Map();
+const taskQuestionErrorsById = new Map();
+const submittingTaskQuestionIds = new Set();
 
 const ACCEPTANCE_LABELS = {
   pending: '待验收',
@@ -519,28 +546,74 @@ async function setActiveConversationModes(patch = {}) {
 function syncComposerModelTrigger() {
   const labelEl = el('composer-model-trigger-label');
   const knobEl = el('composer-model-knob-chip');
+  const pill = el('composer-model-pill');
   if (!labelEl) return;
+
+  if (isModelCatalogEmptyConfigured()) {
+    labelEl.textContent = '配置模型';
+    labelEl.title = '尚未配置可用模型，点击进入「设置 → 模型与提供方」';
+    if (pill) {
+      pill.classList.add('is-config-model');
+      pill.setAttribute('aria-expanded', 'false');
+      pill.title = '尚未配置可用模型，点击进入「设置 → 模型与提供方」';
+    }
+    if (knobEl) {
+      knobEl.textContent = '';
+      knobEl.classList.add('hidden');
+    }
+    return;
+  }
+
+  if (pill) pill.classList.remove('is-config-model');
+
+  if (!composerCatalogHasModels && composerCatalogState === 'loading') {
+    labelEl.textContent = '读取中…';
+    labelEl.title = '正在读取可用模型目录…';
+    if (pill) pill.title = '正在读取可用模型目录…';
+    if (knobEl) {
+      knobEl.textContent = '';
+      knobEl.classList.add('hidden');
+    }
+    return;
+  }
+
+  if (!composerCatalogHasModels && composerCatalogState === 'error') {
+    labelEl.textContent = '读取模型失败';
+    labelEl.title = '模型目录读取失败，点击查看来源或前往设置';
+    if (pill) pill.title = '模型目录读取失败，点击查看来源或前往设置';
+    if (knobEl) {
+      knobEl.textContent = '';
+      knobEl.classList.add('hidden');
+    }
+    return;
+  }
+
   const sel = el('composer-model-select');
   const srcSel = el('composer-source-select');
+  const srcLabel = (srcSel?.selectedOptions?.[0]?.textContent || '').trim();
   let chosenLabel = '';
+  let hasSelectedModel = false;
   if (sel) {
     const opt = sel.selectedOptions?.[0];
-    if (opt && opt.value) {
+    if (opt && opt.value && opt.value !== '__settings__') {
       chosenLabel = (opt.textContent || opt.value).trim();
-    } else if (sel.value) {
+      hasSelectedModel = Boolean(chosenLabel);
+    } else if (sel.value && sel.value !== '__settings__') {
       chosenLabel = sel.value;
+      hasSelectedModel = true;
     }
   }
-  if (!chosenLabel && srcSel) {
-    const srcOpt = srcSel.selectedOptions?.[0];
-    chosenLabel = (srcOpt?.textContent || '').trim() || '选择模型';
+  if (!chosenLabel) {
+    chosenLabel = srcLabel && srcSel?.value && srcSel.value !== '__settings__'
+      ? `${srcLabel} · 无模型`
+      : '选择模型';
   }
-  if (!chosenLabel) chosenLabel = '选择模型';
-  labelEl.textContent = chosenLabel.length > 28 ? `${chosenLabel.slice(0, 26)}…` : chosenLabel;
+  labelEl.textContent = chosenLabel;
+  labelEl.title = chosenLabel;
 
+  let knobText = '';
   if (knobEl) {
     const acpWrap = el('composer-acp-options');
-    let knobText = '';
     if (acpWrap && !acpWrap.classList.contains('hidden')) {
       const selects = [...acpWrap.querySelectorAll('select')];
       const parts = selects
@@ -550,6 +623,16 @@ function syncComposerModelTrigger() {
     }
     knobEl.textContent = knobText;
     knobEl.classList.toggle('hidden', !knobText);
+  }
+
+  if (pill) {
+    if (hasSelectedModel) {
+      const srcSuffix = srcLabel && srcSel?.value && srcSel.value !== '__settings__' ? `（${srcLabel}）` : '';
+      const knobSuffix = knobText ? ` · ${knobText}` : '';
+      pill.title = `当前模型：${chosenLabel}${srcSuffix}${knobSuffix}（点击切换来源、模型与思考参数）`;
+    } else {
+      pill.title = '当前来源暂无可用模型，点击切换其他来源或前往配置';
+    }
   }
 }
 let lastModelSettings = null;
@@ -569,8 +652,25 @@ let activeConfirmDialog = null;
 const deletingThreadIds = new Set();
 const startingWorkflowRunIds = new Set();
 const workspaceScrollTopByConv = new Map();
+const workspaceScrollStateByConv = new Map();
 const knownMessageKeysByConv = new Map();
 const hydratedConversations = new Set();
+const CONVERSATION_TURN_CACHE_MAX = 6;
+const CONVERSATION_TURN_CACHE_MAX_NODES = 400;
+const TURN_PAGE_THRESHOLD = 80;
+const TURN_PAGE_SIZE = 60;
+const conversationTurnCache = new Map();
+const turnPageByConv = new Map();
+const chatAnchorCacheByConv = new Map();
+const queueRefreshSeqByConv = new Map();
+let activeTurnNodesByKey = new Map();
+let parkedTurnNodeCount = 0;
+let lastRenderedTurnMeta = null;
+let lastSidebarRenderedDraftIds = [];
+let workspaceScrollRestoreSeq = 0;
+let chatAnchorStyledIndices = new Set();
+let turnPageScrollExpandScheduled = false;
+const TIMELINE_NEAR_BOTTOM_PX = 56;
 const inlineEditDrafts = new Map();
 const executionExpandedByConv = new Map();
 const resolvedApprovalsByRun = new Map();
@@ -631,7 +731,7 @@ function isConversationBusy(draft) {
   if (isDraftReplying(draft)) return true;
   if (draft.execution?.isBusy) return true;
   const tasks = draft.plan || [];
-  return tasks.some(t => ['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED'].includes(t.state));
+  return tasks.some(t => ['RUNNING', 'WAITING_AGENT', 'WAITING_USER_INPUT', 'CANCEL_REQUESTED'].includes(t.state));
 }
 
 function usesFollowUpInput(draft) {
@@ -873,17 +973,20 @@ function showSaveStatus(text, { isError = false, persist = false, duration = 150
     saveStatusLockUntil = 0;
     saveStatusOwnerConvId = null;
     node.textContent = '';
+    node.title = '';
     node.classList.remove('visible', 'error');
     return;
   }
   saveStatusOwnerConvId = convId || active || null;
   saveStatusLockUntil = priority === 'receipt' ? now + Math.max(duration, 1600) : 0;
   node.textContent = text;
+  node.title = text;
   node.classList.toggle('error', Boolean(isError));
   node.classList.add('visible');
   if (!persist) {
     saveStatusTimer = setTimeout(() => {
       node.classList.remove('visible');
+      node.title = '';
       saveStatusLockUntil = 0;
       saveStatusTimer = null;
     }, duration);
@@ -941,37 +1044,175 @@ el('theme-toggle').onclick = () => {
 };
 
 // ===== Navigation =====
+function releaseTurnNodeRefs(nodes) {
+  if (!nodes) return;
+  for (const node of nodes) {
+    if (!node) continue;
+    node._msgRef = null;
+    node._draftRef = null;
+  }
+}
+
+function evictConversationTurnCacheEntry(convId) {
+  const entry = conversationTurnCache.get(convId);
+  if (!entry) return;
+  conversationTurnCache.delete(convId);
+  parkedTurnNodeCount = Math.max(0, parkedTurnNodeCount - (entry.nodeCount || 0));
+  releaseTurnNodeRefs(entry.byKey?.values());
+}
+
+function invalidateConversationTurnCache(convId) {
+  if (!convId) return;
+  evictConversationTurnCacheEntry(convId);
+  turnPageByConv.delete(convId);
+  chatAnchorCacheByConv.delete(convId);
+  if (lastRenderedTurnMeta?.convId === convId) {
+    lastRenderedTurnMeta = null;
+  }
+}
+
+function isTimelineNearBottom(scroller, thresholdPx = TIMELINE_NEAR_BOTTOM_PX) {
+  if (!scroller) return false;
+  return (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight) <= thresholdPx;
+}
+
+function captureTimelineReadingAnchor(scroller, turnsWrap) {
+  if (!scroller || !turnsWrap || !turnsWrap.childElementCount) return null;
+  const scrollerRect = scroller.getBoundingClientRect();
+  if (!scrollerRect || scrollerRect.height <= 0) return null;
+  const children = turnsWrap.children;
+  let lo = 0;
+  let hi = children.length - 1;
+  let firstIdx = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const rect = children[mid].getBoundingClientRect();
+    if (rect.bottom > scrollerRect.top + 1) {
+      firstIdx = mid;
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  if (firstIdx < 0) return null;
+  const card = children[firstIdx];
+  const rect = card.getBoundingClientRect();
+  if (rect.top >= scrollerRect.bottom - 1) return null;
+  const renderKey = card.dataset?.renderKey || null;
+  if (!renderKey) return null;
+  return {
+    renderKey,
+    offsetPx: rect.top - scrollerRect.top,
+  };
+}
+
+function restoreTimelineReadingAnchor(scroller, readingAnchor) {
+  if (!scroller || !readingAnchor?.renderKey) return false;
+  const card = activeTurnNodesByKey.get(readingAnchor.renderKey)
+    || el('conversation-turns')?.querySelector(`[data-render-key="${CSS.escape(readingAnchor.renderKey)}"]`);
+  if (!card || !card.isConnected) return false;
+  const scrollerRect = scroller.getBoundingClientRect();
+  const cardRect = card.getBoundingClientRect();
+  const delta = (cardRect.top - scrollerRect.top) - readingAnchor.offsetPx;
+  if (Math.abs(delta) > 0.5) {
+    scroller.scrollTop = Math.max(0, scroller.scrollTop + delta);
+  }
+  return true;
+}
+
 function saveCurrentWorkspaceScroll() {
   const scroller = el('timeline-scroll');
   if (!scroller || currentView !== 'workspace') return;
-  savedWorkspaceScrollTop = scroller.scrollTop;
-  if (active) workspaceScrollTopByConv.set(active, scroller.scrollTop);
+  const turnsWrap = el('conversation-turns');
+  const hasTurns = Boolean(turnsWrap && turnsWrap.childElementCount > 0 && renderedConversationId === active);
+  const top = scroller.scrollTop;
+  savedWorkspaceScrollTop = top;
+  if (active) {
+    const page = turnPageByConv.get(active);
+    const atBottom = hasTurns && (!page || page.mode === 'tail') ? isTimelineNearBottom(scroller) : false;
+    const anchor = (!atBottom && hasTurns) ? captureTimelineReadingAnchor(scroller, turnsWrap) : null;
+    workspaceScrollTopByConv.set(active, top);
+    workspaceScrollStateByConv.set(active, {
+      scrollTop: top,
+      atBottom,
+      anchorRenderKey: anchor?.renderKey || null,
+      anchorOffsetPx: anchor?.offsetPx ?? 0,
+    });
+  }
   const ta = el('draft');
   if (active && ta) {
-    composerCaretByConv.set(active, {
-      selectionStart: ta.selectionStart ?? ta.value.length,
-      selectionEnd: ta.selectionEnd ?? ta.value.length,
-      hadFocus: document.activeElement === ta,
-    });
+    const activeDraftObj = currentDraft();
+    if (activeDraftObj) {
+      const isFollowUp = usesFollowUpInput(activeDraftObj);
+      const storedVal = isFollowUp ? (activeDraftObj.followUpText || '') : (activeDraftObj.body || '');
+      if (ta.value !== storedVal) {
+        if (isFollowUp) activeDraftObj.followUpText = ta.value;
+        else activeDraftObj.body = ta.value;
+      }
+    }
+    if (!pendingModelConfigReturn || pendingModelConfigReturn.convId !== active) {
+      composerCaretByConv.set(active, {
+        selectionStart: ta.selectionStart ?? ta.value.length,
+        selectionEnd: ta.selectionEnd ?? ta.value.length,
+        selectionDirection: ta.selectionDirection || 'none',
+        hadFocus: document.activeElement === ta,
+      });
+    }
   }
 }
 
 function restoreWorkspaceScroll(convId = active) {
   const scroller = el('timeline-scroll');
   if (!scroller) return;
-  const hasSaved = Boolean(convId && workspaceScrollTopByConv.has(convId));
-  const targetTop = hasSaved
-    ? workspaceScrollTopByConv.get(convId)
-    : (el('conversation-turns')?.childNodes?.length ? scroller.scrollHeight : savedWorkspaceScrollTop);
+  const turnsWrap = el('conversation-turns');
+  const hasTurns = Boolean(turnsWrap && turnsWrap.childElementCount > 0);
+  const hasSavedTop = Boolean(convId && workspaceScrollTopByConv.has(convId));
+  const savedTop = hasSavedTop ? workspaceScrollTopByConv.get(convId) : null;
+  const savedState = convId ? workspaceScrollStateByConv.get(convId) : null;
+  const explicitTopOverride = Boolean(
+    hasSavedTop && (!savedState || Math.abs(savedTop - savedState.scrollTop) > 1),
+  );
+
+  const computeTargetTop = () => {
+    if (!hasTurns) return 0;
+    if (explicitTopOverride) return savedTop;
+    if (savedState) {
+      if (savedState.atBottom) return scroller.scrollHeight;
+      if (savedState.anchorRenderKey) {
+        const card = activeTurnNodesByKey.get(savedState.anchorRenderKey)
+          || turnsWrap.querySelector(`[data-render-key="${CSS.escape(savedState.anchorRenderKey)}"]`);
+        if (card && card.isConnected) {
+          const scrollerRect = scroller.getBoundingClientRect();
+          const cardRect = card.getBoundingClientRect();
+          return Math.max(0, scroller.scrollTop + (cardRect.top - scrollerRect.top) - savedState.anchorOffsetPx);
+        }
+      }
+      return savedState.scrollTop;
+    }
+    return scroller.scrollHeight;
+  };
+
+  const targetTop = computeTargetTop();
   if (Number.isFinite(targetTop) && targetTop >= 0) {
+    const seq = ++workspaceScrollRestoreSeq;
     suppressWorkspaceScrollSave = true;
     scroller.scrollTop = targetTop;
     requestAnimationFrame(() => {
+      if (seq !== workspaceScrollRestoreSeq) return;
       if (currentView === 'workspace' && (!convId || active === convId)) {
-        scroller.scrollTop = targetTop;
+        const settledTop = computeTargetTop();
+        if (Number.isFinite(settledTop) && settledTop >= 0 && Math.abs(scroller.scrollTop - settledTop) > 0.5) {
+          scroller.scrollTop = settledTop;
+        }
         scheduleChatAnchorActiveSync();
       }
       suppressWorkspaceScrollSave = false;
+      if (pendingScrollRestoreConvId === convId) {
+        const curDraft = convId ? drafts.find(d => d.id === convId) : null;
+        if (!curDraft || !getDisplayedRunId(curDraft) || (curDraft.messages && curDraft.messages.length > 0)) {
+          pendingScrollRestoreConvId = null;
+        }
+      }
     });
   }
 }
@@ -979,7 +1220,8 @@ function restoreWorkspaceScroll(convId = active) {
 el('timeline-scroll').addEventListener('scroll', () => {
   if (currentView === 'workspace' && chatAnchors.length) scheduleChatAnchorActiveSync();
   if (currentView !== 'workspace' || suppressWorkspaceScrollSave) return;
-  const top = el('timeline-scroll').scrollTop;
+  const scroller = el('timeline-scroll');
+  const top = scroller.scrollTop;
   if (active && pendingScrollRestoreConvId === active && top === 0 && (workspaceScrollTopByConv.get(active) || 0) > 0) {
     return;
   }
@@ -987,7 +1229,45 @@ el('timeline-scroll').addEventListener('scroll', () => {
     pendingScrollRestoreConvId = null;
   }
   savedWorkspaceScrollTop = top;
-  if (active) workspaceScrollTopByConv.set(active, top);
+  if (active) {
+    workspaceScrollTopByConv.set(active, top);
+    const hasTurns = Boolean(el('conversation-turns')?.childElementCount > 0 && renderedConversationId === active);
+    const page = turnPageByConv.get(active);
+    workspaceScrollStateByConv.set(active, {
+      scrollTop: top,
+      atBottom: hasTurns && (!page || page.mode === 'tail') ? isTimelineNearBottom(scroller) : false,
+      anchorRenderKey: null,
+      anchorOffsetPx: 0,
+    });
+    if (hasTurns && page && (page.start > 0 || page.mode === 'anchor')) {
+      const nearTopEdge = page.start > 0 && top < 360;
+      const nearBottomEdge = page.mode === 'anchor' && (scroller.scrollHeight - top - scroller.clientHeight) < 240;
+      if ((nearTopEdge || nearBottomEdge) && !turnPageScrollExpandScheduled) {
+        turnPageScrollExpandScheduled = true;
+        requestAnimationFrame(() => {
+          turnPageScrollExpandScheduled = false;
+          if (currentView !== 'workspace' || suppressWorkspaceScrollSave || !active) return;
+          const curDraft = currentDraft();
+          if (!curDraft || renderedConversationId !== curDraft.id) return;
+          const total = getEffectiveMessages(curDraft).length;
+          const p = turnPageByConv.get(curDraft.id);
+          if (!p || total <= TURN_PAGE_THRESHOLD) return;
+          let changed = false;
+          if (p.start > 0 && scroller.scrollTop < 360) {
+            p.start = Math.max(0, p.start - TURN_PAGE_SIZE);
+            changed = true;
+          } else if (p.mode === 'anchor' && p.end < total && (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight) < 240) {
+            p.end = Math.min(total, p.end + TURN_PAGE_SIZE);
+            if (p.end >= total) p.mode = 'tail';
+            changed = true;
+          }
+          if (changed) {
+            renderConversationTurns(curDraft, { skipAnimation: true, forceReconcile: true });
+          }
+        });
+      }
+    }
+  }
 }, { passive: true });
 
 let automationPanel = null;
@@ -1067,7 +1347,41 @@ function switchView(target, settingsSection = null) {
   if (target === 'workspace') {
     restoreWorkspaceScroll(active);
     renderChatAnchors(currentDraft());
+    const returnCtx = (wasSettings && pendingModelConfigReturn && pendingModelConfigReturn.convId === active)
+      ? pendingModelConfigReturn
+      : null;
+    if (returnCtx) {
+      const expectedConvId = returnCtx.convId;
+      requestAnimationFrame(() => {
+        if (pendingModelConfigReturn !== returnCtx) return;
+        pendingModelConfigReturn = null;
+        if (currentView !== 'workspace' || active !== expectedConvId) return;
+        const ta = el('draft');
+        if (!ta || ta.disabled) return;
+        if (getDraftVersion(expectedConvId) !== returnCtx.draftVersion) return;
+        const activeEl = document.activeElement;
+        const userFocusedOtherInput = activeEl
+          && activeEl !== ta
+          && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.isContentEditable)
+          && !activeEl.closest('#view-settings');
+        if (userFocusedOtherInput) return;
+        try {
+          const len = ta.value.length;
+          const start = Math.max(0, Math.min(len, Number.isInteger(returnCtx.selectionStart) ? returnCtx.selectionStart : len));
+          const end = Math.max(0, Math.min(len, Number.isInteger(returnCtx.selectionEnd) ? returnCtx.selectionEnd : start));
+          if (returnCtx.hadFocus) {
+            ta.focus({ preventScroll: true });
+          }
+          ta.setSelectionRange(start, end, returnCtx.selectionDirection || 'none');
+        } catch {}
+      });
+    } else if (wasSettings) {
+      pendingModelConfigReturn = null;
+    }
   } else {
+    if (wasSettings && target !== 'settings') {
+      pendingModelConfigReturn = null;
+    }
     hideChatAnchors();
   }
   if (isPluginTarget) void activatePluginView(target.slice('plugin:'.length));
@@ -1176,11 +1490,72 @@ function toggleComposerSettingsPopover() {
   toggleComposerPopover('composer-settings-popover', 'composer-settings-btn');
 }
 
+function captureComposerReturnContext() {
+  const ta = el('draft');
+  if (!active || !ta) return null;
+  const freshSnap = preClickComposerFocusSnap
+    && preClickComposerFocusSnap.convId === active
+    && (Date.now() - preClickComposerFocusSnap.ts) < 2000
+    ? preClickComposerFocusSnap
+    : null;
+  const hadFocus = document.activeElement === ta
+    || Boolean(freshSnap?.hadFocus)
+    || (lastDraftFocusedWithinComposer && document.activeElement === el('composer-model-pill'));
+  const start = freshSnap ? freshSnap.selectionStart : (ta.selectionStart ?? ta.value.length);
+  const end = freshSnap ? freshSnap.selectionEnd : (ta.selectionEnd ?? ta.value.length);
+  const direction = freshSnap ? freshSnap.selectionDirection : (ta.selectionDirection || 'none');
+  return {
+    convId: active,
+    draftVersion: getDraftVersion(active),
+    selectionStart: start,
+    selectionEnd: end,
+    selectionDirection: direction,
+    hadFocus,
+  };
+}
+
+el('draft')?.addEventListener('focus', () => {
+  lastDraftFocusedWithinComposer = true;
+});
+el('draft')?.addEventListener('blur', e => {
+  const nextTarget = e.relatedTarget;
+  const box = el('composer-box');
+  lastDraftFocusedWithinComposer = Boolean(nextTarget && box && box.contains(nextTarget));
+});
+el('composer-model-pill')?.addEventListener('pointerdown', () => {
+  const ta = el('draft');
+  if (!active || !ta) return;
+  preClickComposerFocusSnap = {
+    convId: active,
+    hadFocus: document.activeElement === ta || lastDraftFocusedWithinComposer,
+    selectionStart: ta.selectionStart ?? ta.value.length,
+    selectionEnd: ta.selectionEnd ?? ta.value.length,
+    selectionDirection: ta.selectionDirection || 'none',
+    ts: Date.now(),
+  };
+});
+
 for (const pair of COMPOSER_POPOVER_PAIRS) {
   const btn = el(pair.btnId);
   if (!btn) continue;
   btn.onclick = e => {
     e.stopPropagation();
+    if (pair.btnId === 'composer-model-pill' && isModelCatalogEmptyConfigured()) {
+      const returnCtx = captureComposerReturnContext();
+      preClickComposerFocusSnap = null;
+      closeAllComposerPopovers();
+      pendingModelConfigReturn = returnCtx;
+      if (returnCtx) {
+        composerCaretByConv.set(returnCtx.convId, {
+          selectionStart: returnCtx.selectionStart,
+          selectionEnd: returnCtx.selectionEnd,
+          selectionDirection: returnCtx.selectionDirection,
+          hadFocus: returnCtx.hadFocus,
+        });
+      }
+      switchView('settings', 'models');
+      return;
+    }
     toggleComposerPopover(pair.popId, pair.btnId);
     if (pair.popId === 'composer-perm-popover') {
       syncComposerModeControls(currentDraft());
@@ -2291,7 +2666,7 @@ function summarizeBoardCountsForBadge(snapshot) {
       }
       continue;
     }
-    const hasPendingApproval = Boolean(work.pendingApproval) || roundTasks.some(t => t.state === 'WAITING_APPROVAL');
+    const hasPendingApproval = Boolean(work.pendingApproval) || roundTasks.some(t => t.state === 'WAITING_APPROVAL' || t.state === 'WAITING_USER_INPUT');
     const hasFailed = roundTasks.some(t => t.state === 'FAILED' || t.state === 'INTERRUPTED');
     if (hasPendingApproval || hasFailed) {
       attentionCount += 1;
@@ -2317,7 +2692,7 @@ function summarizeBoardCountsForBadge(snapshot) {
     seenTaskIds.add(task.taskId);
     if (task.workId && consolidatedWorkIds.has(task.workId)) continue;
     const st = task.state || 'CREATED';
-    if (task.pendingApproval || st === 'WAITING_APPROVAL' || st === 'FAILED' || st === 'INTERRUPTED') {
+    if (task.pendingApproval || task.pendingQuestion || st === 'WAITING_APPROVAL' || st === 'WAITING_USER_INPUT' || st === 'FAILED' || st === 'INTERRUPTED') {
       attentionCount += 1;
     } else if (['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED'].includes(st) || ((task.activeTests?.length || 0) > 0 && st !== 'CANCELLED')) {
       runningCount += 1;
@@ -3009,7 +3384,13 @@ const rolesPanel = window.createRolesPanel({
 });
 
 function displayTeam() {
-  return rolesPanel.displayTeam();
+  const res = rolesPanel.displayTeam();
+  const d = currentDraft();
+  if (d && d.orchestrationError === ORCHESTRATION_NO_EXECUTORS_HINT && team().length > 0) {
+    delete d.orchestrationError;
+    syncOrchestrationErrorBanner(d);
+  }
+  return res;
 }
 
 function renderTeamMatrix() {
@@ -3508,8 +3889,108 @@ function ensureDuoTomSelects() {
   }
 }
 
-function syncDuoPanelControls() {
+const ORCHESTRATION_LEADING_RE = /^\/orchestration(?:\s+([\s\S]*))?$/i;
+const ORCHESTRATION_EMPTY_GOAL_HINT = '请在 /orchestration 后输入明确的协作目标（例如需要完成的功能、模块分工或验收要求）。';
+const ORCHESTRATION_NO_EXECUTORS_HINT = '当前没有可用的执行 Agent，无法启动 /orchestration 多智能体协作。请先在「设置 → 本地 Agent」启用可用执行器，或恢复团队成员。';
+
+function parseOrchestrationDirective(rawText, orchestrationModeFlag = false) {
+  const trimmed = String(rawText ?? '').trim();
+  const match = trimmed.match(ORCHESTRATION_LEADING_RE);
+  if (match) {
+    const goalText = (match[1] || '').trim();
+    return { isOrchestration: true, goalText, strippedSlash: true, emptyGoal: !goalText };
+  }
+  if (orchestrationModeFlag) {
+    return { isOrchestration: true, goalText: trimmed, strippedSlash: false, emptyGoal: !trimmed };
+  }
+  return { isOrchestration: false, goalText: trimmed, strippedSlash: false, emptyGoal: false };
+}
+
+function isOrchestrationActiveForDraft(draft) {
+  if (!draft) return false;
+  if (draft.orchestrationMode) return true;
+  const isFollowUp = usesFollowUpInput(draft);
+  const txt = isFollowUp ? (draft.followUpText || '') : (draft.body || '');
+  return parseOrchestrationDirective(txt, false).isOrchestration;
+}
+
+function isOrchestrationUnsentDraft(draft) {
+  return Boolean(
+    draft
+    && !draft.messages?.length
+    && !draft.runId
+    && !draft.plan?.length
+    && !draft.isReplying
+    && (isOrchestrationActiveForDraft(draft) || Boolean(draft.orchestrationError))
+  );
+}
+
+function ensureComposerErrorBanner() {
+  let banner = el('composer-error-banner');
+  if (banner) return banner;
+  const composerBox = el('composer-box');
+  if (!composerBox || !composerBox.parentElement) return null;
+  banner = document.createElement('div');
+  banner.id = 'composer-error-banner';
+  banner.className = 'steer-status-bar feedback-bar error hidden';
+  banner.setAttribute('role', 'alert');
+  composerBox.parentElement.insertBefore(banner, composerBox);
+  return banner;
+}
+
+function syncOrchestrationErrorBanner(draft) {
+  const banner = ensureComposerErrorBanner();
+  if (!banner) return;
+  if (draft?.orchestrationError) {
+    banner.textContent = draft.orchestrationError;
+    banner.className = 'steer-status-bar feedback-bar error';
+  } else {
+    banner.textContent = '';
+    banner.className = 'steer-status-bar feedback-bar error hidden';
+  }
+}
+
+let lastDuoPanelSyncSig = '';
+
+function syncDuoChipOnly(cfg, validation) {
+  const chip = el('composer-duo-chip');
+  const chipLabel = el('composer-duo-chip-label');
+  const isDuo = isDuoModeValue(executionMode) && !isOrchestrationActiveForDraft(currentDraft());
+  if (!chip || !chipLabel) return;
+  chip.classList.toggle('hidden', !isDuo);
+  chip.classList.toggle('is-invalid', isDuo && !validation.ok);
+  if (!cfg.leadAgentId || !cfg.builderAgentId) {
+    chipLabel.textContent = '双 Agent · 请配置主导者与施工方';
+    chip.title = '点击配置双 Agent 协作角色、模型、预设与验收标准';
+    return;
+  }
+  const leadName = validation.leadProfile?.name || cfg.leadAgentId;
+  const builderName = validation.builderProfile?.name || cfg.builderAgentId;
+  const effLeadModel = cfg.leadModel || validation.leadProfile?.selectedModel || '';
+  const effBuilderModel = cfg.builderModel || validation.builderProfile?.selectedModel || '';
+  const modelSuffix = cfg.leadModel || cfg.builderModel
+    ? `（${cfg.leadModel || '默认'} / ${cfg.builderModel || '默认'}）`
+    : '';
+  chipLabel.textContent = validation.ok
+    ? `双 Agent · ${leadName} 主导 → ${builderName} 施工${modelSuffix}`
+    : `双 Agent · ${leadName} → ${builderName}（不可用）`;
+  chip.title = `主导者：${leadName}${effLeadModel ? ` [${effLeadModel}]` : ''} | 施工方：${builderName}${effBuilderModel ? ` [${effBuilderModel}]` : ''}（点击修改）`;
+}
+
+function syncDuoPanelControls({ force = false } = {}) {
   const cfg = getEffectiveDuoConfig();
+  const presets = getAllDuoPresets();
+  const sig = JSON.stringify([
+    cfg.leadAgentId, cfg.builderAgentId, cfg.leadModel, cfg.builderModel,
+    cfg.presetId, cfg.maxRounds, cfg.acceptanceCriteria,
+    agents.map(a => `${a.id}:${a.name}:${a.binary ? 1 : 0}:${a.nativeAcp ? 1 : 0}:${a.selectedModel || ''}:${(a.models || []).length}`),
+    presets.map(p => `${p.id}:${p.name}:${p.builtin ? 1 : 0}`),
+  ]);
+  if (!force && sig === lastDuoPanelSyncSig && duoLeadPicker && duoBuilderPicker) {
+    syncDuoChipOnly(cfg, validateDuoSelection());
+    return;
+  }
+  lastDuoPanelSyncSig = sig;
   ensureDuoTomSelects();
   syncTomSelectOptions(duoLeadPicker, el('duo-lead-select'), cfg.leadAgentId);
   syncTomSelectOptions(duoBuilderPicker, el('duo-builder-select'), cfg.builderAgentId);
@@ -3530,7 +4011,6 @@ function syncDuoPanelControls() {
 
   const presetSel = el('duo-preset-select');
   if (presetSel) {
-    const presets = getAllDuoPresets();
     const pOpts = [];
     const customOpt = document.createElement('option');
     customOpt.value = '';
@@ -3559,41 +4039,24 @@ function syncDuoPanelControls() {
     banner.classList.toggle('hidden', validation.ok);
     banner.textContent = validation.ok ? '' : validation.reason;
   }
-
-  const chip = el('composer-duo-chip');
-  const chipLabel = el('composer-duo-chip-label');
-  const isDuo = isDuoModeValue(executionMode);
-  if (chip && chipLabel) {
-    chip.classList.toggle('hidden', !isDuo);
-    chip.classList.toggle('is-invalid', isDuo && !validation.ok);
-    if (!cfg.leadAgentId || !cfg.builderAgentId) {
-      chipLabel.textContent = '双 Agent · 请配置主导者与施工方';
-      chip.title = '点击配置双 Agent 协作角色、模型、预设与验收标准';
-    } else {
-      const leadName = validation.leadProfile?.name || cfg.leadAgentId;
-      const builderName = validation.builderProfile?.name || cfg.builderAgentId;
-      const effLeadModel = cfg.leadModel || validation.leadProfile?.selectedModel || '';
-      const effBuilderModel = cfg.builderModel || validation.builderProfile?.selectedModel || '';
-      const modelSuffix = cfg.leadModel || cfg.builderModel
-        ? `（${cfg.leadModel || '默认'} / ${cfg.builderModel || '默认'}）`
-        : '';
-      chipLabel.textContent = validation.ok
-        ? `双 Agent · ${leadName} 主导 → ${builderName} 施工${modelSuffix}`
-        : `双 Agent · ${leadName} → ${builderName}（不可用）`;
-      chip.title = `主导者：${leadName}${effLeadModel ? ` [${effLeadModel}]` : ''} | 施工方：${builderName}${effBuilderModel ? ` [${effBuilderModel}]` : ''}（点击修改）`;
-    }
-  }
+  syncDuoChipOnly(cfg, validation);
 }
 
-function renderExecutionModePill() {
+function renderExecutionModePill(draft = currentDraft()) {
   const modeBtn = el('composer-settings-btn');
   const label = el('composer-mode-label');
+  const hasOrch = isOrchestrationActiveForDraft(draft);
   const norm = isDuoModeValue(executionMode) ? 'duo' : (executionMode === 'auto' ? 'auto' : 'step');
   if (modeBtn && label) {
-    modeBtn.classList.toggle('auto-mode', norm === 'auto' || norm === 'duo');
-    label.textContent = norm === 'duo'
-      ? '双 Agent 协作'
-      : (norm === 'auto' ? '多 Agent 编排' : '单 Agent');
+    modeBtn.classList.toggle('auto-mode', hasOrch || norm === 'auto' || norm === 'duo');
+    label.textContent = hasOrch
+      ? '本次：多智能体协作'
+      : (norm === 'duo'
+          ? '双 Agent 协作'
+          : (norm === 'auto' ? '多 Agent 编排' : '单 Agent'));
+    modeBtn.title = hasOrch
+      ? '本次将通过 /orchestration 启动新多智能体协作任务（不修改默认工作模式偏好）'
+      : '切换工作模式（单 Agent / 多 Agent 编排 / 双 Agent 协作）';
   }
   const seg = el('work-mode-segmented');
   if (seg) {
@@ -3779,6 +4242,7 @@ function applyMention(item) {
     delete draft.runId;
   }
   delete draft.error;
+  delete draft.orchestrationError;
   bumpDraftVersion(draft.id);
   closeMentionPopover();
   autoResizeTextarea();
@@ -3919,7 +4383,7 @@ function autoResizeTextarea() {
   ta.style.height = Math.min(ta.scrollHeight, 180) + 'px';
 }
 
-// ===== Slash Commands, /goal & Skills Popover =====
+// ===== Slash Commands, /goal, /orchestration & Skills Popover =====
 let slashQuery = null;
 let slashCandidates = [];
 let slashIndex = 0;
@@ -3930,6 +4394,7 @@ function getActiveCatalogGroup() {
 
 function getSlashPool() {
   const pool = [
+    { kind: 'builtin', id: 'orchestration', label: '/orchestration', sub: '多智能体协作 · 拆分职责、并行执行与依赖审查' },
     { kind: 'builtin', id: 'goal', label: '/goal', sub: '持续自治目标 · 拆解并推进直到达成' },
     { kind: 'builtin', id: 'compact', label: '/compact', sub: '压缩较早历史消息为精炼摘要，释放上下文窗口' },
     { kind: 'builtin', id: 'status', label: '/status', sub: '向私人 Agent 询问当前手下团队与任务进度' },
@@ -3948,7 +4413,8 @@ function getSlashPool() {
     });
   }
   for (const sk of installedSkills || []) {
-    if (!sk?.id) continue;
+    if (!sk?.id || seen.has(sk.id)) continue;
+    seen.add(sk.id);
     pool.push({
       kind: 'skill',
       id: sk.id,
@@ -3986,6 +4452,27 @@ function renderDirectiveChips(draft) {
   if (!wrap) return;
   if (!draft) { wrap.replaceChildren(); return; }
   const chips = [];
+  if (draft.orchestrationMode) {
+    const chip = document.createElement('span');
+    chip.className = 'mention-chip goal-chip';
+    chip.dataset.directive = 'orchestration';
+    chip.textContent = '/orchestration 多智能体协作';
+    const rm = document.createElement('button');
+    rm.type = 'button';
+    rm.textContent = '×';
+    rm.title = '取消 /orchestration 模式';
+    rm.onclick = () => {
+      draft.orchestrationMode = false;
+      delete draft.orchestrationError;
+      bumpDraftVersion(draft.id);
+      persistDrafts();
+      renderDirectiveChips(draft);
+      renderExecutionModePill(draft);
+      displayDrafts({ skipAnimation: true });
+    };
+    chip.append(rm);
+    chips.push(chip);
+  }
   if (draft.goalMode) {
     const chip = document.createElement('span');
     chip.className = 'mention-chip goal-chip';
@@ -4097,8 +4584,16 @@ function applySlashItem(item) {
     });
     return;
   }
-  if (item.kind === 'builtin' && item.id === 'goal') {
+  if (item.kind === 'builtin' && item.id === 'orchestration') {
+    draft.orchestrationMode = true;
+    draft.goalMode = false;
+    draft.acpCommand = null;
+    delete draft.orchestrationError;
+    syncInput(ta.value);
+  } else if (item.kind === 'builtin' && item.id === 'goal') {
     draft.goalMode = true;
+    draft.orchestrationMode = false;
+    delete draft.orchestrationError;
     syncInput(ta.value);
   } else if (item.kind === 'skill') {
     draft.attachedSkills = (draft.attachedSkills || []).filter(s => s.id !== item.id);
@@ -4361,7 +4856,7 @@ function taskDotInfo(state) {
     return { cls: 'running pulse', active: true };
   }
   if (state === 'SUCCEEDED') return { cls: 'succeeded', active: false };
-  if (state === 'WAITING_APPROVAL') return { cls: 'waiting', active: false };
+  if (state === 'WAITING_APPROVAL' || state === 'WAITING_USER_INPUT') return { cls: 'waiting', active: false };
   if (state === 'FAILED' || state === 'INTERRUPTED') return { cls: 'failed', active: false };
   return { cls: '', active: false };
 }
@@ -4395,7 +4890,7 @@ function getTaskLiveText(item) {
 function matchesAgentFilter(task, filter) {
   if (filter === 'all') return true;
   if (filter === 'running') return ['RUNNING', 'CANCEL_REQUESTED', 'WAITING_AGENT'].includes(task.state);
-  if (filter === 'pending') return ['CREATED', 'READY', 'BLOCKED', 'WAITING_APPROVAL'].includes(task.state);
+  if (filter === 'pending') return ['CREATED', 'READY', 'BLOCKED', 'WAITING_APPROVAL', 'WAITING_USER_INPUT'].includes(task.state);
   if (filter === 'done') return task.state === 'SUCCEEDED';
   if (filter === 'failed') return ['FAILED', 'INTERRUPTED', 'CANCELLED'].includes(task.state);
   return true;
@@ -4708,6 +5203,16 @@ function formatEventStep(evt) {
   if (evt.type === 'approval.resolved') {
     return { time, badge: 'APPROVED', cls: evt.payload?.decision === 'approved' ? 'done' : 'err', desc: `审批结果：${evt.payload?.decision}` };
   }
+  if (evt.type === 'task.question_requested') {
+    return { time, badge: 'QUESTION', cls: '', desc: `向用户提问：${String(evt.payload?.question || '').slice(0, 80)}` };
+  }
+  if (evt.type === 'task.question_answered') {
+    return { time, badge: 'ANSWERED', cls: 'done', desc: `用户已答复并继续：${String(evt.payload?.answerPreview || '').slice(0, 80)}` };
+  }
+  if (evt.type === 'task.question_resolved') {
+    const st = evt.payload?.status || 'interrupted';
+    return { time, badge: 'CLOSED', cls: 'err', desc: `提问状态更新（${QUESTION_STATUS_LABELS[st] || st}）：${String(evt.payload?.reason || '').slice(0, 80)}` };
+  }
   if (evt.type === 'permission.auto_approved') {
     return { time, badge: 'AUTO ✓', cls: 'done', desc: `自动放行 · ${evt.payload?.toolName || evt.payload?.category || '操作'}` };
   }
@@ -4832,6 +5337,41 @@ function renderAgentDetail(item, allTasks, draft) {
     children.push(waitNote);
   }
 
+  const runQuestions = (activeRunDetail?.runId === item.runId && Array.isArray(activeRunDetail.questions))
+    ? activeRunDetail.questions
+    : (Array.isArray(draft?.questions) ? draft.questions : []);
+  const taskQuestions = runQuestions.filter(q => q && q.taskId === item.taskId);
+  if (taskQuestions.length > 0) {
+    const qBlock = document.createElement('div');
+    qBlock.className = 'detail-questions-block';
+    for (const q of taskQuestions) {
+      const qItem = document.createElement('div');
+      qItem.className = 'detail-question-item';
+      const topRow = document.createElement('div');
+      topRow.className = 'detail-question-row';
+      const qBadge = document.createElement('span');
+      qBadge.className = `task-question-badge ${q.status || 'pending'}`;
+      qBadge.textContent = QUESTION_STATUS_LABELS[q.status] || q.status || '待答复';
+      const qTitle = document.createElement('span');
+      qTitle.textContent = `问题：${q.question}`;
+      topRow.append(qBadge, qTitle);
+      qItem.append(topRow);
+      if (q.answer) {
+        const ansRow = document.createElement('div');
+        ansRow.className = 'detail-question-answer';
+        ansRow.textContent = `用户答复：${q.answer}`;
+        qItem.append(ansRow);
+      } else if (q.resolutionReason && q.status !== 'pending') {
+        const reasonRow = document.createElement('div');
+        reasonRow.className = 'detail-question-reason';
+        reasonRow.textContent = `说明：${q.resolutionReason}`;
+        qItem.append(reasonRow);
+      }
+      qBlock.append(qItem);
+    }
+    children.push(qBlock);
+  }
+
   if (hasLiveOrDone) {
     if (item.state === 'SUCCEEDED' || ['FAILED', 'INTERRUPTED'].includes(item.state) || ws?.branch || item.sessionRef) {
       const strip = document.createElement('div');
@@ -4941,7 +5481,7 @@ function getEffectiveMessages(draft) {
     if (!hasRunSurface) return draft.messages;
     return draft.messages.filter(m => m?.metadata?.kind !== 'plan_created');
   }
-  if (draft.body?.trim()) {
+  if (draft.body?.trim() && !isOrchestrationUnsentDraft(draft)) {
     return [{
       id: null,
       _syntheticPending: true,
@@ -4985,6 +5525,7 @@ function computeMessageBodySig(msg, draft = null) {
     msg.role || 'user',
     msg.content || '',
     Boolean(msg.metadata?.goalMode),
+    Boolean(msg.metadata?.orchestrationMode),
     msg.metadata?.skills || [],
     msg.metadata?.kind || '',
     steerLive?.targetAgentName || '',
@@ -5005,13 +5546,14 @@ function buildWorkLogNode(events, { isRunning = false, key = '' } = {}) {
 }
 
 function buildUserTagsNode(msg, draft = null) {
+  const hasOrchestration = Boolean(msg.metadata?.orchestrationMode);
   const hasGoal = Boolean(msg.metadata?.goalMode);
   const hasSkills = Boolean(msg.metadata?.skills?.length);
   const hasMentions = Boolean(msg.mentions?.length);
   const hasAttachments = Boolean(msg.metadata?.attachments?.length);
   const hasFileRefs = Boolean(msg.metadata?.fileReferences?.length);
   const steerLive = getSteerLiveStatus(msg, draft);
-  if (!hasGoal && !hasSkills && !hasMentions && !hasAttachments && !hasFileRefs && !steerLive) return null;
+  if (!hasOrchestration && !hasGoal && !hasSkills && !hasMentions && !hasAttachments && !hasFileRefs && !steerLive) return null;
   const tags = document.createElement('div');
   tags.className = 'user-turn-tags';
   if (steerLive) {
@@ -5020,6 +5562,12 @@ function buildUserTagsNode(msg, draft = null) {
     sPill.className = `steer-delivery-tag${steerDeliveryToneClass(st)}`;
     sPill.textContent = `引导 → ${steerLive.targetAgentName || '协调 Agent'} · ${formatSteerDeliveryLabel(steerLive)}`;
     tags.append(sPill);
+  }
+  if (hasOrchestration) {
+    const oPill = document.createElement('span');
+    oPill.className = 'pill info';
+    oPill.textContent = '/orchestration';
+    tags.append(oPill);
   }
   if (hasGoal) {
     const gPill = document.createElement('span');
@@ -5501,6 +6049,7 @@ async function handleRollbackMessage(draft, msg, { putInComposer = true, skipCon
   try {
     const res = await window.desktop.rollbackConversation(draft.id, msg.id, true);
     draft.messages = res.messages || [];
+    invalidateConversationTurnCache(draft.id);
     editingMessageId = null;
     inlineEditDrafts.clear();
     if (inspectedRunOverride?.conversationId === draft.id) {
@@ -5511,6 +6060,7 @@ async function handleRollbackMessage(draft, msg, { putInComposer = true, skipCon
       delete draft.runStatus;
       delete draft.plan;
       delete draft.approvals;
+      delete draft.questions;
       activeRunDetail = null;
       executionExpandedByConv.delete(draft.id);
     } else {
@@ -5832,6 +6382,7 @@ async function sendMessageFromCanvas({ conversationId, text, forkFromMessageId =
           targetDraft.plan = res.run.tasks;
           targetDraft.messages = res.run.messages;
           targetDraft.approvals = res.run.approvals || [];
+          targetDraft.questions = res.run.questions || [];
           targetDraft.runStatus = res.run.status || null;
           if (res.run.queue) targetDraft.queue = res.run.queue;
           if (Array.isArray(res.run.steers)) targetDraft.steers = mergeSteersById(targetDraft.steers, res.run.steers);
@@ -5947,14 +6498,37 @@ function hideChatAnchors() {
   chatAnchorsSig = '';
   chatAnchorHoveredIndex = -1;
   chatAnchorInViewSet = new Set();
+  chatAnchorStyledIndices = new Set();
 }
 
 function applyChatAnchorTickStyles() {
   const ticksEl = el('chat-anchor-ticks');
   if (!ticksEl) return;
   const children = ticksEl.children;
-  for (let i = 0; i < children.length; i++) {
+  const total = children.length;
+  if (!total) {
+    chatAnchorStyledIndices.clear();
+    return;
+  }
+
+  const nextStyled = new Set();
+  for (const idx of chatAnchorInViewSet) {
+    if (idx >= 0 && idx < total) nextStyled.add(idx);
+  }
+  if (chatAnchorHoveredIndex >= 0 && chatAnchorHoveredIndex < total) {
+    for (let d = -2; d <= 2; d++) {
+      const idx = chatAnchorHoveredIndex + d;
+      if (idx >= 0 && idx < total) nextStyled.add(idx);
+    }
+  }
+
+  const dirty = new Set(chatAnchorStyledIndices);
+  for (const idx of nextStyled) dirty.add(idx);
+
+  for (const i of dirty) {
+    if (i < 0 || i >= total) continue;
     const btn = children[i];
+    if (!btn) continue;
     const inView = chatAnchorInViewSet.has(i);
     const hovered = i === chatAnchorHoveredIndex;
     btn.classList.toggle('is-in-view', inView);
@@ -5964,8 +6538,13 @@ function applyChatAnchorTickStyles() {
     const widthPx = workspaceNavApi
       ? workspaceNavApi.computeTickWidth(i, chatAnchorHoveredIndex, chatAnchorInViewSet)
       : (hovered ? 24 : (inView ? 15 : 10));
-    btn.style.setProperty('--tick-w', `${widthPx}px`);
+    if (widthPx === 10) {
+      btn.style.removeProperty('--tick-w');
+    } else {
+      btn.style.setProperty('--tick-w', `${widthPx}px`);
+    }
   }
+  chatAnchorStyledIndices = nextStyled;
 }
 
 function positionChatAnchorPopover(index) {
@@ -6020,11 +6599,15 @@ function syncChatAnchorActive() {
   const ticksEl = el('chat-anchor-ticks');
   if (!scroller || !turnsWrap || !ticksEl) return;
 
-  const nodeByKey = new Map();
-  for (const child of turnsWrap.children) {
-    if (child.dataset?.renderKey) {
-      nodeByKey.set(child.dataset.renderKey, child);
+  let nodeByKey = activeTurnNodesByKey;
+  if (!nodeByKey || nodeByKey.size !== turnsWrap.childElementCount) {
+    nodeByKey = new Map();
+    for (const child of turnsWrap.children) {
+      if (child.dataset?.renderKey) {
+        nodeByKey.set(child.dataset.renderKey, child);
+      }
     }
+    activeTurnNodesByKey = nodeByKey;
   }
 
   const scrollerRect = scroller.getBoundingClientRect();
@@ -6034,21 +6617,77 @@ function syncChatAnchorActive() {
   const liveVisible = Boolean(liveBox && !liveBox.classList.contains('hidden'));
   const liveBottom = liveVisible ? (scrollTop + (liveBox.getBoundingClientRect().bottom - scrollerRect.top)) : null;
 
-  const ranges = chatAnchors.map(anchor => {
-    const startNode = nodeByKey.get(anchor.renderKey);
-    const endNode = nodeByKey.get(anchor.endRenderKey) || startNode;
+  const readRange = idx => {
+    const anchor = chatAnchors[idx];
+    const startNode = anchor ? nodeByKey.get(anchor.renderKey) : null;
     if (!startNode) return { start: 0, end: 0 };
+    const endNode = nodeByKey.get(anchor.endRenderKey) || startNode;
     const start = scrollTop + (startNode.getBoundingClientRect().top - scrollerRect.top);
     let end = scrollTop + ((endNode || startNode).getBoundingClientRect().bottom - scrollerRect.top);
     if (anchor.hasLiveTail && liveBottom !== null && liveBottom > end) {
       end = liveBottom;
     }
     return { start, end };
-  });
+  };
 
-  const inView = workspaceNavApi
-    ? workspaceNavApi.computeInViewAnchorIndices(ranges, scrollTop, viewportBottom)
-    : (ranges.length ? [0] : []);
+  let inView;
+  // Find contiguous slice of anchors that are currently mounted in #conversation-turns
+  let mountedStart = 0;
+  let mountedEnd = chatAnchors.length - 1;
+  if (chatAnchors.length > 0 && (!nodeByKey.has(chatAnchors[0].renderKey) || !nodeByKey.has(chatAnchors[mountedEnd].renderKey))) {
+    mountedStart = -1;
+    mountedEnd = -1;
+    for (let i = 0; i < chatAnchors.length; i++) {
+      if (nodeByKey.has(chatAnchors[i].renderKey)) {
+        if (mountedStart === -1) mountedStart = i;
+        mountedEnd = i;
+      } else if (mountedStart !== -1) {
+        break;
+      }
+    }
+  }
+  if (mountedStart < 0 || mountedEnd < mountedStart) {
+    inView = [];
+  } else if ((mountedEnd - mountedStart + 1) <= 24 && mountedStart === 0 && mountedEnd === chatAnchors.length - 1) {
+    const ranges = chatAnchors.map((_a, idx) => readRange(idx));
+    inView = workspaceNavApi
+      ? workspaceNavApi.computeInViewAnchorIndices(ranges, scrollTop, viewportBottom)
+      : (ranges.length ? [0] : []);
+  } else {
+    // O(log N) binary search over mounted vertically-ordered conversation turns
+    let lo = mountedStart;
+    let hi = mountedEnd;
+    let firstCandidate = mountedEnd + 1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const r = readRange(mid);
+      if (r.end > scrollTop + 8) {
+        firstCandidate = mid;
+        hi = mid - 1;
+      } else {
+        lo = mid + 1;
+      }
+    }
+    inView = [];
+    for (let i = firstCandidate; i <= mountedEnd; i++) {
+      const r = readRange(i);
+      if (r.start >= viewportBottom - 8) break;
+      if (r.end > scrollTop + 8) inView.push(i);
+    }
+    if (!inView.length) {
+      if (firstCandidate > mountedEnd) inView = [mountedEnd];
+      else if (firstCandidate <= mountedStart) inView = [mountedStart];
+      else {
+        const midY = (scrollTop + viewportBottom) / 2;
+        const prevR = readRange(firstCandidate - 1);
+        const curR = readRange(firstCandidate);
+        const prevDist = Math.abs((prevR.start + prevR.end) / 2 - midY);
+        const curDist = Math.abs((curR.start + curR.end) / 2 - midY);
+        inView = [prevDist <= curDist ? (firstCandidate - 1) : firstCandidate];
+      }
+    }
+  }
+
   chatAnchorInViewSet = new Set(inView);
   applyChatAnchorTickStyles();
 
@@ -6079,18 +6718,55 @@ function scheduleChatAnchorActiveSync() {
   });
 }
 
+function mountTurnPageForKey(draft, renderKey, offsetPx = 18) {
+  const turnsWrap = el('conversation-turns');
+  const scroller = el('timeline-scroll');
+  if (!draft || !turnsWrap || !renderKey) return { card: null, repaged: false };
+  const existing = activeTurnNodesByKey.get(renderKey)
+    || turnsWrap.querySelector(`[data-render-key="${CSS.escape(renderKey)}"]`);
+  if (existing) return { card: existing, repaged: false };
+  const msgs = getEffectiveMessages(draft);
+  const msgIdx = msgs.findIndex((m, idx) => getMessageRenderKey(m, idx) === renderKey);
+  if (msgIdx < 0) return { card: null, repaged: false };
+  resolveTurnPage(draft, msgs.length, { targetIndex: msgIdx });
+  workspaceScrollStateByConv.set(draft.id, { scrollTop: 0, atBottom: false, anchorRenderKey: renderKey, anchorOffsetPx: offsetPx });
+  renderConversationTurns(draft, { skipAnimation: true, forceReconcile: true, suppressReadingAnchor: true });
+  const mounted = activeTurnNodesByKey.get(renderKey)
+    || turnsWrap.querySelector(`[data-render-key="${CSS.escape(renderKey)}"]`);
+  if (mounted && scroller) {
+    const computeTop = () => Math.max(
+      0,
+      scroller.scrollTop + (mounted.getBoundingClientRect().top - scroller.getBoundingClientRect().top) - offsetPx,
+    );
+    const targetTop = computeTop();
+    const seq = ++workspaceScrollRestoreSeq;
+    suppressWorkspaceScrollSave = true;
+    scroller.scrollTop = targetTop;
+    workspaceScrollTopByConv.set(draft.id, targetTop);
+    workspaceScrollStateByConv.set(draft.id, { scrollTop: targetTop, atBottom: false, anchorRenderKey: renderKey, anchorOffsetPx: offsetPx });
+    requestAnimationFrame(() => {
+      if (seq !== workspaceScrollRestoreSeq) return;
+      if (currentView === 'workspace' && active === draft.id && mounted.isConnected) {
+        const settledTop = computeTop();
+        if (Math.abs(scroller.scrollTop - settledTop) > 1) scroller.scrollTop = settledTop;
+        workspaceScrollTopByConv.set(draft.id, scroller.scrollTop);
+        scheduleChatAnchorActiveSync();
+      }
+      suppressWorkspaceScrollSave = false;
+    });
+  }
+  return { card: mounted, repaged: true };
+}
+
 function jumpToChatAnchor(index) {
   const anchor = chatAnchors[index];
   const scroller = el('timeline-scroll');
   const turnsWrap = el('conversation-turns');
-  if (!anchor || !scroller || !turnsWrap) return;
+  const draft = currentDraft();
+  if (!anchor || !scroller || !turnsWrap || !draft) return;
 
-  const targetEl = turnsWrap.querySelector(`[data-render-key="${CSS.escape(anchor.renderKey)}"]`);
+  const { card: targetEl, repaged } = mountTurnPageForKey(draft, anchor.renderKey, 18);
   if (!targetEl) return;
-
-  const scrollerRect = scroller.getBoundingClientRect();
-  const targetRect = targetEl.getBoundingClientRect();
-  const targetTop = Math.max(0, scroller.scrollTop + (targetRect.top - scrollerRect.top) - 18);
 
   if (chatAnchorFlashTimer) {
     clearTimeout(chatAnchorFlashTimer);
@@ -6109,8 +6785,13 @@ function jumpToChatAnchor(index) {
     chatAnchorFlashTimer = null;
   }, 900);
 
-  scroller.scrollTo({ top: targetTop, behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
-  scheduleChatAnchorActiveSync();
+  if (!repaged) {
+    const scrollerRect = scroller.getBoundingClientRect();
+    const targetRect = targetEl.getBoundingClientRect();
+    const targetTop = Math.max(0, scroller.scrollTop + (targetRect.top - scrollerRect.top) - 18);
+    scroller.scrollTo({ top: targetTop, behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
+    scheduleChatAnchorActiveSync();
+  }
 }
 
 function renderChatAnchors(draft) {
@@ -6124,9 +6805,30 @@ function renderChatAnchors(draft) {
     return;
   }
 
-  const anchors = workspaceNavApi
-    ? workspaceNavApi.buildChatAnchors(getEffectiveMessages(draft), getMessageRenderKey, isDraftReplying(draft) ? (liveTurnByConv.get(draft.id) || null) : null)
-    : [];
+  const meta = buildTurnRenderMeta(draft);
+  const liveTurn = isDraftReplying(draft) ? (liveTurnByConv.get(draft.id) || null) : null;
+  const liveSig = liveTurn ? `${liveTurn.stageLabel || ''}\0${(liveTurn.replyText || '').slice(0, 240)}` : '';
+  const cached = chatAnchorCacheByConv.get(draft.id);
+  const cacheHit = Boolean(cached && cached.liveSig === liveSig && turnRenderMetaMatches(cached.meta, meta));
+
+  let anchors;
+  let sig;
+  let buttons = null;
+  if (cacheHit) {
+    anchors = cached.anchors;
+    sig = cached.sig;
+    buttons = cached.buttons || null;
+    chatAnchorCacheByConv.delete(draft.id);
+    chatAnchorCacheByConv.set(draft.id, cached);
+  } else {
+    anchors = workspaceNavApi
+      ? workspaceNavApi.buildChatAnchors(getEffectiveMessages(draft), getMessageRenderKey, liveTurn)
+      : [];
+    sig = anchors.length >= 2
+      ? anchors.map(a => `${a.renderKey}\0${a.endRenderKey}\0${a.title}\0${a.preview}\0${a.hasLiveTail ? 1 : 0}`).join('\n')
+      : '';
+  }
+
   if (anchors.length < 2) {
     hideChatAnchors();
     return;
@@ -6135,26 +6837,41 @@ function renderChatAnchors(draft) {
   rail.classList.remove('hidden');
   workspacePane.classList.add('has-chat-anchors');
 
-  const sig = anchors
-    .map(a => `${a.renderKey}\0${a.endRenderKey}\0${a.title}\0${a.preview}\0${a.hasLiveTail ? 1 : 0}`)
-    .join('\n');
   if (sig !== chatAnchorsSig) {
     chatAnchorsSig = sig;
     chatAnchors = anchors;
-    const buttons = anchors.map(anchor => {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'chat-anchor-tick';
-      btn.dataset.anchorIndex = String(anchor.index);
-      btn.dataset.renderKey = anchor.renderKey;
-      btn.setAttribute('aria-label', `跳转到第 ${anchor.index + 1} 轮：${anchor.title}`);
-      const bar = document.createElement('span');
-      bar.className = 'chat-anchor-bar';
-      bar.setAttribute('aria-hidden', 'true');
-      btn.append(bar);
-      return btn;
-    });
+    if (!buttons) {
+      buttons = anchors.map(anchor => {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'chat-anchor-tick';
+        btn.dataset.anchorIndex = String(anchor.index);
+        btn.dataset.renderKey = anchor.renderKey;
+        btn.setAttribute('aria-label', `跳转到第 ${anchor.index + 1} 轮：${anchor.title}`);
+        const bar = document.createElement('span');
+        bar.className = 'chat-anchor-bar';
+        bar.setAttribute('aria-hidden', 'true');
+        btn.append(bar);
+        return btn;
+      });
+    } else {
+      for (const btn of buttons) {
+        if (btn.classList.contains('is-in-view') || btn.classList.contains('is-hovered')) {
+          btn.classList.remove('is-in-view', 'is-hovered');
+          btn.removeAttribute('aria-current');
+          btn.style.removeProperty('--tick-w');
+        }
+      }
+    }
     ticksEl.replaceChildren(...buttons);
+    chatAnchorStyledIndices = new Set();
+    if (meta.messagesLen > 0) {
+      if (chatAnchorCacheByConv.size >= CONVERSATION_TURN_CACHE_MAX && !chatAnchorCacheByConv.has(draft.id)) {
+        const oldestKey = chatAnchorCacheByConv.keys().next().value;
+        if (oldestKey !== undefined) chatAnchorCacheByConv.delete(oldestKey);
+      }
+      chatAnchorCacheByConv.set(draft.id, { meta, liveSig, anchors, sig, buttons });
+    }
     if (chatAnchorHoveredIndex >= anchors.length) {
       setChatAnchorHover(-1);
     } else if (chatAnchorHoveredIndex >= 0) {
@@ -6205,23 +6922,296 @@ function renderChatAnchors(draft) {
   });
 })();
 
+function buildTurnRenderMeta(draft) {
+  const msgs = Array.isArray(draft?.messages) ? draft.messages : null;
+  const len = msgs ? msgs.length : 0;
+  const first = len > 0 ? msgs[0] : null;
+  const last = len > 0 ? msgs[len - 1] : null;
+  return {
+    convId: draft?.id || null,
+    messagesLen: len,
+    firstKey: first ? getMessageRenderKey(first, 0) : '',
+    lastKey: last ? getMessageRenderKey(last, len - 1) : '',
+    lastBodySig: last ? computeMessageBodySig(last, draft) : '',
+    hasRunSurface: Boolean(draft?.plan?.length || draft?.runId || draft?.workflowSession),
+    isReplying: isDraftReplying(draft),
+    steersSig: Array.isArray(draft?.steers) ? draft.steers.map(s => `${s.id}:${s.deliveryStatus || ''}`).join('|') : '',
+  };
+}
+
+function turnRenderMetaMatches(a, b) {
+  return Boolean(
+    a && b
+    && a.convId === b.convId
+    && a.messagesLen > 0 && a.messagesLen === b.messagesLen
+    && a.firstKey === b.firstKey
+    && a.lastKey === b.lastKey
+    && a.lastBodySig === b.lastBodySig
+    && a.hasRunSurface === b.hasRunSurface
+    && a.isReplying === b.isReplying
+    && a.steersSig === b.steersSig,
+  );
+}
+
+function resolveTurnPage(draft, totalLen, { targetIndex = null, resetToTail = false } = {}) {
+  if (!draft?.id || totalLen <= 0) {
+    return { mode: 'tail', start: 0, end: 0 };
+  }
+  if (totalLen <= TURN_PAGE_THRESHOLD) {
+    const full = { mode: 'tail', start: 0, end: totalLen };
+    turnPageByConv.set(draft.id, full);
+    return full;
+  }
+  if (resetToTail) {
+    const tail = { mode: 'tail', start: Math.max(0, totalLen - TURN_PAGE_SIZE), end: totalLen };
+    turnPageByConv.set(draft.id, tail);
+    return tail;
+  }
+  if (Number.isInteger(targetIndex) && targetIndex >= 0 && targetIndex < totalLen) {
+    const start = Math.max(0, Math.min(totalLen - TURN_PAGE_SIZE, targetIndex - 10));
+    const end = Math.min(totalLen, start + TURN_PAGE_SIZE);
+    const anchored = { mode: end >= totalLen ? 'tail' : 'anchor', start, end };
+    turnPageByConv.set(draft.id, anchored);
+    return anchored;
+  }
+  let page = turnPageByConv.get(draft.id);
+  if (!page) {
+    page = { mode: 'tail', start: Math.max(0, totalLen - TURN_PAGE_SIZE), end: totalLen };
+    turnPageByConv.set(draft.id, page);
+    return page;
+  }
+  if (page.mode === 'tail') {
+    page.end = totalLen;
+    page.start = Math.min(page.start, Math.max(0, totalLen - TURN_PAGE_SIZE));
+  } else {
+    page.end = Math.min(totalLen, Math.max(page.end, Math.min(totalLen, page.start + TURN_PAGE_SIZE)));
+    page.start = Math.max(0, Math.min(page.start, Math.max(0, page.end - TURN_PAGE_SIZE)));
+    if (page.end >= totalLen) page.mode = 'tail';
+  }
+  return page;
+}
+
+function syncTurnPaginationBars(draft, page, totalLen) {
+  const wrap = el('conversation-turns');
+  if (!wrap || !wrap.parentElement) return;
+  const start = page ? page.start : 0;
+  const remainingNewer = page && totalLen > page.end ? (totalLen - page.end) : 0;
+
+  let olderBar = el('turn-window-older-bar');
+  if (!draft || start <= 0) {
+    olderBar?.classList.add('hidden');
+  } else {
+    if (!olderBar) {
+      olderBar = document.createElement('div');
+      olderBar.id = 'turn-window-older-bar';
+      olderBar.className = 'turn-window-older-bar';
+      olderBar.style.cssText = 'display:flex;justify-content:center;padding:6px 0 10px;';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn-secondary small';
+      btn.onclick = () => {
+        const cur = currentDraft();
+        const p = cur && renderedConversationId === cur.id ? turnPageByConv.get(cur.id) : null;
+        if (!p || p.start <= 0) return;
+        p.start = Math.max(0, p.start - TURN_PAGE_SIZE);
+        renderConversationTurns(cur, { skipAnimation: true, forceReconcile: true });
+      };
+      olderBar._btn = btn;
+      olderBar.append(btn);
+      wrap.parentElement.insertBefore(olderBar, wrap);
+    }
+    olderBar.classList.remove('hidden');
+    setNodeTextIfChanged(olderBar._btn, `显示更早消息（还有 ${start} 条）`);
+  }
+
+  let newerBar = el('turn-window-newer-bar');
+  if (!draft || remainingNewer <= 0) {
+    newerBar?.classList.add('hidden');
+  } else {
+    if (!newerBar) {
+      newerBar = document.createElement('div');
+      newerBar.id = 'turn-window-newer-bar';
+      newerBar.className = 'turn-window-newer-bar';
+      newerBar.style.cssText = 'display:flex;justify-content:center;gap:8px;padding:10px 0 6px;';
+      const loadNewerBtn = document.createElement('button');
+      loadNewerBtn.type = 'button';
+      loadNewerBtn.className = 'btn-secondary small';
+      loadNewerBtn.dataset.action = 'load-newer';
+      loadNewerBtn.onclick = () => {
+        const cur = currentDraft();
+        if (!cur || renderedConversationId !== cur.id) return;
+        const total = getEffectiveMessages(cur).length;
+        const p = turnPageByConv.get(cur.id);
+        if (!p || p.end >= total) return;
+        p.end = Math.min(total, p.end + TURN_PAGE_SIZE);
+        if (p.end >= total) p.mode = 'tail';
+        renderConversationTurns(cur, { skipAnimation: true, forceReconcile: true });
+      };
+      const jumpLatestBtn = document.createElement('button');
+      jumpLatestBtn.type = 'button';
+      jumpLatestBtn.className = 'btn-primary small';
+      jumpLatestBtn.dataset.action = 'jump-latest';
+      jumpLatestBtn.textContent = '回到最新';
+      jumpLatestBtn.onclick = () => {
+        const cur = currentDraft();
+        if (!cur || renderedConversationId !== cur.id) return;
+        const total = getEffectiveMessages(cur).length;
+        resolveTurnPage(cur, total, { resetToTail: true });
+        renderConversationTurns(cur, { skipAnimation: true, forceReconcile: true, suppressReadingAnchor: true });
+        const scroller = el('timeline-scroll');
+        if (scroller) {
+          scroller.scrollTop = scroller.scrollHeight;
+          workspaceScrollTopByConv.set(cur.id, scroller.scrollTop);
+          workspaceScrollStateByConv.set(cur.id, { scrollTop: scroller.scrollTop, atBottom: true, anchorRenderKey: null, anchorOffsetPx: 0 });
+          scheduleChatAnchorActiveSync();
+        }
+      };
+      newerBar._loadBtn = loadNewerBtn;
+      newerBar.append(loadNewerBtn, jumpLatestBtn);
+      wrap.parentElement.insertBefore(newerBar, wrap.nextSibling);
+    }
+    newerBar.classList.remove('hidden');
+    setNodeTextIfChanged(newerBar._loadBtn, `加载后续消息（还有 ${remainingNewer} 条）`);
+  }
+}
+
+function parkCurrentConversationTurns() {
+  const wrap = el('conversation-turns');
+  const prevConvId = renderedConversationId;
+  if (!wrap) return;
+  const prevSuppress = suppressWorkspaceScrollSave;
+  suppressWorkspaceScrollSave = true;
+  try {
+    const count = wrap.childElementCount;
+    if (prevConvId && count > 0 && count <= CONVERSATION_TURN_CACHE_MAX_NODES && drafts.some(d => d.id === prevConvId)) {
+      if (editingMessageId) {
+        const editingCard = wrap.querySelector('.turn-item.is-editing');
+        if (editingCard && editingCard._msgRef) {
+          renderMessageBodyInto(editingCard, editingCard._msgRef);
+        }
+      }
+      if (chatAnchorFlashedEl) {
+        chatAnchorFlashedEl.classList.remove('anchor-jump-highlight');
+        chatAnchorFlashedEl = null;
+      }
+      const byKey = activeTurnNodesByKey.size === count ? activeTurnNodesByKey : new Map();
+      if (byKey.size !== count) {
+        for (const child of wrap.children) {
+          if (child.dataset?.renderKey) byKey.set(child.dataset.renderKey, child);
+        }
+      }
+      const range = document.createRange();
+      range.selectNodeContents(wrap);
+      const fragment = range.extractContents();
+      const meta = lastRenderedTurnMeta?.convId === prevConvId ? lastRenderedTurnMeta : null;
+      const page = turnPageByConv.get(prevConvId);
+      evictConversationTurnCacheEntry(prevConvId);
+      while (
+        conversationTurnCache.size >= CONVERSATION_TURN_CACHE_MAX
+        || (parkedTurnNodeCount + count > CONVERSATION_TURN_CACHE_MAX_NODES && conversationTurnCache.size > 0)
+      ) {
+        const oldestKey = conversationTurnCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        evictConversationTurnCacheEntry(oldestKey);
+      }
+      conversationTurnCache.set(prevConvId, {
+        fragment,
+        byKey,
+        nodeCount: count,
+        meta,
+        pageMode: page ? page.mode : 'tail',
+        pageStart: page ? page.start : 0,
+        pageEnd: page ? page.end : count,
+      });
+      parkedTurnNodeCount += count;
+    } else if (wrap.childNodes.length) {
+      releaseTurnNodeRefs(wrap.children);
+      wrap.replaceChildren();
+    }
+    activeTurnNodesByKey = new Map();
+    lastRenderedTurnMeta = null;
+  } finally {
+    suppressWorkspaceScrollSave = prevSuppress;
+  }
+}
+
 function renderConversationTurns(draft, opts = {}) {
   const wrap = el('conversation-turns');
   const scroller = el('timeline-scroll');
-  const wasNearBottom = scroller
-    ? (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight <= 56)
-    : false;
-
   const isThreadSwitch = renderedConversationId !== draft.id;
+  const wantsExplicitTail = Boolean(opts.scrollToBottom && active === draft.id && !isViewingHistoricalRun(draft));
+  const prevPageBeforeRender = turnPageByConv.get(draft.id);
+  const wasNearBottom = (!isThreadSwitch && scroller && (!prevPageBeforeRender || prevPageBeforeRender.mode === 'tail'))
+    ? isTimelineNearBottom(scroller)
+    : false;
+  const readingAnchor = (
+    !isThreadSwitch
+    && !opts.suppressReadingAnchor
+    && scroller
+    && !wasNearBottom
+    && !wantsExplicitTail
+    && wrap.childElementCount > 0
+  )
+    ? captureTimelineReadingAnchor(scroller, wrap)
+    : null;
+  const nextMeta = buildTurnRenderMeta(draft);
+
   if (isThreadSwitch) {
-    wrap.replaceChildren();
+    parkCurrentConversationTurns();
     renderedConversationId = draft.id;
     editingMessageId = null;
     inlineEditDrafts.clear();
-    hideChatAnchors();
+
+    const cached = conversationTurnCache.get(draft.id);
+    if (cached) {
+      conversationTurnCache.delete(draft.id);
+      parkedTurnNodeCount = Math.max(0, parkedTurnNodeCount - (cached.nodeCount || 0));
+      const prevSuppress = suppressWorkspaceScrollSave;
+      suppressWorkspaceScrollSave = true;
+      try {
+        wrap.appendChild(cached.fragment);
+      } finally {
+        suppressWorkspaceScrollSave = prevSuppress;
+      }
+      activeTurnNodesByKey = cached.byKey || new Map();
+
+      const totalApprox = nextMeta.hasRunSurface ? getEffectiveMessages(draft).length : nextMeta.messagesLen;
+      const resetCachedToTail = Boolean(wantsExplicitTail && cached.pageMode === 'anchor');
+      const expectedPage = resolveTurnPage(draft, totalApprox, { resetToTail: resetCachedToTail });
+      if (
+        !opts.forceReconcile
+        && !resetCachedToTail
+        && turnRenderMetaMatches(cached.meta, nextMeta)
+        && cached.pageMode === expectedPage.mode
+        && cached.pageStart === expectedPage.start
+        && cached.pageEnd === expectedPage.end
+      ) {
+        lastRenderedTurnMeta = nextMeta;
+        hydratedConversations.add(draft.id);
+        syncTurnPaginationBars(draft, expectedPage, totalApprox);
+        renderChatAnchors(draft);
+        return;
+      }
+    }
+  } else if (
+    !opts.forceReconcile
+    && !editingMessageId
+    && !(wantsExplicitTail && prevPageBeforeRender?.mode === 'anchor')
+    && turnRenderMetaMatches(lastRenderedTurnMeta, nextMeta)
+  ) {
+    const effectiveTotalLen = nextMeta.hasRunSurface ? getEffectiveMessages(draft).length : nextMeta.messagesLen;
+    syncTurnPaginationBars(draft, prevPageBeforeRender, effectiveTotalLen);
+    renderChatAnchors(draft);
+    return;
   }
 
-  const messages = getEffectiveMessages(draft);
+  const allMessages = getEffectiveMessages(draft);
+  const resetToTail = Boolean(wantsExplicitTail && prevPageBeforeRender?.mode === 'anchor');
+  const page = resolveTurnPage(draft, allMessages.length, { resetToTail });
+  const messages = (page.start === 0 && page.end >= allMessages.length)
+    ? allMessages
+    : allMessages.slice(page.start, page.end);
+
   let knownKeys = knownMessageKeysByConv.get(draft.id);
   const wasHydrated = hydratedConversations.has(draft.id);
   if (!knownKeys) {
@@ -6229,25 +7219,30 @@ function renderConversationTurns(draft, opts = {}) {
     knownMessageKeysByConv.set(draft.id, knownKeys);
   }
 
-  // Only animate genuinely brand-new messages on an already-hydrated active thread
   const canAnimateNew = !isThreadSwitch && !opts.skipAnimation && wasHydrated && !prefersReducedMotion();
 
-  const existingByKey = new Map();
-  for (const child of wrap.children) {
-    if (child.dataset?.renderKey) {
-      existingByKey.set(child.dataset.renderKey, child);
+  const existingByKey = activeTurnNodesByKey.size === wrap.childElementCount
+    ? new Map(activeTurnNodesByKey)
+    : new Map();
+  if (existingByKey.size !== wrap.childElementCount) {
+    existingByKey.clear();
+    for (const child of wrap.children) {
+      if (child.dataset?.renderKey) {
+        existingByKey.set(child.dataset.renderKey, child);
+      }
     }
   }
 
-  // Avoid double-animating a user's first message when synthetic `pending-body` promotes to persisted `id:...`
   const pendingNode = existingByKey.get('pending-body');
   const pendingContent = pendingNode?._msgRef?.content ?? null;
 
   const desiredNodes = [];
   const nextKeySet = new Set();
+  const nextNodeByKey = new Map();
   let addedBrandNew = false;
 
-  messages.forEach((msg, idx) => {
+  messages.forEach((msg, sliceIdx) => {
+    const idx = page.start + sliceIdx;
     const key = getMessageRenderKey(msg, idx);
     nextKeySet.add(key);
     const isUser = msg.role === 'user';
@@ -6280,7 +7275,6 @@ function renderConversationTurns(draft, opts = {}) {
 
       if (isEditingThis) {
         if (card.dataset.editing === '1') {
-          // Preserve live textarea, focus, draft text & cursor during background refreshes!
           if (card._resendBtn) card._resendBtn.disabled = isDraftReplying(draft);
         } else {
           renderInlineEditorInto(card);
@@ -6297,17 +7291,19 @@ function renderConversationTurns(draft, opts = {}) {
       updateTurnChrome(card, msg);
     }
 
+    nextNodeByKey.set(key, card);
     desiredNodes.push(card);
   });
 
-  // Remove stale nodes (e.g. rolled-back messages or replaced pending-body)
+  // Remove stale or out-of-page nodes and release object references for GC
   for (const [key, node] of existingByKey.entries()) {
     if (!nextKeySet.has(key)) {
+      node._msgRef = null;
+      node._draftRef = null;
       node.remove();
     }
   }
 
-  // Reconcile order WITHOUT moving already-in-order nodes (preserves browser text selection!)
   let cursor = wrap.firstElementChild;
   for (const node of desiredNodes) {
     if (node !== cursor) {
@@ -6317,16 +7313,44 @@ function renderConversationTurns(draft, opts = {}) {
     }
   }
 
-  // Record current keys as known & mark conversation hydrated once we have rendered it
+  activeTurnNodesByKey = nextNodeByKey;
+  lastRenderedTurnMeta = editingMessageId ? null : nextMeta;
+  syncTurnPaginationBars(draft, page, allMessages.length);
+
   for (const k of nextKeySet) knownKeys.add(k);
   hydratedConversations.add(draft.id);
 
-  // Follow new content ONLY when the user was already near bottom (or explicitly requested)
-  if (scroller && addedBrandNew && (wasNearBottom || opts.scrollToBottom)) {
+  if (scroller && wantsExplicitTail && page.mode === 'tail') {
+    const scheduledConvId = draft.id;
+    const seq = ++workspaceScrollRestoreSeq;
+    suppressWorkspaceScrollSave = true;
+    scroller.scrollTop = scroller.scrollHeight;
+    workspaceScrollTopByConv.set(scheduledConvId, scroller.scrollTop);
+    workspaceScrollStateByConv.set(scheduledConvId, { scrollTop: scroller.scrollTop, atBottom: true, anchorRenderKey: null, anchorOffsetPx: 0 });
     requestAnimationFrame(() => {
-      scroller.scrollTop = scroller.scrollHeight;
-      scheduleChatAnchorActiveSync();
+      if (seq !== workspaceScrollRestoreSeq) return;
+      if (currentView === 'workspace' && active === scheduledConvId) {
+        scroller.scrollTop = scroller.scrollHeight;
+        workspaceScrollTopByConv.set(scheduledConvId, scroller.scrollTop);
+        workspaceScrollStateByConv.set(scheduledConvId, { scrollTop: scroller.scrollTop, atBottom: true, anchorRenderKey: null, anchorOffsetPx: 0 });
+        scheduleChatAnchorActiveSync();
+      }
+      suppressWorkspaceScrollSave = false;
     });
+  } else if (!isThreadSwitch && scroller) {
+    if (readingAnchor) {
+      restoreTimelineReadingAnchor(scroller, readingAnchor);
+    } else if (page.mode === 'tail' && addedBrandNew && wasNearBottom) {
+      const scheduledConvId = draft.id;
+      const scheduledSeq = workspaceScrollRestoreSeq;
+      const scheduledTop = scroller.scrollTop;
+      requestAnimationFrame(() => {
+        if (currentView !== 'workspace' || active !== scheduledConvId || workspaceScrollRestoreSeq !== scheduledSeq) return;
+        if (Math.abs(scroller.scrollTop - scheduledTop) > 4) return;
+        scroller.scrollTop = scroller.scrollHeight;
+        scheduleChatAnchorActiveSync();
+      });
+    }
   }
   renderChatAnchors(draft);
 }
@@ -7050,6 +8074,347 @@ function renderDedicatedApprovalRows(draft, tasks, runId) {
     else cursor = cursor.nextElementSibling;
   }
   flushPendingApprovalFocus();
+}
+
+function getPendingTaskQuestionsForRun(draft, tasks, runId) {
+  if (!draft?.id || !runId) return [];
+  const runDetail = activeRunDetail?.runId === runId ? activeRunDetail : null;
+  const source = Array.isArray(runDetail?.questions)
+    ? runDetail.questions
+    : (Array.isArray(draft.questions) ? draft.questions : []);
+  const byId = new Map();
+  for (const q of source) {
+    if (!q?.id || q.status !== 'pending') continue;
+    if (q.runId && q.runId !== runId) continue;
+    if (q.conversationId && q.conversationId !== draft.id) continue;
+    byId.set(q.id, q);
+  }
+  for (const t of tasks || []) {
+    const pq = t?.pendingQuestion;
+    if (!pq?.id || pq.status !== 'pending') continue;
+    if (pq.runId && pq.runId !== runId) continue;
+    if (pq.conversationId && pq.conversationId !== draft.id) continue;
+    if (!byId.has(pq.id)) byId.set(pq.id, pq);
+  }
+  return [...byId.values()];
+}
+
+function formatQuestionTaskLabel(question, tasks) {
+  const task = (tasks || []).find(t => t.taskId === question.taskId) || null;
+  if (!task) return '协作子任务';
+  const roleOrAgent = task.roleName
+    ? `@${task.roleName}`
+    : (task.agent || task.agentId || '');
+  const rawObj = String(task.objective || task.task || '').replace(/\s+/g, ' ').trim();
+  const cleanObj = rawObj.length > 44 ? `${rawObj.slice(0, 43)}…` : rawObj;
+  const isGenericObj = !cleanObj || /^(?:子任务|execute|review|plan|repair)$/i.test(cleanObj);
+  if (roleOrAgent && !isGenericObj) {
+    return `${roleOrAgent} · ${cleanObj}`;
+  }
+  if (!isGenericObj) {
+    return cleanObj;
+  }
+  const fallbackKey = task.planKey || task.id || '协作子任务';
+  return roleOrAgent ? `${roleOrAgent} · ${fallbackKey}` : fallbackKey;
+}
+
+function formatQuestionAgentMeta(question, tasks) {
+  const task = (tasks || []).find(t => t.taskId === question.taskId) || null;
+  if (!task) return '';
+  const agentName = String(task.agent || task.agentId || '').trim();
+  if (!agentName) return '';
+  if (!task.roleName) return '';
+  return agentName;
+}
+
+function getQueuedAnsweredSlotTasksForRun(draft, tasks, runId, pendingQuestions) {
+  if (!draft?.id || !runId) return [];
+  const pendingTaskIds = new Set((pendingQuestions || []).map(q => q.taskId));
+  const runDetail = activeRunDetail?.runId === runId ? activeRunDetail : null;
+  const allQuestions = Array.isArray(runDetail?.questions)
+    ? runDetail.questions
+    : (Array.isArray(draft.questions) ? draft.questions : []);
+  const queued = [];
+  for (const t of tasks || []) {
+    if (t?.state !== 'WAITING_USER_INPUT') continue;
+    if (pendingTaskIds.has(t.taskId)) continue;
+    const answeredQ = t.answeredWaitingSlotQuestion
+      || [...allQuestions].reverse().find(q => q && q.taskId === t.taskId && q.status === 'answered')
+      || null;
+    if (!answeredQ) continue;
+    if (answeredQ.conversationId && answeredQ.conversationId !== draft.id) continue;
+    queued.push({ task: t, question: answeredQ });
+  }
+  return queued;
+}
+
+async function submitTaskQuestionAnswer(question, draft, card) {
+  if (!question?.id || !draft?.id) return;
+  if (submittingTaskQuestionIds.has(question.id)) return;
+  const input = card?.querySelector('.task-question-input');
+  const submitBtn = card?.querySelector('.task-question-submit');
+  const errEl = card?.querySelector('.exec-question-error');
+  const rawAnswer = String(input?.value ?? taskQuestionDraftsById.get(question.id) ?? '');
+  const trimmed = rawAnswer.trim();
+  if (!trimmed) {
+    const msg = '请输入有效的答复内容后再继续。';
+    taskQuestionErrorsById.set(question.id, msg);
+    if (errEl) {
+      errEl.textContent = msg;
+      errEl.classList.remove('hidden');
+    }
+    input?.focus();
+    return;
+  }
+
+  submittingTaskQuestionIds.add(question.id);
+  taskQuestionErrorsById.delete(question.id);
+  if (errEl) {
+    errEl.textContent = '';
+    errEl.classList.add('hidden');
+  }
+  card?.classList.add('is-submitting');
+  if (input) input.disabled = true;
+  if (submitBtn) {
+    submitBtn.disabled = true;
+    submitBtn.textContent = '提交中…';
+  }
+
+  try {
+    await window.desktop.answerTaskQuestion({
+      questionId: question.id,
+      answer: rawAnswer,
+      conversationId: draft.id,
+      runId: question.runId,
+      taskId: question.taskId,
+    });
+    taskQuestionDraftsById.delete(question.id);
+    taskQuestionErrorsById.delete(question.id);
+    await refreshActiveRun();
+  } catch (err) {
+    const msg = friendlyError(err);
+    taskQuestionErrorsById.set(question.id, msg);
+    if (errEl) {
+      errEl.textContent = msg;
+      errEl.classList.remove('hidden');
+    }
+    const code = err?.code || '';
+    if (['TASK_QUESTION_ALREADY_ANSWERED', 'TASK_QUESTION_EXPIRED', 'TASK_QUESTION_NOT_FOUND'].includes(code)) {
+      void refreshActiveRun();
+    }
+  } finally {
+    submittingTaskQuestionIds.delete(question.id);
+    if (card?.isConnected) {
+      card.classList.remove('is-submitting');
+      if (input) input.disabled = false;
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = '回复并继续';
+      }
+    }
+  }
+}
+
+function createDedicatedQuestionCard(question, draft, tasks) {
+  const card = document.createElement('div');
+  card.className = 'exec-question-card is-pending';
+  card.dataset.questionKey = `q:${question.id}`;
+  card.dataset.questionId = question.id;
+  card.dataset.taskId = question.taskId || '';
+  card.dataset.runId = question.runId || '';
+  card.dataset.conversationId = draft.id || '';
+
+  const head = document.createElement('div');
+  head.className = 'exec-question-head';
+  const headLeft = document.createElement('div');
+  headLeft.className = 'exec-question-head-left';
+  const badge = document.createElement('span');
+  badge.className = 'task-question-badge pending';
+  badge.textContent = '待答复';
+  const taskLabel = document.createElement('span');
+  taskLabel.className = 'exec-question-task';
+  taskLabel.textContent = `任务：${formatQuestionTaskLabel(question, tasks)}`;
+  headLeft.append(badge, taskLabel);
+
+  const agentMetaText = formatQuestionAgentMeta(question, tasks);
+  if (agentMetaText) {
+    const meta = document.createElement('span');
+    meta.className = 'exec-question-meta';
+    meta.textContent = agentMetaText;
+    head.append(headLeft, meta);
+  } else {
+    head.append(headLeft);
+  }
+
+  const body = document.createElement('div');
+  body.className = 'exec-question-body';
+  const promptEl = document.createElement('div');
+  promptEl.className = 'exec-question-prompt';
+  promptEl.textContent = `问题：${question.question}`;
+  body.append(promptEl);
+  if (question.context) {
+    const ctxEl = document.createElement('div');
+    ctxEl.className = 'exec-question-context';
+    ctxEl.textContent = `背景：${question.context}`;
+    body.append(ctxEl);
+  }
+
+  const form = document.createElement('div');
+  form.className = 'exec-question-form';
+  const input = document.createElement('input');
+  input.type = 'text';
+  input.className = 'task-question-input';
+  input.setAttribute('aria-label', `回复任务 ${formatQuestionTaskLabel(question, tasks)} 的问题`);
+  input.placeholder = question.placeholder || '输入回复内容后继续执行当前任务…';
+  input.value = taskQuestionDraftsById.get(question.id) || '';
+
+  const submitBtn = document.createElement('button');
+  submitBtn.type = 'button';
+  submitBtn.className = 'btn-primary small task-question-submit';
+  submitBtn.textContent = submittingTaskQuestionIds.has(question.id) ? '提交中…' : '回复并继续';
+  submitBtn.disabled = submittingTaskQuestionIds.has(question.id);
+  input.disabled = submittingTaskQuestionIds.has(question.id);
+
+  const errEl = document.createElement('div');
+  errEl.className = 'exec-question-error hidden';
+  errEl.setAttribute('role', 'alert');
+  const savedErr = taskQuestionErrorsById.get(question.id);
+  if (savedErr) {
+    errEl.textContent = savedErr;
+    errEl.classList.remove('hidden');
+  }
+
+  input.addEventListener('input', () => {
+    taskQuestionDraftsById.set(question.id, input.value);
+    if (taskQuestionErrorsById.has(question.id)) {
+      taskQuestionErrorsById.delete(question.id);
+      errEl.textContent = '';
+      errEl.classList.add('hidden');
+    }
+  });
+  input.addEventListener('keydown', e => {
+    if (e.key === 'Enter' && !e.isComposing) {
+      e.preventDefault();
+      void submitTaskQuestionAnswer(question, draft, card);
+    }
+  });
+  submitBtn.addEventListener('click', () => {
+    void submitTaskQuestionAnswer(question, draft, card);
+  });
+
+  form.append(input, submitBtn);
+  card.append(head, body, form, errEl);
+  return card;
+}
+
+function createQueuedSlotQuestionCard(question, task, draft, tasks) {
+  const card = document.createElement('div');
+  card.className = 'exec-question-card is-queued-slot';
+  card.dataset.questionKey = `slot:${question.id}`;
+  card.dataset.questionId = question.id;
+  card.dataset.taskId = question.taskId || '';
+  card.dataset.runId = question.runId || '';
+  card.dataset.conversationId = draft.id || '';
+
+  const head = document.createElement('div');
+  head.className = 'exec-question-head';
+  const headLeft = document.createElement('div');
+  headLeft.className = 'exec-question-head-left';
+  const badge = document.createElement('span');
+  badge.className = 'task-question-badge queued';
+  badge.textContent = '已答复 · 等待空位';
+  const taskLabel = document.createElement('span');
+  taskLabel.className = 'exec-question-task';
+  taskLabel.textContent = `任务：${formatQuestionTaskLabel(question, tasks)}`;
+  headLeft.append(badge, taskLabel);
+  const agentMetaText = formatQuestionAgentMeta(question, tasks);
+  if (agentMetaText) {
+    const meta = document.createElement('span');
+    meta.className = 'exec-question-meta';
+    meta.textContent = agentMetaText;
+    head.append(headLeft, meta);
+  } else {
+    head.append(headLeft);
+  }
+
+  const body = document.createElement('div');
+  body.className = 'exec-question-body';
+  const statusLine = document.createElement('div');
+  statusLine.className = 'exec-question-prompt';
+  statusLine.textContent = task?.waitingReason || '已答复，等待并发空位后沿原会话继续';
+  body.append(statusLine);
+  if (question.answer) {
+    const ansLine = document.createElement('div');
+    ansLine.className = 'exec-question-context';
+    ansLine.textContent = `已提交答复：${String(question.answer).slice(0, 180)}`;
+    body.append(ansLine);
+  }
+
+  card.append(head, body);
+  return card;
+}
+
+function renderDedicatedQuestionRows(draft, tasks, runId) {
+  const wrap = el('exec-question-rows');
+  if (!wrap) return;
+  const pending = getPendingTaskQuestionsForRun(draft, tasks, runId);
+  const queuedSlots = getQueuedAnsweredSlotTasksForRun(draft, tasks, runId, pending);
+  const hasRows = pending.length > 0 || queuedSlots.length > 0;
+  wrap.classList.toggle('hidden', !hasRows);
+  if (!hasRows) {
+    if (wrap.childNodes.length) wrap.replaceChildren();
+    return;
+  }
+
+  const existingByKey = new Map();
+  for (const child of wrap.children) {
+    if (child.dataset?.questionKey) existingByKey.set(child.dataset.questionKey, child);
+  }
+
+  const desired = [];
+  for (const q of pending) {
+    const key = `q:${q.id}`;
+    let card = existingByKey.get(key);
+    if (!card || card.dataset.conversationId !== (draft.id || '')) {
+      card = createDedicatedQuestionCard(q, draft, tasks);
+    } else {
+      const taskLabel = card.querySelector('.exec-question-task');
+      const nextLabel = `任务：${formatQuestionTaskLabel(q, tasks)}`;
+      if (taskLabel && taskLabel.textContent !== nextLabel) taskLabel.textContent = nextLabel;
+      const errEl = card.querySelector('.exec-question-error');
+      const savedErr = taskQuestionErrorsById.get(q.id) || '';
+      if (errEl) {
+        if (savedErr) {
+          errEl.textContent = savedErr;
+          errEl.classList.remove('hidden');
+        } else if (!errEl.classList.contains('hidden')) {
+          errEl.textContent = '';
+          errEl.classList.add('hidden');
+        }
+      }
+      const isSubmitting = submittingTaskQuestionIds.has(q.id);
+      card.classList.toggle('is-submitting', isSubmitting);
+      const input = card.querySelector('.task-question-input');
+      const submitBtn = card.querySelector('.task-question-submit');
+      if (input && input.disabled !== isSubmitting) input.disabled = isSubmitting;
+      if (submitBtn) {
+        submitBtn.disabled = isSubmitting;
+        submitBtn.textContent = isSubmitting ? '提交中…' : '回复并继续';
+      }
+    }
+    desired.push(card);
+  }
+
+  for (const { task, question } of queuedSlots) {
+    const key = `slot:${question.id}`;
+    let card = existingByKey.get(key);
+    if (!card || card.dataset.conversationId !== (draft.id || '')) {
+      card = createQueuedSlotQuestionCard(question, task, draft, tasks);
+    }
+    desired.push(card);
+  }
+
+  reconcileContainerChildren(wrap, desired, { preserveFocused: true });
 }
 
 function formatTaskOwnerShort(t) {
@@ -7863,7 +9228,7 @@ function renderDeliverySummaryPanel(draft, runId) {
 
   const activeTests = Array.isArray(runDetail.activeTests) ? runDetail.activeTests : [];
   const pendingTasks = (runDetail.tasks || []).filter(t =>
-    ['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED', 'READY', 'BLOCKED', 'CREATED', 'WAITING_APPROVAL'].includes(t.state),
+    ['RUNNING', 'WAITING_AGENT', 'WAITING_USER_INPUT', 'CANCEL_REQUESTED', 'READY', 'BLOCKED', 'CREATED', 'WAITING_APPROVAL'].includes(t.state),
   );
   const hasUnfinishedWork = activeTests.length > 0 || pendingTasks.length > 0;
   const waitingPieces = [
@@ -8166,6 +9531,10 @@ function renderExecSummaryAndAlerts(draft, tasks, runId) {
       el('exec-approval-rows').classList.add('hidden');
       if (el('exec-approval-rows').childNodes.length) el('exec-approval-rows').replaceChildren();
     }
+    if (el('exec-question-rows')) {
+      el('exec-question-rows').classList.add('hidden');
+      if (el('exec-question-rows').childNodes.length) el('exec-question-rows').replaceChildren();
+    }
     if (el('delivery-summary-panel')) {
       el('delivery-summary-panel').classList.add('hidden');
       if (el('delivery-summary-panel').childNodes.length) el('delivery-summary-panel').replaceChildren();
@@ -8181,6 +9550,9 @@ function renderExecSummaryAndAlerts(draft, tasks, runId) {
 
   // Dedicated approval row(s) directly below the summary bar (keeps summary row clean & branch names fully readable!)
   renderDedicatedApprovalRows(draft, tasks, runId);
+
+  // Compact in-place task question card(s) strictly scoped to the current conversation & run
+  renderDedicatedQuestionRows(draft, tasks, runId);
 
   // Engineering delivery summary & human acceptance actions (separate from Git merge approval)
   renderDeliverySummaryPanel(draft, runId);
@@ -8294,6 +9666,7 @@ function clearMatchingDraftInput(draft, text) {
     setActiveDraftInputText(draft, '');
     draft.followUpMentions = [];
     draft.goalMode = false;
+    draft.orchestrationMode = false;
     draft.acpCommand = null;
     draft.attachedSkills = [];
     composerSteerAnchorByConv.delete(draft.id);
@@ -8508,6 +9881,7 @@ function clearDraftAfterSubmittedVersion(draft, submittedVersion) {
   else draft.body = '';
   draft.followUpMentions = [];
   draft.goalMode = false;
+  draft.orchestrationMode = false;
   draft.acpCommand = null;
   draft.attachedSkills = [];
   composerSteerAnchorByConv.delete(draft.id);
@@ -8625,6 +9999,7 @@ function renderFailedEnqueueBar(draft) {
       draft[mentionKey] = [...existing.values()];
     }
     if (latest.directives?.goalMode) draft.goalMode = true;
+    if (latest.directives?.orchestrationMode) draft.orchestrationMode = true;
     if (latest.directives?.acpCommand && !draft.acpCommand) draft.acpCommand = latest.directives.acpCommand;
     const curText = getActiveDraftInputText(draft);
     const merged = curText.trim()
@@ -9053,15 +10428,27 @@ function renderQueueAndSteerPanels(draft) {
 // ===== Center Processing Feed Rendering =====
 function displayPlan(draft, opts = {}) {
   const scroller = el('timeline-scroll');
+  const isSameRenderedConv = renderedConversationId === draft.id;
+  const pageBeforePlan = turnPageByConv.get(draft.id);
   const wasTimelineNearBottom = Boolean(
-    scroller && (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120),
+    isSameRenderedConv && scroller && (!pageBeforePlan || pageBeforePlan.mode === 'tail') && isTimelineNearBottom(scroller),
   );
+  const feedReadingAnchor = (isSameRenderedConv && scroller && !wasTimelineNearBottom && !opts.scrollToBottom && !pendingScrollRestoreConvId)
+    ? captureTimelineReadingAnchor(scroller, el('conversation-turns'))
+    : null;
   const pinBottomIfNeeded = () => {
-    if (!scroller || pendingScrollRestoreConvId || isViewingHistoricalRun(draft)) return;
-    if (!opts.scrollToBottom && !wasTimelineNearBottom) return;
+    if (!scroller) return;
+    if (feedReadingAnchor) {
+      restoreTimelineReadingAnchor(scroller, feedReadingAnchor);
+      return;
+    }
+    if (pendingScrollRestoreConvId || isViewingHistoricalRun(draft)) return;
+    if (!opts.scrollToBottom && (!wasTimelineNearBottom || turnPageByConv.get(draft.id)?.mode === 'anchor')) return;
+    const scheduledConvId = draft.id;
+    const scheduledSeq = workspaceScrollRestoreSeq;
     const scheduledTop = scroller.scrollTop;
     requestAnimationFrame(() => {
-      if (currentView === 'workspace' && active === draft.id && !pendingScrollRestoreConvId) {
+      if (currentView === 'workspace' && active === scheduledConvId && !pendingScrollRestoreConvId && workspaceScrollRestoreSeq === scheduledSeq) {
         if (!opts.scrollToBottom && Math.abs(scroller.scrollTop - scheduledTop) > 4) return;
         scroller.scrollTop = scroller.scrollHeight;
         scheduleChatAnchorActiveSync();
@@ -9083,12 +10470,17 @@ function displayPlan(draft, opts = {}) {
   if (showFeed) {
     renderConversationTurns(draft, opts);
   } else {
-    if (el('conversation-turns').childNodes.length) {
+    if (renderedConversationId !== draft.id) {
+      parkCurrentConversationTurns();
+    } else if (el('conversation-turns').childNodes.length) {
       el('conversation-turns').replaceChildren();
+      activeTurnNodesByKey = new Map();
+      lastRenderedTurnMeta = null;
     }
     renderedConversationId = draft.id;
     editingMessageId = null;
     inlineEditDrafts.clear();
+    syncTurnPaginationBars(draft, null, 0);
     hideChatAnchors();
   }
   renderLiveConversationTurn(draft);
@@ -9245,6 +10637,10 @@ function renderDuoProgressBar(draft, runDetailForBar) {
     || (pendingDirectApprovalsByConv.get(draft.id) || []).length > 0
     || tasks.some(t => t.state === 'WAITING_APPROVAL')
   );
+  const hasPendingQuestion = Boolean(
+    getPendingTaskQuestionsForRun(draft, tasks, runId).length > 0
+    || tasks.some(t => t.state === 'WAITING_USER_INPUT')
+  );
   const isSettledSimpleRun = (
     tasks.length === 1
     && tasks[0].kind === 'execute'
@@ -9252,6 +10648,7 @@ function renderDuoProgressBar(draft, runDetailForBar) {
     && !viewingHistorical
     && !isDuoRun
     && !hasPendingApproval
+    && !hasPendingQuestion
     && !runDetailForBar?.delivery
     && !executionExpandedByConv.get(draft.id)
     && Boolean(draft.messages?.some(m => m.metadata?.kind === 'task_result' || m.metadata?.taskId === tasks[0].taskId))
@@ -9259,7 +10656,7 @@ function renderDuoProgressBar(draft, runDetailForBar) {
 
   // Direct T3-Code runs & Duo Collaboration mode never show the heavy 6-button #exec-detail-body panel.
   // For Duo, keep #agent-turn visible with .is-duo-minimal so #exec-approval-rows and #delivery-summary-panel remain visible.
-  const showProgressBar = !isSettledSimpleRun && (hasTasks || viewingHistorical || isDuoRun);
+  const showProgressBar = !isSettledSimpleRun && (hasTasks || hasPendingQuestion || viewingHistorical || isDuoRun);
   const agentTurn = el('agent-turn');
   if (agentTurn) {
     agentTurn.classList.toggle('hidden', !showProgressBar);
@@ -9285,6 +10682,8 @@ function renderDuoProgressBar(draft, runDetailForBar) {
     }
   }
 
+  // Orchestration-only nearby error banner (never hijacks normal draft.error / #direct-feedback)
+  syncOrchestrationErrorBanner(draft);
   // Non-task or collapsed-drawer error banner (live coordinator status is unified into #exec-summary-bar)
   const directFb = el('direct-feedback');
   if (directFb) {
@@ -9304,14 +10703,21 @@ function renderDuoProgressBar(draft, runDetailForBar) {
   const steering = getSteeringCapabilityInfo(draft);
   const steerActionLabel = getSteerButtonLabelInfo(steering).label;
 
+  const hasOrchestrationDirective = Boolean(draft.orchestrationMode)
+    || parseOrchestrationDirective(activeInputText, false).isOrchestration;
+
   el('draft').readOnly = false;
-  el('draft').placeholder = isBusy
-    ? `任务运行中：输入消息加入队列（⌘↵），或点击「${steerActionLabel}」…`
-    : '输入消息…（/ 技能，@ 引用文件或 Agent，⌘↵ 发送）';
-  el('assign-label').textContent = isBusy ? '加入队列' : '发送';
-  el('assign').title = isBusy ? '加入当前会话待发送队列 (⌘↵)' : '发送 (⌘↵)';
-  el('assign').disabled = !hasInput && !hasAttachments;
-  el('assign').classList.toggle('is-queue', isBusy);
+  el('draft').placeholder = draft.orchestrationMode
+    ? '请输入 /orchestration 多智能体协作目标（例如拆分模块并行开发并安排独立审查，⌘↵ 启动新协作任务）…'
+    : (isBusy
+        ? `任务运行中：输入消息加入队列（⌘↵），或点击「${steerActionLabel}」…`
+        : '输入消息…（/ 技能，@ 引用文件或 Agent，⌘↵ 发送）');
+  el('assign-label').textContent = hasOrchestrationDirective ? '启动协作' : (isBusy ? '加入队列' : '发送');
+  el('assign').title = hasOrchestrationDirective
+    ? '启动全新 /orchestration 多智能体协作任务 (⌘↵)'
+    : (isBusy ? '加入当前会话待发送队列 (⌘↵)' : '发送 (⌘↵)');
+  el('assign').disabled = !hasInput && !hasAttachments && !draft.orchestrationMode;
+  el('assign').classList.toggle('is-queue', isBusy && !hasOrchestrationDirective);
   el('composer-box')?.classList.toggle('is-busy', isBusy);
 
   const steerBtn = el('btn-steer');
@@ -9323,6 +10729,7 @@ function renderDuoProgressBar(draft, runDetailForBar) {
   }
 
   renderDirectiveChips(draft);
+  renderExecutionModePill(draft);
   renderMentionChips(draft);
   renderQueueAndSteerPanels(draft);
   renderComposerApprovalBar(draft, tasks, runId);
@@ -9344,6 +10751,9 @@ function renderDuoProgressBar(draft, runDetailForBar) {
     closeRunControlsMenu();
     if (!showProgressBar && el('exec-approval-rows')) {
       el('exec-approval-rows').classList.add('hidden');
+    }
+    if (!showProgressBar && el('exec-question-rows')) {
+      el('exec-question-rows').classList.add('hidden');
     }
     lastExpandedDetailSig = '';
     pinBottomIfNeeded();
@@ -9387,7 +10797,9 @@ function syncPipelineHeaderAndControls(tasks, runId, runDetail, draft = null) {
   const isRunCompleted = runStatus === 'COMPLETED' || deliveryStatus === 'accepted';
   const isRunCancelled = runStatus === 'CANCELLED' || runStatus === 'CANCELLING';
   const pendingApprovals = (runDetail?.approvals || draft?.approvals || []).filter(a => a?.decision === 'pending');
+  const pendingQuestions = (runDetail?.questions || draft?.questions || []).filter(q => q?.status === 'pending');
   const hasPendingApproval = pendingApprovals.length > 0 || tasks.some(t => t.state === 'WAITING_APPROVAL');
+  const hasPendingQuestion = pendingQuestions.length > 0 || tasks.some(t => t.state === 'WAITING_USER_INPUT');
   const workflowRunning = !isRunCompleted && !isRunCancelled && Boolean(
     startingWorkflowRunIds.has(runId)
     || runDetail?.workflowRunning
@@ -9402,7 +10814,7 @@ function syncPipelineHeaderAndControls(tasks, runId, runDetail, draft = null) {
   const failedCount = tasks.filter(t => ['FAILED', 'INTERRUPTED'].includes(t.state)).length;
   const cancelledCount = tasks.filter(t => t.state === 'CANCELLED').length;
   const completedExec = tasks.filter(t => t.state === 'SUCCEEDED' && ['execute', 'repair'].includes(t.kind)).length;
-  const activeAny = workflowRunning || tasks.some(t => ['RUNNING', 'CANCEL_REQUESTED', 'WAITING_AGENT', 'READY', 'BLOCKED'].includes(t.state));
+  const activeAny = workflowRunning || tasks.some(t => ['RUNNING', 'CANCEL_REQUESTED', 'WAITING_AGENT', 'WAITING_USER_INPUT', 'READY', 'BLOCKED'].includes(t.state));
   const workspaces = Array.isArray(runDetail?.workspaces) ? runDetail.workspaces : null;
   const hasMergedBranch = Boolean(workspaces && workspaces.some(w => w.status === 'MERGED'));
   const hasMergeableBranch = workspaces
@@ -9420,7 +10832,7 @@ function syncPipelineHeaderAndControls(tasks, runId, runDetail, draft = null) {
   if (orb) {
     orb.className = 'pipeline-orb';
     if (runningCount > 0 || workflowRunning) orb.classList.add('running');
-    else if (hasPendingApproval) orb.classList.add('waiting');
+    else if (hasPendingApproval || hasPendingQuestion) orb.classList.add('waiting');
     else if (isRunCompleted || allTasksDone) orb.classList.add('done');
     else if (failedCount > 0) orb.classList.add('failed');
     else if (isPartialCancelled || isRunCancelled) orb.classList.add(doneCount > 0 ? 'waiting' : 'muted');
@@ -9431,6 +10843,8 @@ function syncPipelineHeaderAndControls(tasks, runId, runDetail, draft = null) {
       titleEl.textContent = `执行中 · 已完成 ${doneCount}/${tasks.length}`;
     } else if (workflowRunning) {
       titleEl.textContent = `监督调度中 · ${doneCount}/${tasks.length}`;
+    } else if (hasPendingQuestion) {
+      titleEl.textContent = `等待用户答复 · ${doneCount}/${tasks.length}`;
     } else if (hasPendingApproval) {
       titleEl.textContent = `等待人工审批 · ${doneCount}/${tasks.length}`;
     } else if (isRunCompleted || allTasksDone) {
@@ -9760,6 +11174,7 @@ function renderExpandedExecutionDetails(draft) {
     pipelineUiRev,
     eventCursor,
     tasks.map(t => [t.taskId, t.state, t.acceptanceState, t.version, t.retryCount || 0, (t.result || '').length]),
+    (runDetail?.questions || draft?.questions || []).map(q => [q.id, q.status, (q.answer || '').length]),
   ]);
   if (detailSig === lastExpandedDetailSig && el('agents-roster').childNodes.length + el('plan').childNodes.length > 0) {
     return;
@@ -9809,6 +11224,7 @@ function renderExpandedExecutionDetails(draft) {
   if (!filtered.some(t => t.taskId === selectedTaskId)) {
     const preferred =
       filtered.find(t => ['RUNNING', 'WAITING_AGENT'].includes(t.state))
+      || filtered.find(t => t.state === 'WAITING_USER_INPUT')
       || filtered.find(t => t.state === 'READY')
       || filtered.find(t => t.state === 'WAITING_APPROVAL')
       || filtered.find(t => ['FAILED', 'INTERRUPTED'].includes(t.state))
@@ -9879,7 +11295,7 @@ function renderExpandedExecutionDetails(draft) {
                 ? 'blocked'
                 : ['FAILED', 'INTERRUPTED'].includes(item.state)
                   ? 'failed'
-                  : item.state === 'WAITING_APPROVAL'
+                  : (item.state === 'WAITING_APPROVAL' || item.state === 'WAITING_USER_INPUT')
                     ? 'waiting'
                     : 'ready';
           nodeDot.className = `pipeline-node ${nodeKind}`;
@@ -10016,7 +11432,7 @@ function renderExpandedExecutionDetails(draft) {
   el('plan').replaceChildren(...filtered.map(item => {
     const li = document.createElement('li');
     const dotInfo = taskDotInfo(item.state);
-    const toneClass = dotInfo.active ? 'running' : item.state === 'WAITING_APPROVAL' ? 'waiting' : ['FAILED', 'INTERRUPTED'].includes(item.state) ? 'failed' : '';
+    const toneClass = dotInfo.active ? 'running' : (item.state === 'WAITING_APPROVAL' || item.state === 'WAITING_USER_INPUT') ? 'waiting' : ['FAILED', 'INTERRUPTED'].includes(item.state) ? 'failed' : '';
     li.className = `task-card ${toneClass}`;
 
     const header = document.createElement('div');
@@ -10341,6 +11757,223 @@ async function submitComposerPrimaryAction() {
     stagedPath: att.stagedPath,
     textExcerpt: att.textExcerpt || null,
   }));
+  const parsedOrch = parseOrchestrationDirective(rawTrimmed, Boolean(draft.orchestrationMode));
+  if (parsedOrch.isOrchestration) {
+    if (parsedOrch.emptyGoal) {
+      draft.orchestrationError = ORCHESTRATION_EMPTY_GOAL_HINT;
+      persistDrafts();
+      displayDrafts({ skipAnimation: true });
+      el('draft')?.focus();
+      return;
+    }
+    const orchTeamIds = team().map(a => a.id);
+    if (orchTeamIds.length === 0) {
+      draft.orchestrationError = ORCHESTRATION_NO_EXECUTORS_HINT;
+      persistDrafts();
+      displayDrafts({ skipAnimation: true });
+      return;
+    }
+
+    const orchGoalText = parsedOrch.goalText;
+    const orchMentions = [...(isFollowUpField ? (draft.followUpMentions || []) : (draft.mentions || []))];
+    const orchFileRefs = [...new Set(
+      orchMentions
+        .filter(m => m.kind === 'file')
+        .map(m => m.path || m.id)
+        .filter(Boolean)
+    )];
+    const prevOrchSkills = (draft.attachedSkills || [])
+      .filter(s => s?.id && s.id !== 'orchestration')
+      .map(s => ({ ...s }));
+    const orchSkillIds = prevOrchSkills.map(s => s.id);
+    const prevOrchAttachmentsWithUrls = [...getDraftAttachments(draft)];
+    const orchRuntimeMode = getEffectiveRuntimeMode(draft);
+    const orchInteractionMode = getEffectiveInteractionMode(draft);
+    const orchAutopilotMode = getEffectiveAutopilotMode(draft);
+    const orchExecutionMode = (orchInteractionMode === 'plan' || isDuoModeValue(executionMode))
+      ? 'step'
+      : (executionMode === 'auto' ? 'auto' : 'step');
+
+    const hist = sentHistoryByConv.get(convId) || [];
+    const histEntry = rawTrimmed || `/orchestration ${orchGoalText}`;
+    if (histEntry && hist[hist.length - 1] !== histEntry) {
+      hist.push(histEntry);
+      if (hist.length > 30) hist.shift();
+      sentHistoryByConv.set(convId, hist);
+    }
+    draftHistoryIndexByConv.delete(convId);
+
+    const needsFreshConversation = Boolean(
+      runId || draft.messages?.length || draft.plan?.length || draft.queue?.items?.length || busy,
+    );
+
+    // Clear composer inputs on the source draft without disturbing the old session's run/messages/queue
+    if (isFollowUpField) {
+      draft.followUpText = '';
+      draft.followUpMentions = [];
+    } else {
+      draft.body = '';
+      draft.mentions = [];
+    }
+    draft.orchestrationMode = false;
+    draft.goalMode = false;
+    draft.acpCommand = null;
+    draft.attachedSkills = [];
+    clearDraftAttachments(draft.id, { keepPreviewUrls: true });
+    delete draft.orchestrationError;
+    bumpDraftVersion(draft.id);
+
+    let targetDraft = draft;
+    if (needsFreshConversation) {
+      targetDraft = {
+        id: crypto.randomUUID(),
+        body: '',
+        mentions: [],
+        messages: [],
+        projectRoot: draft.projectRoot || projectInfo?.rootPath || null,
+        created: new Date().toISOString(),
+        orderTs: Date.now(),
+        ...(draft.runtimeMode !== undefined ? { runtimeMode: draft.runtimeMode } : {}),
+        ...(draft.interactionMode !== undefined ? { interactionMode: draft.interactionMode } : {}),
+        ...(typeof draft.autopilotMode === 'boolean' ? { autopilotMode: draft.autopilotMode } : {}),
+      };
+      drafts.unshift(targetDraft);
+      openDraft(targetDraft);
+    }
+
+    targetDraft.body = orchGoalText;
+    if (!targetDraft.created) targetDraft.created = new Date().toISOString();
+    if (!Number.isFinite(targetDraft.orderTs) || !targetDraft.messages?.length) targetDraft.orderTs = Date.now();
+    if (active === targetDraft.id) {
+      el('draft').value = '';
+      autoResizeTextarea();
+    }
+
+    const orchExtraDirectives = {
+      goalMode: false,
+      orchestrationMode: true,
+      acpCommand: null,
+      skillIds: orchSkillIds,
+      attachments: draftAttachments,
+      fileReferences: orchFileRefs,
+      runtimeMode: orchRuntimeMode,
+      interactionMode: orchInteractionMode,
+      autopilotMode: orchAutopilotMode,
+    };
+
+    await ensureComposerModelPersisted();
+
+    hydratedConversations.add(targetDraft.id);
+    replyingConversations.add(targetDraft.id);
+    replyingStartedAt.set(targetDraft.id, Date.now());
+    targetDraft.isReplying = true;
+    if (inspectedRunOverride?.conversationId === targetDraft.id) {
+      inspectedRunOverride = null;
+    }
+    delete targetDraft.orchestrationError;
+    const optOrchId = `opt-${crypto.randomUUID()}`;
+    if (!Array.isArray(targetDraft.messages)) targetDraft.messages = [];
+    targetDraft.messages.push({
+      id: optOrchId,
+      role: 'user',
+      content: orchGoalText,
+      mentions: orchMentions,
+      metadata: {
+        optimistic: true,
+        kind: 'direct_user',
+        orchestrationMode: true,
+        goalMode: false,
+        skills: orchSkillIds,
+        ...(draftAttachments.length ? { attachments: draftAttachments } : {}),
+        ...(orchFileRefs.length ? { fileReferences: orchFileRefs } : {}),
+      },
+      created: new Date().toISOString(),
+    });
+    displayTeam();
+    displayDrafts({ scrollToBottom: true });
+    let allocFailed = false;
+    try {
+      const res = await window.desktop.allocate(
+        orchGoalText,
+        orchTeamIds,
+        crypto.randomUUID(),
+        targetDraft.id,
+        orchMentions,
+        orchExecutionMode,
+        orchExtraDirectives,
+      );
+      for (const att of prevOrchAttachmentsWithUrls) revokeAttachmentObjectUrl(att);
+      if (res?.cancelled) {
+        targetDraft.plan = res.tasks || [];
+        if (res.runId) targetDraft.runId = res.runId;
+        if (Array.isArray(res.messages)) {
+          targetDraft.messages = res.messages;
+          seedKnownMessageKeys(targetDraft);
+        }
+      } else {
+        const plan = Array.isArray(res) ? res : (res?.tasks || []);
+        targetDraft.plan = plan;
+        targetDraft.runId = res?.runId || plan[0]?.runId || null;
+        if (res?.messages) {
+          targetDraft.messages = res.messages;
+          seedKnownMessageKeys(targetDraft);
+        }
+      }
+    } catch (error) {
+      allocFailed = true;
+      if (Array.isArray(targetDraft.messages)) {
+        targetDraft.messages = targetDraft.messages.filter(m => m.id !== optOrchId && !m.metadata?.optimistic);
+      }
+      // Restore retryable goal content, /orchestration mode, mentions, skills, and attachments
+      targetDraft.body = orchGoalText;
+      targetDraft.orchestrationMode = true;
+      targetDraft.mentions = orchMentions.map(m => ({ ...m }));
+      targetDraft.attachedSkills = prevOrchSkills.map(s => ({ ...s }));
+      if (prevOrchAttachmentsWithUrls.length) {
+        composerAttachmentsByConv.set(targetDraft.id, prevOrchAttachmentsWithUrls);
+      }
+      bumpDraftVersion(targetDraft.id);
+      if (active === targetDraft.id) {
+        el('draft').value = orchGoalText;
+        autoResizeTextarea();
+        renderAttachmentStrip(targetDraft);
+      }
+      const msg = String(error?.message || '').replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '');
+      if (
+        msg.includes('MENTION_AGENT_UNAVAILABLE') ||
+        msg.includes('禁止静默替换') ||
+        msg.includes('/orchestration') ||
+        msg.includes('Plan 仅规划模式') ||
+        msg.includes('协作计划校验失败')
+      ) {
+        targetDraft.orchestrationError = msg;
+      } else if (/SUPERVISOR_(MODEL|KEY)_REQUIRED/.test(msg)) {
+        targetDraft.orchestrationError = '请先在「设置 → 模型与提供方」中配置模型 ID 与 API Key。';
+      } else {
+        targetDraft.orchestrationError = `协作规划失败：${msg}`;
+      }
+    } finally {
+      clearConversationReplyingState(targetDraft.id, targetDraft);
+      if (!targetDraft.runId) {
+        await refreshQueueState(targetDraft.id);
+      }
+      persistDrafts();
+      displayTeam();
+      if (active === targetDraft.id) {
+        displayDrafts({
+          skipAnimation: allocFailed,
+          scrollToBottom: !allocFailed && Boolean(targetDraft.messages?.length),
+        });
+        await refreshActiveRun();
+      } else {
+        scheduleSidebarRender();
+      }
+    }
+    return;
+  }
+
+  delete draft.orchestrationError;
+
   if (!rawTrimmed && draftAttachments.length === 0) return;
   const currentText = rawTrimmed || '请查看附加的文件和上下文。';
   const activeMentions = [...(isFollowUpField ? (draft.followUpMentions || []) : (draft.mentions || []))];
@@ -10531,7 +12164,11 @@ async function submitComposerPrimaryAction() {
     }
   }
 
+  const prePersistDraftVersion = getDraftVersion(convId);
   await ensureComposerModelPersisted();
+  if (active !== convId || getDraftVersion(convId) !== prePersistDraftVersion) {
+    return;
+  }
 
   if (runId && !['CANCELLED', 'CANCELLING'].includes(draft.runStatus)) {
     if (inspectedRunOverride?.conversationId === draft.id) {
@@ -10544,6 +12181,7 @@ async function submitComposerPrimaryAction() {
     draft.followUpText = '';
     draft.followUpMentions = [];
     draft.goalMode = false;
+    draft.orchestrationMode = false;
     draft.acpCommand = null;
     draft.attachedSkills = [];
     clearDraftAttachments(draft.id);
@@ -10588,6 +12226,7 @@ async function submitComposerPrimaryAction() {
         draft.plan = res.run.tasks;
         draft.messages = res.run.messages;
         draft.approvals = res.run.approvals || [];
+        draft.questions = res.run.questions || [];
         draft.runStatus = res.run.status || null;
         if (res.run.queue) draft.queue = res.run.queue;
         if (Array.isArray(res.run.steers)) draft.steers = mergeSteersById(draft.steers, res.run.steers);
@@ -10606,8 +12245,12 @@ async function submitComposerPrimaryAction() {
       clearConversationReplyingState(draft.id, draft);
       persistDrafts();
       displayTeam();
-      displayDrafts({ scrollToBottom: active === draft.id });
-      await refreshActiveRun();
+      if (active === draft.id) {
+        displayDrafts({ scrollToBottom: true });
+        await refreshActiveRun();
+      } else {
+        scheduleSidebarRender();
+      }
     }
     return;
   }
@@ -10624,6 +12267,7 @@ async function submitComposerPrimaryAction() {
   draft.followUpText = '';
   draft.followUpMentions = [];
   draft.goalMode = false;
+  draft.orchestrationMode = false;
   draft.acpCommand = null;
   draft.attachedSkills = [];
   clearDraftAttachments(draft.id);
@@ -10658,7 +12302,11 @@ async function submitComposerPrimaryAction() {
     created: new Date().toISOString(),
   });
   displayTeam();
-  displayDrafts({ scrollToBottom: true });
+  if (active === draft.id) {
+    displayDrafts({ scrollToBottom: true });
+  } else {
+    scheduleSidebarRender();
+  }
   try {
     const res = await window.desktop.allocate(
       promptText,
@@ -10707,8 +12355,12 @@ async function submitComposerPrimaryAction() {
     }
     persistDrafts();
     displayTeam();
-    displayDrafts({ scrollToBottom: active === draft.id });
-    await refreshActiveRun();
+    if (active === draft.id) {
+      displayDrafts({ scrollToBottom: true });
+      await refreshActiveRun();
+    } else {
+      scheduleSidebarRender();
+    }
   }
 }
 
@@ -10747,6 +12399,7 @@ function toPersistableDraftSnapshot(d) {
   if (d.runId !== undefined) snap.runId = d.runId;
   if (d.runStatus !== undefined) snap.runStatus = d.runStatus;
   if (d.goalMode) snap.goalMode = true;
+  if (d.orchestrationMode) snap.orchestrationMode = true;
   if (d.acpCommand !== undefined) snap.acpCommand = d.acpCommand;
   if (Array.isArray(d.attachedSkills) && d.attachedSkills.length) snap.attachedSkills = d.attachedSkills;
   if (d.runtimeMode !== undefined) snap.runtimeMode = d.runtimeMode;
@@ -10811,12 +12464,25 @@ function syncComposerInputControls(draft) {
   const activeInputText = isFollowUpMode ? (draft.followUpText || '') : (draft.body || '');
   const hasInput = Boolean(activeInputText.trim());
   const hasAttachments = getDraftAttachments(draft).length > 0;
+  const hasOrchestrationDirective = isOrchestrationActiveForDraft(draft);
   const assignBtn = el('assign');
-  if (assignBtn) assignBtn.disabled = !hasInput && !hasAttachments;
+  const assignLabel = el('assign-label');
+  if (assignLabel) {
+    assignLabel.textContent = hasOrchestrationDirective ? '启动协作' : (isBusy ? '加入队列' : '发送');
+  }
+  if (assignBtn) {
+    assignBtn.title = hasOrchestrationDirective
+      ? '启动全新 /orchestration 多智能体协作任务 (⌘↵)'
+      : (isBusy ? '加入当前会话待发送队列 (⌘↵)' : '发送 (⌘↵)');
+    assignBtn.disabled = !hasInput && !hasAttachments && !draft.orchestrationMode;
+    assignBtn.classList.toggle('is-queue', isBusy && !hasOrchestrationDirective);
+  }
   const steerBtn = el('btn-steer');
   if (steerBtn) steerBtn.disabled = !isBusy || !hasInput;
   const directFb = el('direct-feedback');
   if (directFb && !draft.error) directFb.className = 'feedback-bar hidden';
+  syncOrchestrationErrorBanner(draft);
+  renderExecutionModePill(draft);
   renderMentionChips(draft);
 
   if (!isFollowUpMode && !draft.manualTitle && !draft.messages?.length) {
@@ -11153,6 +12819,7 @@ async function refreshAfterDeleteFailure(targetDraft, savedNavScrollTop) {
       targetDraft.runId = updatedFromDetail.runId;
       targetDraft.plan = updatedFromDetail.tasks || [];
       targetDraft.approvals = updatedFromDetail.approvals || [];
+      targetDraft.questions = updatedFromDetail.questions || [];
       targetDraft.runStatus = updatedFromDetail.status || null;
       if (Array.isArray(updatedFromDetail.messages)) {
         targetDraft.messages = updatedFromDetail.messages;
@@ -11180,6 +12847,7 @@ async function refreshAfterDeleteFailure(targetDraft, savedNavScrollTop) {
         if (rec.runStatus) targetDraft.runStatus = rec.runStatus;
         if (Array.isArray(rec.plan)) targetDraft.plan = rec.plan;
         if (Array.isArray(rec.approvals)) targetDraft.approvals = rec.approvals;
+        if (Array.isArray(rec.questions)) targetDraft.questions = rec.questions;
         if (Array.isArray(rec.messages)) targetDraft.messages = rec.messages;
       }
     }
@@ -11258,6 +12926,9 @@ async function deleteConversationFromSidebar(draft, anchorBtn = null) {
         persistExpandedThreads();
 
         workspaceScrollTopByConv.delete(draft.id);
+        workspaceScrollStateByConv.delete(draft.id);
+        invalidateConversationTurnCache(draft.id);
+        queueRefreshSeqByConv.delete(draft.id);
         knownMessageKeysByConv.delete(draft.id);
         hydratedConversations.delete(draft.id);
         executionExpandedByConv.delete(draft.id);
@@ -12238,7 +13909,9 @@ function buildSubtaskButton(draft, task, taskNodesMap) {
   const actorLabel = task.roleName || task.agent || task.agentId || '';
   const stateNote = task.state === 'WAITING_APPROVAL'
     ? '等待审批'
-    : (['FAILED', 'INTERRUPTED'].includes(task.state) ? STATE_LABELS[task.state] : '');
+    : task.state === 'WAITING_USER_INPUT'
+      ? '等待答复'
+      : (['FAILED', 'INTERRUPTED'].includes(task.state) ? STATE_LABELS[task.state] : '');
   const secondaryText = stateNote
     ? (actorLabel ? `${actorLabel} · ${stateNote}` : stateNote)
     : actorLabel;
@@ -12255,7 +13928,9 @@ function buildSubtaskButton(draft, task, taskNodesMap) {
     delete sMeta.dataset.elapsedStart;
     const label = task.state === 'WAITING_APPROVAL'
       ? '待审批'
-      : (STATE_LABELS[task.state] || task.state);
+      : task.state === 'WAITING_USER_INPUT'
+        ? '待答复'
+        : (STATE_LABELS[task.state] || task.state);
     setNodeTextIfChanged(sMeta, label);
   }
   return btn;
@@ -12729,6 +14404,7 @@ function renderSidebarThreads() {
     nav.scrollTop = prevScrollTop;
     setTimeout(() => { suppressSidebarScrollClose = false; }, 50);
   }
+  lastSidebarRenderedDraftIds = drafts.map(d => d.id);
 }
 
 function scheduleSidebarRender() {
@@ -12740,12 +14416,43 @@ function scheduleSidebarRender() {
   });
 }
 
+function tryFastSwitchSidebarActive(prevActiveId, nextActiveId, prevDraft, nextDraft, { hasTargetTask = false } = {}) {
+  if (!nextActiveId || prevActiveId === nextActiveId || !nextDraft) return false;
+  if (prevActiveId && !prevDraft) return false;
+  if (editingThreadId || hasTargetTask) return false;
+  if ((el('search-threads')?.value || '').trim()) return false;
+  if (drafts.length !== lastSidebarRenderedDraftIds.length) return false;
+  for (let i = 0; i < drafts.length; i++) {
+    if (drafts[i].id !== lastSidebarRenderedDraftIds[i]) return false;
+  }
+  const nextEntry = sidebarThreadNodes.get(nextActiveId);
+  if (!nextEntry || !nextEntry.isConnected) return false;
+  const prevEntry = prevActiveId ? sidebarThreadNodes.get(prevActiveId) : null;
+  if (prevActiveId && (!prevEntry || !prevEntry.isConnected)) return false;
+  const isBlankFn = window.SuperAgentSidebar?.isBlankUnsentDraft;
+  if (typeof isBlankFn === 'function') {
+    if ((prevDraft && isBlankFn(prevDraft)) || isBlankFn(nextDraft)) return false;
+  }
+  if ((prevActiveId && expandedThreads.has(prevActiveId)) || expandedThreads.has(nextActiveId)) {
+    return false;
+  }
+  if (prevEntry) {
+    prevEntry._row.classList.remove('active');
+    prevEntry._itemBtn.setAttribute('aria-current', 'false');
+  }
+  nextEntry._row.classList.add('active');
+  nextEntry._itemBtn.setAttribute('aria-current', 'true');
+  return true;
+}
+
 function displayDrafts(opts = {}) {
   const current = currentDraft();
   if (!current) return;
-  displayPlan(current, opts);
   el('title').textContent = draftDisplayTitle(current);
-  renderSidebarThreads();
+  if (!opts.skipSidebarRender) {
+    renderSidebarThreads();
+  }
+  displayPlan(current, opts);
   if (currentView === 'canvas' && conversationCanvas) {
     conversationCanvas.refresh({ preserveViewport: true });
   }
@@ -12755,6 +14462,13 @@ el('search-threads').oninput = () => displayDrafts({ skipAnimation: true });
 
 function openDraft(draft, opts = {}) {
   flushPersistDrafts();
+  let suppressCaretFocusOnSwitch = false;
+  if (pendingModelConfigReturn && draft.id !== pendingModelConfigReturn.convId) {
+    pendingModelConfigReturn = null;
+    suppressCaretFocusOnSwitch = true;
+  }
+  const prevActiveId = active;
+  const prevDraftObj = prevActiveId ? drafts.find(d => d.id === prevActiveId) : null;
   const targetRunId = opts?.targetRunId || null;
   const targetTaskId = opts?.targetTaskId || null;
   const expandExecPanel = Boolean(opts?.expandExecPanel);
@@ -12764,17 +14478,38 @@ function openDraft(draft, opts = {}) {
     showSaveStatus('');
   }
   active = draft.id;
+  // Immediate selection & title feedback before any heavy timeline work
+  el('title').textContent = draftDisplayTitle(draft);
+  const sidebarSwitchedFast = tryFastSwitchSidebarActive(prevActiveId, draft.id, prevDraftObj, draft, {
+    hasTargetTask: Boolean(targetTaskId),
+  });
+  if (!sidebarSwitchedFast) {
+    const prevEntry = prevActiveId && prevActiveId !== draft.id ? sidebarThreadNodes.get(prevActiveId) : null;
+    const nextEntry = sidebarThreadNodes.get(draft.id);
+    if (prevEntry) {
+      prevEntry._row.classList.remove('active');
+      prevEntry._itemBtn.setAttribute('aria-current', 'false');
+    }
+    if (nextEntry) {
+      nextEntry._row.classList.add('active');
+      nextEntry._itemBtn.setAttribute('aria-current', 'true');
+    }
+  }
   pendingScrollRestoreConvId = draft.id;
   inspectedRunOverride = targetRunId
     ? { conversationId: draft.id, runId: targetRunId, tasks: null, status: null, goal: null }
     : null;
   const hasRun = usesFollowUpInput(draft);
   const nextInputVal = hasRun ? (draft.followUpText || '') : (draft.body || '');
-  el('draft').value = nextInputVal;
+  const draftTa = el('draft');
+  if (draftTa.value !== nextInputVal) {
+    draftTa.value = nextInputVal;
+  }
   autoResizeTextarea();
   syncSteerAnchorOnDraftInput(draft, nextInputVal);
   const savedCaret = composerCaretByConv.get(draft.id);
-  if (savedCaret?.hadFocus) {
+  const managedByModelConfigReturn = Boolean(pendingModelConfigReturn && pendingModelConfigReturn.convId === draft.id);
+  if (!suppressCaretFocusOnSwitch && !managedByModelConfigReturn && savedCaret?.hadFocus) {
     const caretDraftVersion = getDraftVersion(draft.id);
     const caretTa = el('draft');
     const preRafStart = caretTa ? caretTa.selectionStart : null;
@@ -12788,10 +14523,34 @@ function openDraft(draft, opts = {}) {
       try {
         ta.focus({ preventScroll: true });
         if (Number.isInteger(savedCaret.selectionStart) && Number.isInteger(savedCaret.selectionEnd)) {
-          ta.setSelectionRange(savedCaret.selectionStart, savedCaret.selectionEnd);
+          const maxLen = ta.value.length;
+          ta.setSelectionRange(
+            Math.max(0, Math.min(maxLen, savedCaret.selectionStart)),
+            Math.max(0, Math.min(maxLen, savedCaret.selectionEnd)),
+            savedCaret.selectionDirection || 'none',
+          );
         }
       } catch {}
     });
+  } else if (
+    !managedByModelConfigReturn
+    && draftTa
+    && savedCaret
+    && Number.isInteger(savedCaret.selectionStart)
+    && Number.isInteger(savedCaret.selectionEnd)
+  ) {
+    const prevActiveEl = document.activeElement;
+    const maxLen = draftTa.value.length;
+    try {
+      draftTa.setSelectionRange(
+        Math.max(0, Math.min(maxLen, savedCaret.selectionStart)),
+        Math.max(0, Math.min(maxLen, savedCaret.selectionEnd)),
+        savedCaret.selectionDirection || 'none',
+      );
+      if (prevActiveEl && prevActiveEl !== draftTa && document.activeElement === draftTa && typeof prevActiveEl.focus === 'function') {
+        prevActiveEl.focus({ preventScroll: true });
+      }
+    } catch {}
   }
   activeRunDetail = null;
   selectedTaskId = targetTaskId;
@@ -12808,6 +14567,8 @@ function openDraft(draft, opts = {}) {
   lastExpandedDetailSig = '';
   lastDeliveryPanelSig = '';
   closeAllComposerPopovers();
+  closeSlashPopover();
+  closeMentionPopover();
   syncComposerModeControls(draft);
   renderAttachmentStrip(draft);
   eventStream = [];
@@ -12815,15 +14576,26 @@ function openDraft(draft, opts = {}) {
   seenEventIds.clear();
   liveStreamByTask.clear();
   // Seed existing messages as known so switching to history never replays entrance animation
-  seedKnownMessageKeys(draft);
+  const existingKnown = knownMessageKeysByConv.get(draft.id);
+  const alreadySeeded = Boolean(
+    hydratedConversations.has(draft.id)
+    && existingKnown
+    && Array.isArray(draft.messages)
+    && existingKnown.size >= draft.messages.length,
+  );
+  if (!alreadySeeded) {
+    seedKnownMessageKeys(draft);
+  }
   persistDrafts();
-  displayDrafts({ skipAnimation: true });
+  displayDrafts({ skipAnimation: true, skipSidebarRender: sidebarSwitchedFast });
   renderEventLog();
   renderInspectorRunDetails(null);
   renderApprovals(null);
   restoreWorkspaceScroll(draft.id);
   if (expandExecPanel && targetTaskId) {
+    const targetConvId = draft.id;
     requestAnimationFrame(() => {
+      if (active !== targetConvId || currentView !== 'workspace') return;
       const detailEl = el('agent-detail');
       if (detailEl && !detailEl.closest('.hidden')) {
         detailEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
@@ -12831,7 +14603,6 @@ function openDraft(draft, opts = {}) {
     });
   }
   const runPromise = refreshActiveRun();
-  void refreshQueueState(draft.id);
   void syncWorkspaceToDraft(draft);
   notifyPluginViewSubscribers({ type: 'host.context_changed', context: getCurrentPluginHostContext() });
   return runPromise;
@@ -12879,6 +14650,7 @@ el('draft').oninput = () => {
     delete draft.runId;
   }
   delete draft.error;
+  delete draft.orchestrationError;
   bumpDraftVersion(draft.id);
   autoResizeTextarea();
 
@@ -13283,9 +15055,7 @@ function renderLiveConversationTurn(draft) {
   const state = liveTurnByConv.get(draft.id);
   const effective = state || ensureLiveTurnState(draft.id);
   const scroller = el('timeline-scroll');
-  const wasNearBottom = Boolean(
-    scroller && (scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 120),
-  );
+  const wasNearBottom = Boolean(scroller && isTimelineNearBottom(scroller));
 
   ensureLiveTurnDomSkeleton(box);
   if (box._lastConvId !== draft.id) {
@@ -13451,6 +15221,7 @@ function applyHistoryRecords(records = []) {
     if (record.interactionMode !== undefined) draft.interactionMode = record.interactionMode;
     if (record.autopilotMode !== undefined) draft.autopilotMode = record.autopilotMode;
     if (Array.isArray(record.approvals)) draft.approvals = record.approvals;
+    if (Array.isArray(record.questions)) draft.questions = record.questions;
     if (Array.isArray(record.messages)) draft.messages = record.messages;
     if (Array.isArray(record.plan)) draft.plan = record.plan;
     if (typeof record.isReplying === 'boolean') {
@@ -13485,15 +15256,44 @@ function applyHistoryRecords(records = []) {
   }
 }
 
+function computeQueueStateSig(draft) {
+  if (!draft) return '';
+  const qItems = Array.isArray(draft.queue?.items) ? draft.queue.items : [];
+  const steers = Array.isArray(draft.steers) ? draft.steers : [];
+  const ex = draft.execution || null;
+  return JSON.stringify([
+    Boolean(draft.queue?.paused),
+    qItems.map(i => `${i.id}:${i.status || ''}:${i.content || ''}`),
+    steers.map(s => `${s.id}:${s.deliveryStatus || ''}:${s.deliveryDetail || ''}`),
+    ex ? [
+      Boolean(ex.busy),
+      Boolean(ex.workflowRunning),
+      ex.activeRunId || null,
+      ex.activeTurnId || null,
+      ex.phase || null,
+      ex.targetAgentId || null,
+    ] : null,
+  ]);
+}
+
 async function refreshQueueState(conversationId) {
   if (!conversationId || typeof window.desktop.getQueueState !== 'function') return;
+  const seq = (queueRefreshSeqByConv.get(conversationId) || 0) + 1;
+  queueRefreshSeqByConv.set(conversationId, seq);
   try {
     const res = await window.desktop.getQueueState(conversationId);
+    if (queueRefreshSeqByConv.get(conversationId) !== seq) return;
     const targetDraft = drafts.find(d => d.id === conversationId);
     if (!targetDraft || !res) return;
+    const prevSig = computeQueueStateSig(targetDraft);
     if (res.queue) targetDraft.queue = res.queue;
     if (Array.isArray(res.steers)) targetDraft.steers = mergeSteersById(targetDraft.steers, res.steers);
     if (res.execution) targetDraft.execution = res.execution;
+    const nextSig = computeQueueStateSig(targetDraft);
+    if (pendingScrollRestoreConvId === conversationId && !getDisplayedRunId(targetDraft)) {
+      pendingScrollRestoreConvId = null;
+    }
+    if (nextSig === prevSig) return;
     if (active === conversationId) {
       displayDrafts({ skipAnimation: true });
     } else {
@@ -13527,6 +15327,7 @@ async function refreshActiveRun() {
     if (!viewingHistorical) {
       draft.plan = detail.tasks;
       draft.approvals = detail.approvals || [];
+      draft.questions = detail.questions || [];
       draft.runStatus = detail.status || null;
       draft.runId = detail.runId;
       if (detail.workflowSession !== undefined) draft.workflowSession = detail.workflowSession;
@@ -13555,7 +15356,9 @@ async function refreshActiveRun() {
     // Background refreshes skip animation for existing messages and only animate brand-new ones
     displayDrafts({ skipAnimation: wasEmptyHistory || viewingHistorical });
     if (pendingScrollRestoreConvId === draft.id) {
-      restoreWorkspaceScroll(draft.id);
+      if (wasEmptyHistory && draft.messages.length) {
+        restoreWorkspaceScroll(draft.id);
+      }
       pendingScrollRestoreConvId = null;
     }
     renderApprovals(detail);
@@ -13564,7 +15367,9 @@ async function refreshActiveRun() {
     flushPendingApprovalFocus();
     flushPendingDeliveryFocus();
     if (selectedTaskId && isExecExpanded(draft)) {
+      const targetConvId = draft.id;
       requestAnimationFrame(() => {
+        if (active !== targetConvId || currentView !== 'workspace') return;
         const detailEl = el('agent-detail');
         if (detailEl && !detailEl.closest('.hidden')) {
           detailEl.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
@@ -13631,6 +15436,7 @@ async function flushPendingRunSyncs() {
         targetDraft.runId = detail.runId;
         targetDraft.plan = detail.tasks || [];
         targetDraft.approvals = detail.approvals || [];
+        targetDraft.questions = detail.questions || [];
         targetDraft.runStatus = detail.status || null;
         if (detail.workflowSession !== undefined) targetDraft.workflowSession = detail.workflowSession;
         if (detail.delivery !== undefined) targetDraft.delivery = detail.delivery;
@@ -13654,21 +15460,29 @@ async function flushPendingRunSyncs() {
       }
     }
 
-    if (activeUpdatedDetail && activeDraft) {
-      activeRunDetail = activeUpdatedDetail;
-      const replay = await window.desktop.replayEvents(activeUpdatedDetail.runId, eventCursor, 200).catch(() => null);
-      if (replay?.events) {
-        for (const evt of replay.events) ingestEvent(evt);
-        if (replay.cursor > eventCursor) eventCursor = replay.cursor;
+    if (activeUpdatedDetail && activeDraft && active === activeDraft.id && getDisplayedRunId(activeDraft) === activeUpdatedDetail.runId) {
+      const capturedConvId = activeDraft.id;
+      const capturedRunId = activeUpdatedDetail.runId;
+      const replay = await window.desktop.replayEvents(capturedRunId, eventCursor, 200).catch(() => null);
+      // Guard against conversation/run switch while replayEvents IPC was in flight
+      if (active === capturedConvId && getDisplayedRunId(activeDraft) === capturedRunId) {
+        activeRunDetail = activeUpdatedDetail;
+        if (replay?.events) {
+          for (const evt of replay.events) ingestEvent(evt);
+          if (replay.cursor > eventCursor) eventCursor = replay.cursor;
+        }
+        displayPlan(activeDraft, { skipAnimation: false });
+        el('title').textContent = draftDisplayTitle(activeDraft);
+        renderApprovals(activeUpdatedDetail);
+        renderInspectorRunDetails(activeUpdatedDetail);
+        renderEventLog();
       }
-      displayPlan(activeDraft, { skipAnimation: false });
-      el('title').textContent = draftDisplayTitle(activeDraft);
-      renderApprovals(activeUpdatedDetail);
-      renderInspectorRunDetails(activeUpdatedDetail);
-      renderEventLog();
-    } else if (Array.isArray(historyRecords) && activeDraft) {
-      displayPlan(activeDraft, { skipAnimation: false });
-      el('title').textContent = draftDisplayTitle(activeDraft);
+    } else if (Array.isArray(historyRecords)) {
+      const liveActive = currentDraft();
+      if (liveActive) {
+        displayPlan(liveActive, { skipAnimation: false });
+        el('title').textContent = draftDisplayTitle(liveActive);
+      }
     }
 
     renderSidebarThreads();
@@ -13695,6 +15509,9 @@ window.desktop.onRuntimeEvent(evt => {
     || evt.type === 'task.updated'
     || evt.type === 'approval.requested'
     || evt.type === 'approval.resolved'
+    || evt.type === 'task.question_requested'
+    || evt.type === 'task.question_answered'
+    || evt.type === 'task.question_resolved'
     || evt.type === 'delivery.updated'
     || evt.type === 'workflow.updated'
     || evt.type === 'handoff.updated'
@@ -13960,6 +15777,9 @@ window.desktop.onRuntimeEvent(evt => {
     'task.created',
     'approval.requested',
     'approval.resolved',
+    'task.question_requested',
+    'task.question_answered',
+    'task.question_resolved',
     'delivery.updated',
     'workflow.updated',
     'handoff.updated',
@@ -14065,10 +15885,11 @@ function renderLinkedModelsForGroup(group, activeModel) {
   if (!group || !group.models?.length) {
     const opt = document.createElement('option');
     opt.value = '__settings__';
-    opt.textContent = '未配置模型…';
+    opt.textContent = composerCatalogHasModels ? '当前来源暂无模型…' : '未配置模型…';
     modelSel.replaceChildren(opt);
     if (modelPill) modelPill.classList.remove('hidden');
     syncComposerModelPicker();
+    syncComposerModelTrigger();
     return;
   }
 
@@ -14090,6 +15911,11 @@ function renderLinkedModelsForGroup(group, activeModel) {
 
 function renderComposerModelSelect(catalog) {
   lastCatalog = catalog;
+  composerCatalogState = 'ready';
+  composerCatalogHasModels = hasAnyAvailableModelInCatalog(catalog);
+  if (isModelCatalogEmptyConfigured()) {
+    closeComposerPopover('composer-model-popover', 'composer-model-pill');
+  }
   const sourceSel = el('composer-source-select');
   if (!sourceSel) return;
   const groups = catalog?.groups || [];
@@ -14210,11 +16036,28 @@ async function ensureComposerModelPersisted() {
 async function refreshComposerModels({ refresh = false } = {}) {
   if (typeof window.desktop.modelCatalog !== 'function') return;
   const seq = ++composerCatalogSeq;
+  if (!composerCatalogHasModels) {
+    composerCatalogState = 'loading';
+    syncComposerModelTrigger();
+  }
   try {
     const catalog = await window.desktop.modelCatalog({ refresh });
     if (seq !== composerCatalogSeq) return;
+    if (!catalog || typeof catalog !== 'object' || !Array.isArray(catalog.groups)) {
+      if (!composerCatalogHasModels) {
+        composerCatalogState = 'error';
+        syncComposerModelTrigger();
+      }
+      return;
+    }
     renderComposerModelSelect(catalog);
-  } catch {}
+  } catch {
+    if (seq !== composerCatalogSeq) return;
+    if (!composerCatalogHasModels) {
+      composerCatalogState = 'error';
+      syncComposerModelTrigger();
+    }
+  }
 }
 
 el('composer-source-select').onchange = async () => {
@@ -14684,6 +16527,7 @@ async function triggerCompactConversation(customNote = '') {
   try {
     const res = await window.desktop.compactConversation(draft.id, { keepRecent: 2, customNote });
     draft.messages = res.messages || [];
+    invalidateConversationTurnCache(draft.id);
     seedKnownMessageKeys(draft);
     persistDrafts();
     displayDrafts({ skipAnimation: true });
@@ -14700,6 +16544,24 @@ chatContext = window.createChatContextTools({
   el,
   getCurrentView: () => currentView,
   onRequestCompact: () => void triggerCompactConversation(),
+  findMatchKeys: query => {
+    const draft = currentDraft();
+    if (!draft) return [];
+    const msgs = getEffectiveMessages(draft);
+    const keys = [];
+    for (let i = 0; i < msgs.length; i++) {
+      const m = msgs[i];
+      if (String(m?.content || '').toLowerCase().includes(query)) {
+        keys.push(getMessageRenderKey(m, i));
+      }
+    }
+    return keys;
+  },
+  revealMatchKey: key => {
+    const draft = currentDraft();
+    if (!draft) return null;
+    return mountTurnPageForKey(draft, key).card;
+  },
 });
 
 document.addEventListener('orca:send-to-terminal', async e => {

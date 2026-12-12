@@ -11,16 +11,20 @@
     el,
     getCurrentView,
     onRequestCompact,
+    findMatchKeys,
+    revealMatchKey,
   }) {
     let matches = [];
+    let matchKeySet = null;
     let currentIdx = -1;
+    let highlightedNodes = new Set();
 
     function clearMatchClasses() {
-      const container = el('conversation-turns');
-      if (!container) return;
-      for (const node of container.querySelectorAll('.turn-item.is-find-match, .turn-item.is-find-current')) {
+      if (!highlightedNodes.size) return;
+      for (const node of highlightedNodes) {
         node.classList.remove('is-find-match', 'is-find-current');
       }
+      highlightedNodes.clear();
     }
 
     function syncFindCount() {
@@ -33,6 +37,17 @@
       }
     }
 
+    function syncMountedMatchClasses(container) {
+      if (!matchKeySet || !container) return;
+      clearMatchClasses();
+      for (const child of container.children) {
+        if (child.dataset?.renderKey && matchKeySet.has(child.dataset.renderKey)) {
+          child.classList.add('is-find-match');
+          highlightedNodes.add(child);
+        }
+      }
+    }
+
     function focusMatch(idx) {
       if (!matches.length) {
         currentIdx = -1;
@@ -40,17 +55,26 @@
         return;
       }
       const wrapped = ((idx % matches.length) + matches.length) % matches.length;
-      for (const node of matches) node.classList.remove('is-find-current');
+      for (const node of highlightedNodes) node.classList.remove('is-find-current');
       currentIdx = wrapped;
-      const target = matches[currentIdx];
-      target.classList.add('is-find-current');
-      target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      const entry = matches[currentIdx];
+      let target = entry;
+      if (typeof entry === 'string') {
+        target = revealMatchKey?.(entry) || null;
+        syncMountedMatchClasses(el('conversation-turns'));
+      }
+      if (target && target.classList) {
+        target.classList.add('is-find-match', 'is-find-current');
+        highlightedNodes.add(target);
+        target.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      }
       syncFindCount();
     }
 
     function runFind() {
       clearMatchClasses();
       matches = [];
+      matchKeySet = null;
       currentIdx = -1;
       const input = el('thread-find-input');
       const query = String(input?.value || '').trim().toLowerCase();
@@ -63,12 +87,20 @@
         syncFindCount();
         return [];
       }
-      const cards = Array.from(container.querySelectorAll('.turn-item'));
-      for (const card of cards) {
-        const text = String(card.textContent || '').toLowerCase();
-        if (text.includes(query)) {
-          card.classList.add('is-find-match');
-          matches.push(card);
+      if (typeof findMatchKeys === 'function') {
+        const keys = findMatchKeys(query);
+        matches = Array.isArray(keys) ? keys : [];
+        matchKeySet = new Set(matches);
+        syncMountedMatchClasses(container);
+      } else {
+        const cards = Array.from(container.querySelectorAll('.turn-item'));
+        for (const card of cards) {
+          const text = String(card.textContent || '').toLowerCase();
+          if (text.includes(query)) {
+            card.classList.add('is-find-match');
+            highlightedNodes.add(card);
+            matches.push(card);
+          }
         }
       }
       if (matches.length) {
@@ -105,6 +137,7 @@
       if (clear && input) input.value = '';
       clearMatchClasses();
       matches = [];
+      matchKeySet = null;
       currentIdx = -1;
       syncFindCount();
       bar?.classList.add('hidden');

@@ -25,6 +25,9 @@ export function createNotificationCoordinator({
   const badgeTriggerEvents = new Set([
     'approval.requested',
     'approval.resolved',
+    'task.question_requested',
+    'task.question_answered',
+    'task.question_resolved',
     'direct.approval_requested',
     'direct.approval_resolved',
     'delivery.updated',
@@ -175,6 +178,22 @@ export function createNotificationCoordinator({
         };
       }
       return null;
+    }
+
+    if (evt.type === 'task.question_requested') {
+      const q = evt.payload || {};
+      return {
+        kind: 'task.question',
+        dedupeKey: `task-q:${q.questionId || evt.taskId || evt.runId}`,
+        title: '协作任务等待你的答复',
+        body: String(q.question || goalText || '执行任务提出了一个需要你确认的问题').slice(0, 180),
+        navigate: {
+          kind: 'task',
+          conversationId: convId || q.conversationId || null,
+          runId: evt.runId || q.runId || null,
+          taskId: evt.taskId || q.taskId || null,
+        },
+      };
     }
 
     if (evt.type === 'task.updated' && ['FAILED', 'INTERRUPTED'].includes(evt.payload?.state)) {

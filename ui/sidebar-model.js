@@ -8,6 +8,7 @@
   const RUNNING_TASK_STATES = new Set(['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED']);
   const PRIORITY_BUCKETS = Object.freeze({
     WAITING_APPROVAL: 0,
+    WAITING_USER_INPUT: 0,
     FAILED: 1,
     INTERRUPTED: 1,
     RUNNING: 2,
@@ -277,9 +278,12 @@
   function deriveThreadState(draft, { replyingIds = new Set() } = {}) {
     const plan = Array.isArray(draft?.plan) ? draft.plan : [];
     const approvals = Array.isArray(draft?.approvals) ? draft.approvals : [];
+    const questions = Array.isArray(draft?.questions) ? draft.questions : [];
     const pendingApprovals = approvals.filter(a => a?.decision === 'pending');
+    const pendingQuestions = questions.filter(q => q?.status === 'pending');
     const runningTasks = plan.filter(t => RUNNING_TASK_STATES.has(t?.state));
     const waitingApprovalTasks = plan.filter(t => t?.state === 'WAITING_APPROVAL');
+    const waitingUserInputTasks = plan.filter(t => t?.state === 'WAITING_USER_INPUT');
     const failedTasks = plan.filter(t => t?.state === 'FAILED' || t?.state === 'INTERRUPTED');
     const queuedCount = Array.isArray(draft?.queue?.items) ? draft.queue.items.length : 0;
     const isReplying = Boolean(
@@ -303,6 +307,46 @@
     }
 
     // Priority 1: Needs Attention ("需要处理") — even if agents are still running
+    const pendingQuestionTasks = waitingUserInputTasks.filter(
+      t => Boolean(t?.pendingQuestion) || pendingQuestions.some(q => q.taskId === t.taskId),
+    );
+    const queuedSlotTasks = waitingUserInputTasks.filter(t => !pendingQuestionTasks.includes(t));
+    if (pendingQuestions.length > 0 || pendingQuestionTasks.length > 0) {
+      const firstQ = pendingQuestions[0] || pendingQuestionTasks[0]?.pendingQuestion || null;
+      const qCount = Math.max(pendingQuestions.length, pendingQuestionTasks.length);
+      const qPreview = firstQ?.question
+        ? String(firstQ.question).replace(/\s+/g, ' ').trim().slice(0, 36)
+        : '';
+      const qSub = qCount > 1
+        ? `${qCount} 项协作任务等待你的答复`
+        : (qPreview ? `任务提问：${qPreview}` : '协作任务等待你的答复');
+      return {
+        group: 'attention',
+        title,
+        subtitle: withQueueSuffix(qSub, queuedCount),
+        dot: 'waiting',
+        badge: '待答复',
+        badgeTone: 'warn',
+        hasTasks: plan.length > 0,
+        runningCount: runningTasks.length,
+        pendingApprovalCount: qCount,
+      };
+    }
+
+    if (queuedSlotTasks.length > 0 && runningTasks.length === 0 && pendingApprovals.length === 0 && waitingApprovalTasks.length === 0) {
+      return {
+        group: 'active',
+        title,
+        subtitle: withQueueSuffix('已答复，等待并发空位继续', queuedCount),
+        dot: 'running pulse',
+        badge: '等待空位',
+        badgeTone: 'info',
+        hasTasks: plan.length > 0,
+        runningCount: queuedSlotTasks.length,
+        pendingApprovalCount: 0,
+      };
+    }
+
     if (pendingApprovals.length > 0 || waitingApprovalTasks.length > 0) {
       return {
         group: 'attention',
@@ -816,16 +860,24 @@
     const workHandoffs = Array.isArray(runDetail?.workHandoffs) ? runDetail.workHandoffs : (Array.isArray(draft?.workHandoffs) ? draft.workHandoffs : []);
     const activeTests = Array.isArray(runDetail?.activeTests) ? runDetail.activeTests : [];
     const approvals = Array.isArray(runDetail?.approvals) ? runDetail.approvals : (Array.isArray(draft?.approvals) ? draft.approvals : []);
+    const questions = Array.isArray(runDetail?.questions) ? runDetail.questions : (Array.isArray(draft?.questions) ? draft.questions : []);
     const pendingApprovals = approvals.filter(a => a?.decision === 'pending');
+    const pendingQuestions = questions.filter(q => q?.status === 'pending');
     const pendingApprovalTasks = tasks.filter(t => t?.state === 'WAITING_APPROVAL');
+    const waitingQuestionTasks = tasks.filter(t => t?.state === 'WAITING_USER_INPUT');
     const approvalCnt = Math.max(pendingApprovals.length, pendingApprovalTasks.length);
+    const pendingQuestionTasks = waitingQuestionTasks.filter(
+      t => Boolean(t?.pendingQuestion) || pendingQuestions.some(q => q.taskId === t.taskId),
+    );
+    const queuedSlotTasks = waitingQuestionTasks.filter(t => !pendingQuestionTasks.includes(t));
+    const questionCnt = Math.max(pendingQuestions.length, pendingQuestionTasks.length);
     const runningTasks = tasks.filter(t => RUNNING_TASK_STATES.has(t?.state));
     const failedTasks = tasks.filter(t => t?.state === 'FAILED' || t?.state === 'INTERRUPTED');
     const readyTasks = tasks.filter(t => t?.state === 'READY' || t?.state === 'BLOCKED');
     const doneTasks = tasks.filter(t => t?.state === 'SUCCEEDED');
     const cancelledTasks = tasks.filter(t => t?.state === 'CANCELLED');
     const activeNonTerminalTasks = tasks.filter(t => (
-      ['READY', 'BLOCKED', 'RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED', 'WAITING_APPROVAL'].includes(t?.state)
+      ['READY', 'BLOCKED', 'RUNNING', 'WAITING_AGENT', 'WAITING_USER_INPUT', 'CANCEL_REQUESTED', 'WAITING_APPROVAL'].includes(t?.state)
     ));
     const runStatus = runDetail?.status || draft?.runStatus || null;
     const targetRunId = runDetail?.runId || draft?.runId || null;
@@ -869,6 +921,57 @@
       if (delivery?.id) {
         cta = { kind: 'acceptance', deliveryId: delivery.id, label: '去验收确认' };
       }
+    }
+
+    // If waiting for user answer on an orchestration task: summarize clearly without hiding parallel progress
+    if (!wf && questionCnt > 0 && approvalCnt === 0) {
+      const firstQTask = pendingQuestionTasks[0]
+        || tasks.find(t => t.taskId === pendingQuestions[0]?.taskId)
+        || null;
+      const actor = firstQTask?.roleName
+        ? `@${firstQTask.roleName}`
+        : (firstQTask?.agent || firstQTask?.planKey || '执行任务');
+      const parallelNote = runningTasks.length > 0 ? ` · ${runningTasks.length} 项并行执行中` : '';
+      const countNote = totalTasks > 1 ? ` · ${doneTasks.length}/${totalTasks} 已完成` : '';
+      const headline = questionCnt > 1
+        ? `存在 ${questionCnt} 项任务等待你的答复${parallelNote}${countNote}`
+        : `${actor} 等待你的答复${parallelNote}${countNote}`;
+      return {
+        owner: '待你答复',
+        ownerKey: `user:question:${pendingQuestions[0]?.id || firstQTask?.taskId || 'pending'}`,
+        roundNo,
+        headline,
+        dotCls: 'roster-dot waiting',
+        pillText: questionCnt > 1 ? `待答复 (${questionCnt})` : '待答复',
+        pillTone: 'warn',
+        stopLabel: '停止',
+        stopTitle: '停止当前协作运行',
+        canStop: true,
+        cta: null,
+        totalTasks,
+      };
+    }
+
+    if (!wf && queuedSlotTasks.length > 0 && approvalCnt === 0 && runningTasks.length === 0) {
+      const firstSlotTask = queuedSlotTasks[0];
+      const actor = firstSlotTask?.roleName
+        ? `@${firstSlotTask.roleName}`
+        : (firstSlotTask?.agent || firstSlotTask?.planKey || '执行任务');
+      const countNote = totalTasks > 1 ? ` · ${doneTasks.length}/${totalTasks} 已完成` : '';
+      return {
+        owner: '等待并发空位',
+        ownerKey: `user:slot:${firstSlotTask?.taskId || 'queued'}`,
+        roundNo,
+        headline: `${actor} 已收到答复，等待并发空位继续${countNote}`,
+        dotCls: 'roster-dot running pulse',
+        pillText: '等待空位',
+        pillTone: 'info',
+        stopLabel: '停止',
+        stopTitle: '停止当前协作运行',
+        canStop: true,
+        cta: null,
+        totalTasks,
+      };
     }
 
     // If waiting approval / human confirmation / failure / paused / completed: summarize clearly

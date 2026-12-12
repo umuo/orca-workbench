@@ -204,8 +204,8 @@
           <!-- Empty State (centered greeting; composer sits right below it) -->
           <div id="hero" class="hero-empty">
             <div class="hero-emblem" aria-hidden="true"></div>
-            <h1>在 <span id="hero-project" class="hero-project">工作空间</span> 中开始构建</h1>
-            <p>和主 Agent 聊思路、答疑查进度；需要落地时，用 <code>/goal</code> 或 <code>@角色</code> 调动执行 Agent 并行完成。</p>
+            <h1>在 <span id="hero-project" class="hero-project">工作空间</span> 中开始任务</h1>
+            <p>描述任务，或用 <code>/goal</code> 启动自主执行</p>
             <div class="hero-project-actions" aria-label="项目工作区操作">
               <button id="hero-action-local" type="button" class="hero-project-btn">
                 <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2 5a1.5 1.5 0 0 1 1.5-1.5h2.7l1.5 1.6h4.8A1.5 1.5 0 0 1 14 6.6v4.9A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5z"/></svg>
@@ -275,6 +275,9 @@
 
               <!-- Dedicated Approval Action Row(s) directly under Summary Bar -->
               <div id="exec-approval-rows" class="exec-approval-rows hidden" aria-label="待审批操作"></div>
+
+              <!-- Compact In-Place Task Question Card(s) for /orchestration ACP sub-tasks -->
+              <div id="exec-question-rows" class="exec-question-rows hidden" aria-label="任务待答复问题"></div>
 
               <!-- Engineering Delivery Summary & Human Acceptance Panel (separate from Git Merge Approval) -->
               <div id="delivery-summary-panel" class="delivery-summary-panel hidden" aria-label="工程交付摘要与验收"></div>
@@ -548,7 +551,6 @@
                 <button type="button" id="composer-duo-chip" class="meta-pill composer-duo-chip hidden" aria-expanded="false" aria-controls="duo-config-popover" title="点击修改双 Agent 协作角色、预设与验收标准">
                   <span id="composer-duo-chip-label">双 Agent · 未配置</span>
                 </button>
-                <span id="saved" class="saved-hint" role="status" aria-live="polite"></span>
               </div>
               <div class="composer-actions">
                 <button type="button" id="composer-context-pill" class="composer-context-pill hidden" title="当前对话上下文估算，点击执行 /compact 压缩历史"></button>
@@ -583,6 +585,7 @@
               <span>@角色 委派并行协作</span>
             </button>
           </div>
+          <span id="saved" class="saved-hint" role="status" aria-live="polite"></span>
         </div>
       </div>
     </section>

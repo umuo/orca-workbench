@@ -614,6 +614,7 @@ code {
   border-top: 1px solid var(--border);
 }
 .composer-dock-inner {
+  position: relative;
   width: min(100%, 840px);
   margin: 0 auto;
 }
@@ -693,8 +694,9 @@ code {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: nowrap;
-  gap: 6px;
+  flex-wrap: wrap;
+  row-gap: 6px;
+  column-gap: 8px;
   margin-top: 6px;
   padding-top: 7px;
   border-top: 1px solid var(--border);
@@ -703,19 +705,21 @@ code {
 .composer-meta-pills {
   display: flex;
   align-items: center;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
   flex: 0 1 auto;
   min-width: 0;
+  max-width: 100%;
   overflow: visible;
-  gap: 5px;
+  gap: 4px;
 }
 .composer-actions {
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   min-width: 0;
-  flex-wrap: nowrap;
+  max-width: 100%;
+  flex-wrap: wrap;
   gap: 6px;
   margin-left: auto;
 }
@@ -747,25 +751,35 @@ code {
 .pill-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; background: var(--border-strong); }
 .pill-dot.ready { background: #16a34a; }
 .saved-hint {
+  position: absolute;
+  left: 14px;
+  right: 14px;
+  top: calc(100% + 1px);
+  margin: 0;
+  padding: 0;
   font-size: 11px;
+  line-height: 14px;
   color: var(--text-muted);
-  margin-left: 2px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  flex: 0 1 140px;
-  min-width: 0;
-  max-width: 140px;
   opacity: 0;
-  transition: opacity 180ms ease;
+  visibility: hidden;
+  transition: opacity 160ms ease, visibility 160ms ease;
   pointer-events: none;
+  z-index: 4;
 }
-.saved-hint:empty { display: none; }
-.saved-hint.visible { opacity: 1; }
+.saved-hint.visible:not(:empty) {
+  opacity: 1;
+  visibility: visible;
+}
 .saved-hint.error {
   color: var(--danger-fg);
   font-weight: 550;
-  opacity: 1;
+}
+.workspace-pane:has(#hero:not(.hidden)) .saved-hint {
+  top: calc(100% + 6px);
+  text-align: center;
 }
 
 /* Composer Floating Settings Popover (Zero vertical jump on composer) */
@@ -1898,7 +1912,7 @@ tr.diff-row.is-delete .diff-sign { color: var(--diff-del-fg); }
 :root[data-density="compact"] .timeline-scroll { padding: 14px 18px 12px; }
 :root[data-density="compact"] .task-card { padding: 9px 12px; }
 :root[data-density="compact"] .task-list { gap: 6px; }
-:root[data-density="compact"] .composer-dock { padding: 8px 18px 12px; }
+:root[data-density="compact"] .composer-dock { padding: 8px 18px 16px; }
 :root[data-density="compact"] .setting-row { padding: 10px 14px; }
 
 /* ===== CODEX DESKTOP–STYLE SETTINGS PANEL ===== */
@@ -3473,6 +3487,196 @@ tr.diff-row.is-delete .diff-sign { color: var(--diff-del-fg); }
 }
 .exec-approval-row.just-focused {
   box-shadow: 0 0 0 2px var(--focus-ring);
+}
+
+/* ===== Compact In-Place Orchestration Task Question Card(s) ===== */
+.exec-question-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.exec-question-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--warn-bd);
+  background: var(--bg-card);
+  box-shadow: var(--shadow-sm);
+  transition: border-color 160ms ease, background-color 160ms ease;
+}
+.exec-question-card.is-submitting {
+  opacity: 0.85;
+}
+.exec-question-card.is-queued-slot {
+  border-color: var(--info-bd);
+}
+.exec-question-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+.exec-question-head-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+}
+.task-question-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+  border: 1px solid var(--warn-bd);
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  flex-shrink: 0;
+}
+.task-question-badge.answered {
+  border-color: var(--success-bd);
+  background: var(--success-bg);
+  color: var(--success-fg);
+}
+.task-question-badge.queued {
+  border-color: var(--info-bd);
+  background: var(--info-bg);
+  color: var(--info-fg);
+}
+.task-question-badge.cancelled,
+.task-question-badge.interrupted,
+.task-question-badge.expired {
+  border-color: var(--danger-bd);
+  background: var(--danger-bg);
+  color: var(--danger-fg);
+}
+.exec-question-task {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  min-width: 0;
+}
+.exec-question-meta {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.exec-question-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+}
+.exec-question-prompt {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.exec-question-context {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.exec-question-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+@media (max-width: 720px) {
+  .exec-question-head {
+    align-items: flex-start;
+  }
+  .exec-question-form {
+    flex-wrap: wrap;
+  }
+  .task-question-input {
+    flex: 1 1 200px;
+  }
+  .task-question-submit {
+    margin-left: auto;
+  }
+}
+.task-question-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 32px;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-app);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 13px;
+  outline: none;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+.task-question-input::placeholder {
+  color: var(--text-muted);
+}
+.task-question-input:focus {
+  border-color: var(--focus-ring);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--focus-ring) 22%, transparent);
+}
+.task-question-input:disabled {
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+}
+.task-question-submit {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.exec-question-error {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--danger-fg);
+  background: var(--danger-bg);
+  border: 1px solid var(--danger-bd);
+  border-radius: var(--radius-sm);
+  padding: 5px 8px;
+}
+.detail-questions-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 8px;
+}
+.detail-question-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  font-size: 12px;
+  color: var(--text-primary);
+}
+.detail-question-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.detail-question-answer {
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.detail-question-reason {
+  color: var(--danger-fg);
+  font-size: 11.5px;
 }
 .plugin-view-host {
   display: flex;
@@ -5256,10 +5460,11 @@ body:not([data-view="workspace"]) .topbar { border-bottom-color: var(--border); 
   margin-top: 4px;
   padding-top: 0;
   border-top: 0;
-  gap: 6px;
+  row-gap: 6px;
+  column-gap: 8px;
 }
-.composer-meta-pills { gap: 2px; }
-.composer-actions { gap: 4px; }
+.composer-meta-pills { gap: 4px; }
+.composer-actions { gap: 5px; }
 .meta-pill {
   height: 30px;
   padding: 0 9px;
@@ -5351,7 +5556,6 @@ body:not([data-view="workspace"]) .topbar { border-bottom-color: var(--border); 
 }
 .send-btn.is-queue { width: auto; padding: 0 12px 0 14px; gap: 6px; font-size: 12.5px; }
 .composer-steer-btn { height: 30px; border-radius: 99px; padding: 0 12px; }
-.saved-hint { margin-left: 6px; }
 
 /* Starter suggestions only on the empty state, shown under the composer */
 .starter-chips { display: none; margin-top: 14px; gap: 8px; }
@@ -5943,9 +6147,17 @@ body[data-view="settings"] .inspector { display: none !important; }
 .composer-context-pill {
   flex-shrink: 0;
 }
+.composer-perm-chip {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.composer-perm-chip #composer-perm-label,
+.composer-mode-btn #composer-mode-label {
+  white-space: nowrap;
+}
 .meta-pill.model-trigger-pill {
   flex: 0 1 auto;
-  min-width: 68px;
+  min-width: 72px;
   max-width: 210px;
   overflow: hidden;
   gap: 5px;
@@ -5988,40 +6200,74 @@ body[data-view="settings"] .inspector { display: none !important; }
 }
 @container (max-width: 660px) {
   .composer-meta-pills .meta-pill:not(.icon-pill) {
+    height: 28px;
     padding: 0 7px;
     font-size: 12px;
     gap: 4px;
   }
+  .composer-meta-pills .meta-pill.icon-pill {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+  }
   .meta-pill.model-trigger-pill {
-    padding: 0 7px;
+    height: 28px;
+    padding: 0 8px;
     font-size: 12px;
-    max-width: 165px;
+    max-width: 175px;
   }
   .model-knob-chip {
     display: none;
   }
   .composer-steer-btn {
+    height: 28px;
     padding: 0 9px;
     font-size: 11.5px;
   }
   .send-btn.is-queue {
+    height: 28px;
     padding: 0 9px 0 10px;
     gap: 4px;
     font-size: 12px;
   }
   .composer-duo-chip {
-    max-width: 110px;
+    flex: 0 1 150px;
+    min-width: 88px;
+    max-width: 150px;
   }
 }
-@container (max-width: 490px) {
-  .composer-mode-btn #composer-mode-label {
-    display: none;
+@container (max-width: 480px) {
+  .meta-pill.model-trigger-pill {
+    max-width: 200px;
   }
-  .composer-perm-chip #composer-perm-label {
-    max-width: 50px;
-    overflow: hidden;
-    text-overflow: ellipsis;
+  .composer.is-busy .meta-pill.model-trigger-pill {
+    max-width: 124px;
   }
+  .composer-duo-chip {
+    flex: 0 1 118px;
+    min-width: 76px;
+    max-width: 118px;
+  }
+}
+.meta-pill.model-trigger-pill.is-config-model {
+  flex-shrink: 0;
+  min-width: auto;
+  max-width: none;
+  color: var(--brand);
+  border-color: color-mix(in srgb, var(--brand) 36%, var(--border-strong));
+  background: color-mix(in srgb, var(--brand) 8%, var(--bg-subtle));
+  font-weight: 550;
+}
+.meta-pill.model-trigger-pill.is-config-model:hover {
+  color: var(--brand);
+  border-color: color-mix(in srgb, var(--brand) 52%, var(--border-strong));
+  background: color-mix(in srgb, var(--brand) 14%, var(--bg-subtle));
+}
+.meta-pill.model-trigger-pill.is-config-model .pill-dot {
+  background: var(--brand);
+}
+.meta-pill.model-trigger-pill.is-config-model .chev {
+  display: none;
 }
 
 .composer-popover {

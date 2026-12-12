@@ -1,101 +1,44 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import http from 'node:http';
-import net from 'node:net';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { TaskStore } from '../runtime/task-store.mjs';
+import {
+  CdpClient,
+  getFreePort,
+  removeTempDir,
+  spawnElectron,
+  stopElectronChild,
+  waitForBootReady,
+  waitForJsonMarker,
+  waitForPageTarget,
+} from './electron-test-helpers.mjs';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
-const electronBin = path.join(repoRoot, 'node_modules', '.bin', 'electron');
-
-function getFreePort() {
-  return new Promise((resolve, reject) => {
-    const srv = net.createServer();
-    srv.listen(0, '127.0.0.1', () => {
-      const { port } = srv.address();
-      srv.close(() => resolve(port));
-    });
-    srv.on('error', reject);
-  });
-}
-
-async function waitForPageTarget(port, timeoutMs = 25000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const res = await fetch(`http://127.0.0.1:${port}/json/list`);
-      if (res.ok) {
-        const targets = await res.json();
-        const page = targets.find(t => t.type === 'page' && t.url.includes('ui/index.html') && t.webSocketDebuggerUrl);
-        if (page) return page;
-      }
-    } catch {}
-    await new Promise(r => setTimeout(r, 200));
-  }
-  throw new Error('Timed out waiting for Electron page CDP target');
-}
-
-class CdpClient {
-  constructor(wsUrl) {
-    this.ws = new WebSocket(wsUrl);
-    this.seq = 0;
-    this.pending = new Map();
-    this.consoleErrors = [];
-    this.exceptions = [];
-    this.ready = new Promise((resolve, reject) => {
-      this.ws.addEventListener('open', resolve);
-      this.ws.addEventListener('error', reject);
-    });
-    this.ws.addEventListener('message', ev => {
-      const msg = JSON.parse(String(ev.data));
-      if (msg.id && this.pending.has(msg.id)) {
-        const { resolve, reject } = this.pending.get(msg.id);
-        this.pending.delete(msg.id);
-        if (msg.error) reject(new Error(msg.error.message || 'CDP error'));
-        else resolve(msg.result);
-      } else if (msg.method === 'Runtime.exceptionThrown') {
-        this.exceptions.push(msg.params?.exceptionDetails?.text || 'exception');
-      } else if (msg.method === 'Runtime.consoleAPICalled' && msg.params?.type === 'error') {
-        this.consoleErrors.push(JSON.stringify(msg.params.args));
-      }
-    });
-  }
-
-  async send(method, params = {}) {
-    await this.ready;
-    const id = ++this.seq;
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.ws.send(JSON.stringify({ id, method, params }));
-    });
-  }
-
-  async eval(expression) {
-    const res = await this.send('Runtime.evaluate', {
-      expression,
-      awaitPromise: true,
-      returnByValue: true,
-    });
-    if (res.exceptionDetails) {
-      throw new Error(`Eval exception: ${res.exceptionDetails.text} ${res.exceptionDetails.exception?.description || ''}`);
-    }
-    return res.result?.value;
-  }
-
-  close() {
-    try { this.ws.close(); } catch {}
-  }
-}
 
 test('Real Electron Desktop E2E: security sandbox, settings persistence, file browser, markdown, and thread lifecycle', async () => {
   const userDataDir = await mkdtemp(path.join(tmpdir(), 'sa-e2e-data-'));
   const projectDir = await mkdtemp(path.join(tmpdir(), 'sa-e2e-proj-'));
+  const acpFixturePath = path.join(repoRoot, 'tests', 'fixtures', 'acp-agent.mjs');
+  await writeFile(path.join(userDataDir, 'providers.json'), JSON.stringify({
+    customInstances: [
+      {
+        id: 'e2e-local-acp',
+        name: 'E2E Local ACP',
+        vendor: 'TestACP',
+        command: process.execPath,
+        args: [acpFixturePath, '--vendor=e2e-local', '--advertise-caps'],
+        defaultMode: 'read-only',
+        enabled: true,
+      },
+    ],
+  }, null, 2), { mode: 0o600 });
   await writeFile(path.join(projectDir, 'README.md'), '# E2E Project\nHello Orca\n');
   await writeFile(path.join(projectDir, 'package.json'), JSON.stringify({
     name: 'e2e-proj',
@@ -524,6 +467,7 @@ test('Real Electron Desktop E2E: security sandbox, settings persistence, file br
       SELECT RAISE(ABORT, '存储锁定：删除被拒绝');
     END;
   `);
+  seedStore.db.close();
 
   const port = await getFreePort();
   const env = { ...process.env };
@@ -532,10 +476,7 @@ test('Real Electron Desktop E2E: security sandbox, settings persistence, file br
   env.SUPER_AGENT_USER_DATA = userDataDir;
   env.SUPER_AGENT_PROJECT_ROOT = projectDir;
 
-  const child = spawn(electronBin, [`--remote-debugging-port=${port}`, repoRoot], {
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  const child = spawnElectron(port, env);
 
   let cdp = null;
   try {
@@ -544,21 +485,17 @@ test('Real Electron Desktop E2E: security sandbox, settings persistence, file br
     await cdp.send('Runtime.enable');
 
     // Wait for boot sequence + deferred scripts + initial scan() to finish loading
-    const bootOk = await cdp.eval(`(async () => {
-      for (let i = 0; i < 100; i++) {
-        if (
-          document.readyState === 'complete' &&
-          typeof window.renderSafeMarkdown === 'function' &&
-          typeof window.desktop === 'object' &&
-          document.querySelectorAll('#threads .thread-row').length > 0 &&
-          document.querySelectorAll('#agents .member').length > 0
-        ) {
-          return true;
-        }
-        await new Promise(r => setTimeout(r, 100));
-      }
-      return false;
-    })()`);
+    const bootOk = Boolean(await waitForBootReady(
+      cdp,
+      `Boolean(
+        document.readyState === 'complete' &&
+        typeof window.renderSafeMarkdown === 'function' &&
+        typeof window.desktop === 'object' &&
+        document.querySelectorAll('#threads .thread-row').length > 0 &&
+        document.querySelectorAll('#agents .member').length > 0
+      )`,
+      { timeoutMs: 10000, intervalMs: 100 },
+    ));
     assert.equal(bootOk, true);
 
     // 1. Verify Renderer Security Sandbox Invariants (TDD §10)
@@ -637,9 +574,8 @@ test('Real Electron Desktop E2E: security sandbox, settings persistence, file br
 
       const modeBefore = document.getElementById('composer-mode-label').textContent;
       document.getElementById('composer-settings-btn').click();
-      document.getElementById('composer-mode-pill').click();
+      document.querySelector('#work-mode-segmented .wms-btn[data-mode="auto"]').click();
       const modeAfter = document.getElementById('composer-mode-label').textContent;
-      document.getElementById('composer-settings-btn').click();
       const skillsFromIpc = await window.desktop.listSkills();
 
       return {
@@ -703,6 +639,7 @@ test('Real Electron Desktop E2E: security sandbox, settings persistence, file br
       const acpOptionValues = [...document.getElementById('sm-model-select').options].map(o => o.value);
       const modelsHint = document.getElementById('sm-models-hint').textContent;
       const listedAgents = await window.desktop.listAgents();
+      const builtInDrivers = await window.desktop.listBuiltInAgentCatalog();
 
       // Change concurrency setting and verify persistence via IPC
       document.querySelector('.settings-nav-item[data-section="orchestration"]').click();
@@ -719,8 +656,8 @@ test('Real Electron Desktop E2E: security sandbox, settings persistence, file br
         acpOptionsCount,
         acpOptionValues,
         modelsHint,
-        hasAntigravityDriver: listedAgents.some(a => a.id === 'antigravity' && a.driverKind === 'antigravity-acp'),
-        hasLegacyGeminiDriver: listedAgents.some(a => a.id === 'gemini'),
+        hasAntigravityDriver: builtInDrivers.some(a => a.id === 'antigravity' && a.driverKind === 'antigravity-acp'),
+        hasLegacyGeminiDriver: builtInDrivers.some(a => a.id === 'gemini') || listedAgents.some(a => a.id === 'gemini'),
         savedConcurrency: saved.maxConcurrency,
         logCount: logs.length,
         hasBootLog: logs.some(l => l.message && l.message.includes('Orca starting')),
@@ -1342,12 +1279,9 @@ test('Real Electron Desktop E2E: security sandbox, settings persistence, file br
     assert.deepEqual(cdp.exceptions, [], `Unexpected page exceptions: ${cdp.exceptions.join('; ')}`);
     assert.deepEqual(cdp.consoleErrors, [], `Unexpected console errors: ${cdp.consoleErrors.join('; ')}`);
   } finally {
-    cdp?.close();
-    try { child.kill('SIGTERM'); } catch {}
-    await new Promise(r => setTimeout(r, 400));
-    try { child.kill('SIGKILL'); } catch {}
-    await rm(userDataDir, { recursive: true, force: true });
-    await rm(projectDir, { recursive: true, force: true });
+    await stopElectronChild(child, cdp);
+    await removeTempDir(userDataDir);
+    await removeTempDir(projectDir);
   }
 });
 
@@ -1485,16 +1419,15 @@ test('Real Electron Plugin Lifecycle E2E: discovery, settings, A/B handoff, SKIL
     env.SUPER_AGENT_USER_DATA = userDataDir;
     env.SUPER_AGENT_PROJECT_ROOT = projectDir;
 
-    const proc = spawn(electronBin, [`--remote-debugging-port=${port}`, repoRoot], {
-      env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    const target = await waitForPageTarget(port);
-    const client = new CdpClient(target.webSocketDebuggerUrl);
-    await client.send('Runtime.enable');
-    const ready = await client.eval(`(async () => {
-      for (let i = 0; i < 100; i++) {
-        if (
+    const proc = spawnElectron(port, env);
+    let client = null;
+    try {
+      const target = await waitForPageTarget(port);
+      client = new CdpClient(target.webSocketDebuggerUrl);
+      await client.send('Runtime.enable');
+      const ready = Boolean(await waitForBootReady(
+        client,
+        `Boolean(
           document.readyState === 'complete' &&
           typeof window.renderSafeMarkdown === 'function' &&
           typeof window.desktop?.listPlugins === 'function' &&
@@ -1502,34 +1435,19 @@ test('Real Electron Plugin Lifecycle E2E: discovery, settings, A/B handoff, SKIL
           installedPlugins.length > 0 &&
           typeof lastPluginSnapshotRevision === 'number' &&
           lastPluginSnapshotRevision > 0
-        ) {
-          return true;
-        }
-        await new Promise(r => setTimeout(r, 100));
-      }
-      return false;
-    })()`);
-    assert.equal(ready, true, 'Electron boot did not finish loading plugins');
-    return { proc, client };
+        )`,
+        { timeoutMs: 10000, intervalMs: 100 },
+      ));
+      assert.equal(ready, true, 'Electron boot did not finish loading plugins');
+      return { proc, client };
+    } catch (err) {
+      await stopElectronChild(proc, client);
+      throw err;
+    }
   };
 
   const stopElectron = async (proc, client) => {
-    client?.close();
-    if (!proc) return;
-    await new Promise(resolve => {
-      let done = false;
-      const finish = () => {
-        if (done) return;
-        done = true;
-        resolve();
-      };
-      proc.once('exit', finish);
-      try { proc.kill('SIGTERM'); } catch {}
-      setTimeout(() => {
-        try { proc.kill('SIGKILL'); } catch {}
-        finish();
-      }, 4000);
-    });
+    await stopElectronChild(proc, client);
   };
 
   let boot1 = null;
@@ -1929,8 +1847,8 @@ test('Real Electron Plugin Lifecycle E2E: discovery, settings, A/B handoff, SKIL
   } finally {
     await stopElectron(boot1?.proc, boot1?.client);
     await stopElectron(boot2?.proc, boot2?.client);
-    await rm(userDataDir, { recursive: true, force: true });
-    await rm(projectDir, { recursive: true, force: true });
+    await removeTempDir(userDataDir);
+    await removeTempDir(projectDir);
   }
 });
 
@@ -2106,10 +2024,7 @@ lines.on('line', async raw => {
   env.SUPER_AGENT_USER_DATA = userDataDir;
   env.SUPER_AGENT_PROJECT_ROOT = projectDir;
 
-  const child = spawn(electronBin, [`--remote-debugging-port=${port}`, repoRoot], {
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  const child = spawnElectron(port, env);
   let cdp = null;
 
   try {
@@ -2117,20 +2032,16 @@ lines.on('line', async raw => {
     cdp = new CdpClient(target.webSocketDebuggerUrl);
     await cdp.send('Runtime.enable');
 
-    const ready = await cdp.eval(`(async () => {
-      for (let i = 0; i < 100; i++) {
-        if (
-          document.readyState === 'complete' &&
-          typeof window.desktop?.getTaskSnapshot === 'function' &&
-          document.querySelector('#sidebar-plugin-views .plugin-view-btn[data-plugin-id="task-board"]') &&
-          document.querySelectorAll('#threads .thread-row').length >= 2
-        ) {
-          return true;
-        }
-        await new Promise(r => setTimeout(r, 100));
-      }
-      return false;
-    })()`);
+    const ready = Boolean(await waitForBootReady(
+      cdp,
+      `Boolean(
+        document.readyState === 'complete' &&
+        typeof window.desktop?.getTaskSnapshot === 'function' &&
+        document.querySelector('#sidebar-plugin-views .plugin-view-btn[data-plugin-id="task-board"]') &&
+        document.querySelectorAll('#threads .thread-row').length >= 2
+      )`,
+      { timeoutMs: 10000, intervalMs: 100 },
+    ));
     assert.equal(ready, true, 'Electron did not boot with bundled task-board sidebar entry');
 
     // Step 1: Dispatch A's 2 parallel tasks (both genuinely RUNNING in forked ACP worker processes)
@@ -2462,13 +2373,10 @@ lines.on('line', async raw => {
   } finally {
     await writeFile(gate1File, 'release').catch(() => {});
     await writeFile(gate2File, 'release').catch(() => {});
-    cdp?.close();
-    try { child.kill('SIGTERM'); } catch {}
-    await new Promise(r => setTimeout(r, 400));
-    try { child.kill('SIGKILL'); } catch {}
-    await rm(userDataDir, { recursive: true, force: true });
-    await rm(projectDir, { recursive: true, force: true });
-    await rm(otherProjDir, { recursive: true, force: true });
+    await stopElectronChild(child, cdp);
+    await removeTempDir(userDataDir);
+    await removeTempDir(projectDir);
+    await removeTempDir(otherProjDir);
   }
 });
 
@@ -2530,10 +2438,7 @@ test('Real Electron Task Board Scope & Historical Run Navigation E2E: multi-roun
   env.SUPER_AGENT_USER_DATA = userDataDir;
   env.SUPER_AGENT_PROJECT_ROOT = projA;
 
-  const child = spawn(electronBin, [`--remote-debugging-port=${port}`, repoRoot], {
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  const child = spawnElectron(port, env);
   let cdp = null;
 
   try {
@@ -2541,20 +2446,16 @@ test('Real Electron Task Board Scope & Historical Run Navigation E2E: multi-roun
     cdp = new CdpClient(target.webSocketDebuggerUrl);
     await cdp.send('Runtime.enable');
 
-    const ready = await cdp.eval(`(async () => {
-      for (let i = 0; i < 100; i++) {
-        if (
-          document.readyState === 'complete' &&
-          typeof window.desktop?.getTaskSnapshot === 'function' &&
-          document.querySelector('#sidebar-plugin-views .plugin-view-btn[data-plugin-id="task-board"]') &&
-          [...document.querySelectorAll('#threads .thread-entry')].some(e => e.textContent.includes('E2E 项目 A 同会话两轮'))
-        ) {
-          return true;
-        }
-        await new Promise(r => setTimeout(r, 100));
-      }
-      return false;
-    })()`);
+    const ready = Boolean(await waitForBootReady(
+      cdp,
+      `Boolean(
+        document.readyState === 'complete' &&
+        typeof window.desktop?.getTaskSnapshot === 'function' &&
+        document.querySelector('#sidebar-plugin-views .plugin-view-btn[data-plugin-id="task-board"]') &&
+        [...document.querySelectorAll('#threads .thread-entry')].some(e => e.textContent.includes('E2E 项目 A 同会话两轮'))
+      )`,
+      { timeoutMs: 10000, intervalMs: 100 },
+    ));
     assert.equal(ready, true, 'Electron did not boot with seeded scope fixture');
 
     const outcome = await cdp.eval(`(async () => {
@@ -2673,13 +2574,10 @@ test('Real Electron Task Board Scope & Historical Run Navigation E2E: multi-roun
     assert.deepEqual(cdp.exceptions, [], `Unexpected page exceptions: ${cdp.exceptions.join('; ')}`);
     assert.deepEqual(cdp.consoleErrors, [], `Unexpected console errors: ${cdp.consoleErrors.join('; ')}`);
   } finally {
-    cdp?.close();
-    try { child.kill('SIGTERM'); } catch {}
-    await new Promise(r => setTimeout(r, 400));
-    try { child.kill('SIGKILL'); } catch {}
-    await rm(userDataDir, { recursive: true, force: true });
-    await rm(projA, { recursive: true, force: true });
-    await rm(projB, { recursive: true, force: true });
+    await stopElectronChild(child, cdp);
+    await removeTempDir(userDataDir);
+    await removeTempDir(projA);
+    await removeTempDir(projB);
   }
 });
 
@@ -2818,10 +2716,7 @@ test('Real Electron Queue & Steering E2E: busy queue, live steering, thread isol
   env.SUPER_AGENT_USER_DATA = userDataDir;
   env.SUPER_AGENT_PROJECT_ROOT = projectDir;
 
-  const child = spawn(electronBin, [`--remote-debugging-port=${port}`, repoRoot], {
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  const child = spawnElectron(port, env);
   let cdp = null;
 
   try {
@@ -2829,9 +2724,10 @@ test('Real Electron Queue & Steering E2E: busy queue, live steering, thread isol
     cdp = new CdpClient(target.webSocketDebuggerUrl);
     await cdp.send('Runtime.enable');
 
-    const booted = await cdp.eval(`(async () => {
-      for (let i = 0; i < 100; i++) {
-        const ms = await window.desktop.modelSettings().catch(() => null);
+    const booted = await waitForBootReady(
+      cdp,
+      `(async () => {
+        const ms = await window.desktop?.modelSettings?.().catch(() => null);
         if (
           document.readyState === 'complete'
           && typeof window.desktop?.enqueueMessage === 'function'
@@ -2840,10 +2736,10 @@ test('Real Electron Queue & Steering E2E: busy queue, live steering, thread isol
         ) {
           return ms;
         }
-        await new Promise(r => setTimeout(r, 100));
-      }
-      return null;
-    })()`);
+        return null;
+      })()`,
+      { timeoutMs: 10000, intervalMs: 100 },
+    );
     assert.ok(booted && booted.provider === 'openai-compatible', 'Electron did not boot with loopback openai-compatible config');
 
     // Step 1: Create fresh Conversation A, send initial coding prompt while idle
@@ -3136,12 +3032,9 @@ test('Real Electron Queue & Steering E2E: busy queue, live steering, thread isol
     releaseReq3?.();
     server.closeAllConnections?.();
     server.close();
-    cdp?.close();
-    try { child.kill('SIGTERM'); } catch {}
-    await new Promise(r => setTimeout(r, 400));
-    try { child.kill('SIGKILL'); } catch {}
-    await rm(userDataDir, { recursive: true, force: true });
-    await rm(projectDir, { recursive: true, force: true });
+    await stopElectronChild(child, cdp);
+    await removeTempDir(userDataDir);
+    await removeTempDir(projectDir);
   }
 });
 
@@ -3403,10 +3296,7 @@ rl.on('line', async line => {
   env.SUPER_AGENT_USER_DATA = userDataDir;
   env.SUPER_AGENT_PROJECT_ROOT = projectDir;
 
-  const child = spawn(electronBin, [`--remote-debugging-port=${port}`, repoRoot], {
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  const child = spawnElectron(port, env);
   let cdp = null;
   const shotDir = process.env.SUPER_AGENT_E2E_SHOT_DIR ? path.resolve(process.env.SUPER_AGENT_E2E_SHOT_DIR) : null;
   const captureShot = async filename => {
@@ -3423,20 +3313,16 @@ rl.on('line', async line => {
     cdp = new CdpClient(target.webSocketDebuggerUrl);
     await cdp.send('Runtime.enable');
 
-    const booted = await cdp.eval(`(async () => {
-      for (let i = 0; i < 100; i++) {
-        if (
-          document.readyState === 'complete'
-          && typeof window.desktop?.acceptDelivery === 'function'
-          && document.querySelector('#sidebar-plugin-views .plugin-view-btn[data-plugin-id="task-board"]')
-          && document.querySelector('#threads .thread-entry[data-thread-id="${convId}"] .thread-item')
-        ) {
-          return true;
-        }
-        await new Promise(r => setTimeout(r, 100));
-      }
-      return false;
-    })()`);
+    const booted = Boolean(await waitForBootReady(
+      cdp,
+      `Boolean(
+        document.readyState === 'complete'
+        && typeof window.desktop?.acceptDelivery === 'function'
+        && document.querySelector('#sidebar-plugin-views .plugin-view-btn[data-plugin-id="task-board"]')
+        && document.querySelector('#threads .thread-entry[data-thread-id="${convId}"] .thread-item')
+      )`,
+      { timeoutMs: 10000, intervalMs: 100 },
+    ));
     assert.equal(booted, true, 'Electron did not boot with delivery acceptance APIs & bundled board');
 
     // Step 1: Configure worktree base, execute Round 1 worker -> run real npm test -> request Git merge -> enqueue 2 independent requirements -> approve Git merge in UI
@@ -3771,13 +3657,10 @@ rl.on('line', async line => {
     releaseQ1?.();
     server.closeAllConnections?.();
     server.close();
-    cdp?.close();
-    try { child.kill('SIGTERM'); } catch {}
-    await new Promise(r => setTimeout(r, 400));
-    try { child.kill('SIGKILL'); } catch {}
-    await rm(wtBase, { recursive: true, force: true });
-    await rm(userDataDir, { recursive: true, force: true });
-    await rm(projectDir, { recursive: true, force: true });
+    await stopElectronChild(child, cdp);
+    await removeTempDir(wtBase);
+    await removeTempDir(userDataDir);
+    await removeTempDir(projectDir);
   }
 });
 
@@ -3862,10 +3745,7 @@ test('Real Electron Duo Collaboration E2E: work mode selector, Duo config panel,
   env.SUPER_AGENT_USER_DATA = userDataDir;
   env.SUPER_AGENT_PROJECT_ROOT = projectDir;
 
-  const child = spawn(electronBin, [`--remote-debugging-port=${port}`, repoRoot], {
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  const child = spawnElectron(port, env);
   let cdp = null;
 
   try {
@@ -3873,23 +3753,19 @@ test('Real Electron Duo Collaboration E2E: work mode selector, Duo config panel,
     cdp = new CdpClient(target.webSocketDebuggerUrl);
     await cdp.send('Runtime.enable');
 
-    const booted = await cdp.eval(`(async () => {
-      for (let i = 0; i < 100; i++) {
-        if (
-          document.readyState === 'complete'
-          && typeof window.desktop?.stopWorkflow === 'function'
-          && document.getElementById('composer-settings-btn')
-          && document.getElementById('work-mode-segmented')
-          && !document.getElementById('composer-agy-codex-pill')
-          && document.querySelector('#sidebar-plugin-views .plugin-view-btn[data-plugin-id="task-board"]')
-          && document.querySelector('#threads .thread-entry[data-thread-id="${convId}"] .thread-item')
-        ) {
-          return true;
-        }
-        await new Promise(r => setTimeout(r, 100));
-      }
-      return false;
-    })()`);
+    const booted = Boolean(await waitForBootReady(
+      cdp,
+      `Boolean(
+        document.readyState === 'complete'
+        && typeof window.desktop?.stopWorkflow === 'function'
+        && document.getElementById('composer-settings-btn')
+        && document.getElementById('work-mode-segmented')
+        && !document.getElementById('composer-agy-codex-pill')
+        && document.querySelector('#sidebar-plugin-views .plugin-view-btn[data-plugin-id="task-board"]')
+        && document.querySelector('#threads .thread-entry[data-thread-id="${convId}"] .thread-item')
+      )`,
+      { timeoutMs: 10000, intervalMs: 100 },
+    ));
     assert.equal(booted, true, 'Electron did not boot with generic Duo workflow UI');
 
     // 1. Work mode selector (单 Agent / 多 Agent 编排 / 双 Agent 协作) & Duo panel
@@ -4018,14 +3894,11 @@ test('Real Electron Duo Collaboration E2E: work mode selector, Duo config panel,
     assert.deepEqual(cdp.exceptions, [], `Unexpected page exceptions: ${cdp.exceptions.join('; ')}`);
     assert.deepEqual(cdp.consoleErrors, [], `Unexpected console errors: ${cdp.consoleErrors.join('; ')}`);
   } finally {
-    cdp?.close();
-    try { child.kill('SIGTERM'); } catch {}
-    await new Promise(r => setTimeout(r, 400));
-    try { child.kill('SIGKILL'); } catch {}
-    await rm(fxDir, { recursive: true, force: true });
-    await rm(wtBase, { recursive: true, force: true });
-    await rm(userDataDir, { recursive: true, force: true });
-    await rm(projectDir, { recursive: true, force: true });
+    await stopElectronChild(child, cdp);
+    await removeTempDir(fxDir);
+    await removeTempDir(wtBase);
+    await removeTempDir(userDataDir);
+    await removeTempDir(projectDir);
   }
 });
 
@@ -4186,7 +4059,7 @@ lines.on('line', async line => {
   env.SUPER_AGENT_USER_DATA = userDataDir;
   env.SUPER_AGENT_PROJECT_ROOT = projectDir;
 
-  const child = spawn(electronBin, [`--remote-debugging-port=${port}`, repoRoot], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawnElectron(port, env);
   let cdp = null;
   const waitMarker = async p => {
     for (let i = 0; i < 200; i++) {
@@ -4201,13 +4074,12 @@ lines.on('line', async line => {
     cdp = new CdpClient(target.webSocketDebuggerUrl);
     await cdp.send('Runtime.enable');
 
-    await cdp.eval(`(async () => {
-      for (let i = 0; i < 120; i++) {
-        if (document.readyState === 'complete' && document.querySelector('#threads .thread-entry[data-thread-id="${convA}"] .thread-item')) return true;
-        await new Promise(r => setTimeout(r, 80));
-      }
-      throw new Error('Boot timeout');
-    })()`);
+    const booted = Boolean(await waitForBootReady(
+      cdp,
+      `Boolean(document.readyState === 'complete' && document.querySelector('#threads .thread-entry[data-thread-id="${convA}"] .thread-item'))`,
+      { timeoutMs: 9600, intervalMs: 80 },
+    ));
+    assert.equal(booted, true, 'Boot timeout');
 
     await cdp.eval(`window.desktop.dispatch('${taskB.taskId}')`);
     await waitMarker(path.join(gateDir, 'worker-b-1.started'));
@@ -4388,15 +4260,13 @@ lines.on('line', async line => {
     assert.deepEqual(cdp.consoleErrors, []);
   } finally {
     try { await writeFile(path.join(gateDir, 'worker-b-1.go'), '1', 'utf8'); } catch {}
-    cdp?.close();
-    try { child.kill('SIGTERM'); } catch {}
-    await new Promise(r => setTimeout(r, 400));
-    try { child.kill('SIGKILL'); } catch {}
+    await stopElectronChild(child, cdp);
+    server.closeAllConnections?.();
     server.close();
-    await rm(fxDir, { recursive: true, force: true });
-    await rm(wtBase, { recursive: true, force: true });
-    await rm(userDataDir, { recursive: true, force: true });
-    await rm(projectDir, { recursive: true, force: true });
+    await removeTempDir(fxDir);
+    await removeTempDir(wtBase);
+    await removeTempDir(userDataDir);
+    await removeTempDir(projectDir);
   }
 });
 
@@ -4506,28 +4376,21 @@ lines.on('line', async line => {
   env.SUPER_AGENT_USER_DATA = userDataDir;
   env.SUPER_AGENT_PROJECT_ROOT = projectDir;
 
-  const child = spawn(electronBin, [`--remote-debugging-port=${port}`, repoRoot], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawnElectron(port, env);
   let cdp = null;
-  const waitMarker = async p => {
-    for (let i = 0; i < 200; i++) {
-      if (existsSync(p)) return;
-      await new Promise(r => setTimeout(r, 40));
-    }
-    throw new Error(`Timed out waiting for marker: ${p}`);
-  };
+  const waitMarker = p => waitForJsonMarker(p, { timeoutMs: 8000, intervalMs: 40 });
 
   try {
     const target = await waitForPageTarget(port);
     cdp = new CdpClient(target.webSocketDebuggerUrl);
     await cdp.send('Runtime.enable');
 
-    await cdp.eval(`(async () => {
-      for (let i = 0; i < 120; i++) {
-        if (document.readyState === 'complete' && document.querySelector('#threads .thread-entry[data-thread-id="${convA}"] .thread-item')) return true;
-        await new Promise(r => setTimeout(r, 80));
-      }
-      throw new Error('Boot timeout');
-    })()`);
+    const booted = Boolean(await waitForBootReady(
+      cdp,
+      `Boolean(document.readyState === 'complete' && document.querySelector('#threads .thread-entry[data-thread-id="${convA}"] .thread-item'))`,
+      { timeoutMs: 9600, intervalMs: 80 },
+    ));
+    assert.equal(booted, true, 'Boot timeout');
 
     // Dispatch Session A task and open convA
     await cdp.eval(`(async () => {
@@ -4764,8 +4627,7 @@ lines.on('line', async line => {
     assert.equal(skillAttachOk.s2, true, 'Must attach e2e-perf-audit via slash menu');
     assert.equal(skillAttachOk.chips.length, 2, 'Two skill chips must be rendered before enqueue');
 
-    await waitMarker(path.join(enqueueGateDir, 'enqueue-6.started'));
-    const firstSkillPayload = JSON.parse(await readFile(path.join(enqueueGateDir, 'enqueue-6.started'), 'utf8'));
+    const firstSkillPayload = await waitMarker(path.join(enqueueGateDir, 'enqueue-6.started'));
     assert.deepEqual(
       firstSkillPayload.directives?.skillIds,
       ['e2e-security-guard', 'e2e-perf-audit'],
@@ -4797,8 +4659,7 @@ lines.on('line', async line => {
 
     // Directly retry without re-attaching skills or modifying draft text
     await cdp.eval(`document.getElementById('assign').click()`);
-    await waitMarker(path.join(enqueueGateDir, 'enqueue-7.started'));
-    const retrySkillPayload = JSON.parse(await readFile(path.join(enqueueGateDir, 'enqueue-7.started'), 'utf8'));
+    const retrySkillPayload = await waitMarker(path.join(enqueueGateDir, 'enqueue-7.started'));
     assert.deepEqual(
       retrySkillPayload.directives?.skillIds,
       firstSkillPayload.directives?.skillIds,
@@ -4887,15 +4748,13 @@ lines.on('line', async line => {
     for (let i = 1; i <= 10; i++) {
       try { await writeFile(path.join(enqueueGateDir, `enqueue-${i}.go`), '1', 'utf8'); } catch {}
     }
-    cdp?.close();
-    try { child.kill('SIGTERM'); } catch {}
-    await new Promise(r => setTimeout(r, 400));
-    try { child.kill('SIGKILL'); } catch {}
+    await stopElectronChild(child, cdp);
+    server.closeAllConnections?.();
     server.close();
-    await rm(fxDir, { recursive: true, force: true });
-    await rm(wtBase, { recursive: true, force: true });
-    await rm(userDataDir, { recursive: true, force: true });
-    await rm(projectDir, { recursive: true, force: true });
+    await removeTempDir(fxDir);
+    await removeTempDir(wtBase);
+    await removeTempDir(userDataDir);
+    await removeTempDir(projectDir);
   }
 });
 
@@ -4975,10 +4834,7 @@ test('Real Electron Workbench Next-Stage E2E: workbench next-stage features (emb
   env.SUPER_AGENT_USER_DATA = userDataDir;
   env.SUPER_AGENT_PROJECT_ROOT = projectDir;
 
-  const child = spawn(electronBin, [`--remote-debugging-port=${port}`, repoRoot], {
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  const child = spawnElectron(port, env);
 
   let cdp = null;
   try {
@@ -4986,20 +4842,16 @@ test('Real Electron Workbench Next-Stage E2E: workbench next-stage features (emb
     cdp = new CdpClient(target.webSocketDebuggerUrl);
     await cdp.send('Runtime.enable');
 
-    const booted = await cdp.eval(`(async () => {
-      for (let i = 0; i < 120; i++) {
-        if (
-          window.desktop &&
-          typeof terminalPanel !== 'undefined' &&
-          terminalPanel !== null &&
-          typeof document.querySelector('.ins-tab[data-tab="terminal"]')?.onclick === 'function'
-        ) {
-          return true;
-        }
-        await new Promise(r => setTimeout(r, 80));
-      }
-      return false;
-    })()`);
+    const booted = Boolean(await waitForBootReady(
+      cdp,
+      `Boolean(
+        window.desktop &&
+        typeof terminalPanel !== 'undefined' &&
+        terminalPanel !== null &&
+        typeof document.querySelector('.ins-tab[data-tab="terminal"]')?.onclick === 'function'
+      )`,
+      { timeoutMs: 9600, intervalMs: 80 },
+    ));
     assert.equal(booted, true, 'Workbench bundles failed to initialize');
 
     // 1. Embedded Terminal tab + PTY echo + tail capture + send to composer
@@ -5431,13 +5283,10 @@ test('Real Electron Workbench Next-Stage E2E: workbench next-stage features (emb
     assert.deepEqual(cdp.exceptions, [], `Unexpected page exceptions: ${cdp.exceptions.join('; ')}`);
     assert.deepEqual(cdp.consoleErrors, [], `Unexpected console errors: ${cdp.consoleErrors.join('; ')}`);
   } finally {
-    cdp?.close();
-    try { child.kill('SIGTERM'); } catch {}
-    await new Promise(r => setTimeout(r, 400));
-    try { child.kill('SIGKILL'); } catch {}
-    await rm(userDataDir, { recursive: true, force: true });
-    await rm(wtDir, { recursive: true, force: true });
-    await rm(projectDir, { recursive: true, force: true });
+    await stopElectronChild(child, cdp);
+    await removeTempDir(userDataDir);
+    await removeTempDir(wtDir);
+    await removeTempDir(projectDir);
   }
 });
 
@@ -5464,10 +5313,7 @@ test('Real Electron: early MENTION_AGENT_UNAVAILABLE clears live-turn banner and
   env.SUPER_AGENT_USER_DATA = userDataDir;
   env.SUPER_AGENT_PROJECT_ROOT = projectDir;
 
-  const child = spawn(electronBin, [`--remote-debugging-port=${port}`, repoRoot], {
-    env,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  const child = spawnElectron(port, env);
 
   let cdp = null;
   try {
@@ -5475,20 +5321,16 @@ test('Real Electron: early MENTION_AGENT_UNAVAILABLE clears live-turn banner and
     cdp = new CdpClient(target.webSocketDebuggerUrl);
     await cdp.send('Runtime.enable');
 
-    const booted = await cdp.eval(`(async () => {
-      for (let i = 0; i < 120; i++) {
-        if (
-          document.readyState === 'complete' &&
-          window.desktop &&
-          document.getElementById('draft') &&
-          document.getElementById('assign')
-        ) {
-          return true;
-        }
-        await new Promise(r => setTimeout(r, 80));
-      }
-      return false;
-    })()`);
+    const booted = Boolean(await waitForBootReady(
+      cdp,
+      `Boolean(
+        document.readyState === 'complete' &&
+        window.desktop &&
+        document.getElementById('draft') &&
+        document.getElementById('assign')
+      )`,
+      { timeoutMs: 9600, intervalMs: 80 },
+    ));
     assert.equal(booted, true, 'Workbench failed to boot for early mention error E2E');
 
     const res = await cdp.eval(`(async () => {
@@ -5537,11 +5379,8 @@ test('Real Electron: early MENTION_AGENT_UNAVAILABLE clears live-turn banner and
     assert.deepEqual(cdp.exceptions, [], `Unexpected page exceptions: ${cdp.exceptions.join('; ')}`);
     assert.deepEqual(cdp.consoleErrors, [], `Unexpected console errors: ${cdp.consoleErrors.join('; ')}`);
   } finally {
-    cdp?.close();
-    try { child.kill('SIGTERM'); } catch {}
-    await new Promise(r => setTimeout(r, 400));
-    try { child.kill('SIGKILL'); } catch {}
-    await rm(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
-    await rm(projectDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    await stopElectronChild(child, cdp);
+    await removeTempDir(userDataDir);
+    await removeTempDir(projectDir);
   }
 });

@@ -1,4 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
 import { existsSync, realpathSync } from 'node:fs';
 import { mkdir, readdir, readFile, rm, stat } from 'node:fs/promises';
@@ -8,6 +9,42 @@ import { assertPathWithinRoot, computeSha256, redactText } from './policy.mjs';
 
 const execFileAsync = promisify(execFile);
 const unbornInitLocks = new Map();
+const repoWorktreeLocks = new Map();
+
+const READ_ONLY_GIT_SUBCOMMANDS = new Set([
+  'status',
+  'diff',
+  'rev-parse',
+  'log',
+  'show',
+  'ls-files',
+  'branch',
+  'merge-base',
+  'for-each-ref',
+]);
+
+/**
+ * Serialize Git worktree metadata mutations (`worktree add/remove/prune`) per repository so
+ * parallel tasks in the same repo never collide on shared `.git/worktrees` or ref locks while
+ * keeping actual worker execution fully concurrent.
+ */
+async function withRepoWorktreeLock(repoRoot, fn) {
+  const lockKey = resolveCanonicalPath(repoRoot);
+  const previous = repoWorktreeLocks.get(lockKey) ?? Promise.resolve();
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const tail = previous.catch(() => {}).then(() => gate);
+  repoWorktreeLocks.set(lockKey, tail);
+  await previous.catch(() => {});
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (repoWorktreeLocks.get(lockKey) === tail) {
+      repoWorktreeLocks.delete(lockKey);
+    }
+  }
+}
 
 function resolveCanonicalPath(targetPath) {
   const abs = path.resolve(targetPath);
@@ -27,6 +64,8 @@ function isSameOrParentDir(candidateParent, childPath) {
 }
 
 async function git(cwd, args, options = {}) {
+  const cmd = Array.isArray(args) ? args[0] : '';
+  const isReadOnly = READ_ONLY_GIT_SUBCOMMANDS.has(cmd) || (cmd === 'worktree' && args[1] === 'list');
   const { stdout, stderr } = await execFileAsync('git', args, {
     cwd,
     maxBuffer: 10 * 1024 * 1024,
@@ -34,6 +73,7 @@ async function git(cwd, args, options = {}) {
       PATH: process.env.PATH,
       HOME: process.env.HOME,
       GIT_TERMINAL_PROMPT: '0',
+      ...(isReadOnly ? { GIT_OPTIONAL_LOCKS: '0' } : {}),
       ...(options.env ?? {}),
     },
   });
@@ -171,11 +211,13 @@ export async function createTaskWorktree({
   if (!base) {
     throw new Error('GIT_BASE_COMMIT_UNAVAILABLE');
   }
-  const suffix = Math.random().toString(36).slice(2, 6);
+  const suffix = randomUUID().slice(0, 8);
   const branch = `sa/${shortRun}/${safeKey}-${suffix}`;
   const worktreePath = path.join(runDir, `${safeKey}-${suffix}`);
 
-  await git(repo.rootPath, ['worktree', 'add', '-b', branch, worktreePath, base]);
+  await withRepoWorktreeLock(repo.rootPath, async () => {
+    await git(repo.rootPath, ['worktree', 'add', '-b', branch, worktreePath, base]);
+  });
   return {
     isGit: true,
     projectRoot: repo.rootPath,
@@ -283,7 +325,7 @@ export async function integrateBranches({
   if (!repo.isGit) throw new Error('NOT_A_GIT_REPOSITORY');
 
   const shortRun = runId.slice(0, 8);
-  const suffix = Math.random().toString(36).slice(2, 6);
+  const suffix = randomUUID().slice(0, 8);
   const integrationBranch = `sa/${shortRun}/integrate-${suffix}`;
   const runDir = path.join(worktreeBaseDir, shortRun);
   await mkdir(runDir, { recursive: true });
@@ -291,7 +333,9 @@ export async function integrateBranches({
   const base = baseCommit || repo.headCommit;
   const effectiveBranches = await pruneSubsumedBranches(repo.rootPath, branches);
 
-  await git(repo.rootPath, ['worktree', 'add', '-b', integrationBranch, integrationPath, base]);
+  await withRepoWorktreeLock(repo.rootPath, async () => {
+    await git(repo.rootPath, ['worktree', 'add', '-b', integrationBranch, integrationPath, base]);
+  });
 
   const mergedBranches = [];
   for (const branch of effectiveBranches) {
@@ -398,7 +442,9 @@ export async function cleanupWorktree(projectRoot, worktreePath, { preserve = fa
     return false;
   }
   if (repo.isGit) {
-    await git(repo.rootPath, ['worktree', 'remove', '--force', worktreePath]).catch(() => {});
+    await withRepoWorktreeLock(repo.rootPath, async () => {
+      await git(repo.rootPath, ['worktree', 'remove', '--force', worktreePath]).catch(() => {});
+    });
   }
   await rm(worktreePath, { recursive: true, force: true }).catch(() => {});
   return true;
@@ -1035,12 +1081,14 @@ export async function removeProjectWorktree(projectRoot, worktreePath) {
     throw new Error('不可移除主工作区目录');
   }
 
-  try {
-    await git(listing.mainPath, ['worktree', 'remove', '--force', match.path]);
-  } catch {
-    await rm(match.path, { recursive: true, force: true }).catch(() => {});
-  }
-  await git(listing.mainPath, ['worktree', 'prune']).catch(() => {});
+  await withRepoWorktreeLock(listing.mainPath, async () => {
+    try {
+      await git(listing.mainPath, ['worktree', 'remove', '--force', match.path]);
+    } catch {
+      await rm(match.path, { recursive: true, force: true }).catch(() => {});
+    }
+    await git(listing.mainPath, ['worktree', 'prune']).catch(() => {});
+  });
 
   const nextListing = await listProjectWorktrees(projectRoot);
   return {
@@ -1171,12 +1219,14 @@ export async function createDetachedVerificationWorktree({
     throw new Error('NOT_A_GIT_REPOSITORY');
   }
   const shortRun = String(runId || randomUUIDLike()).slice(0, 8);
-  const suffix = Math.random().toString(36).slice(2, 6);
+  const suffix = randomUUID().slice(0, 8);
   const runDir = path.join(worktreeBaseDir, shortRun);
   await mkdir(runDir, { recursive: true });
   const verifyPath = path.join(runDir, `verify-r${Number(roundNo || 1)}-${suffix}`);
 
-  await git(repo.rootPath, ['worktree', 'add', '--detach', verifyPath, commitSha]);
+  await withRepoWorktreeLock(repo.rootPath, async () => {
+    await git(repo.rootPath, ['worktree', 'add', '--detach', verifyPath, commitSha]);
+  });
   const { stdout: checkedOutHead } = await git(verifyPath, ['rev-parse', 'HEAD']);
   const { stdout: expectedFull } = await git(repo.rootPath, ['rev-parse', commitSha]);
   if (!checkedOutHead || checkedOutHead !== expectedFull) {

@@ -3,7 +3,9 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { DEFAULT_ROLES, ROLE_ID_PATTERN, buildRoleExport, buildRoleSnapshot, normalizeRoleConfig, parseRoleExport } from './roles.mjs';
-import { DEFAULT_POLICY, computeActionDigest, computeSha256, redactSecrets } from './policy.mjs';
+import { DEFAULT_POLICY, computeActionDigest, computeSha256, redactSecrets, redactText } from './policy.mjs';
+import { WORKFLOW_MODE_ORCHESTRATION } from './orchestration-directive.mjs';
+import { TASK_QUESTION_ANSWER_MAX_LENGTH } from './task-question-protocol.mjs';
 import { resolveApprovalEvidence, resolveDeliveryEvidence } from './approval-evidence.mjs';
 import {
   RUNTIME_MODES,
@@ -42,7 +44,7 @@ function normalizeProjectRootPath(dirPath) {
 }
 
 export const TASK_STATES = Object.freeze([
-  'CREATED', 'BLOCKED', 'READY', 'RUNNING', 'WAITING_APPROVAL', 'WAITING_AGENT',
+  'CREATED', 'BLOCKED', 'READY', 'RUNNING', 'WAITING_APPROVAL', 'WAITING_AGENT', 'WAITING_USER_INPUT',
   'SUCCEEDED', 'FAILED', 'INTERRUPTED', 'CANCEL_REQUESTED', 'CANCELLED',
 ]);
 
@@ -52,9 +54,10 @@ export const ALLOWED_TRANSITIONS = Object.freeze({
   CREATED: new Set(['BLOCKED', 'READY', 'CANCELLED']),
   BLOCKED: new Set(['READY', 'CANCELLED']),
   READY: new Set(['RUNNING', 'WAITING_APPROVAL', 'CANCELLED']),
-  RUNNING: new Set(['WAITING_APPROVAL', 'WAITING_AGENT', 'SUCCEEDED', 'FAILED', 'INTERRUPTED', 'CANCEL_REQUESTED']),
+  RUNNING: new Set(['WAITING_APPROVAL', 'WAITING_AGENT', 'WAITING_USER_INPUT', 'SUCCEEDED', 'FAILED', 'INTERRUPTED', 'CANCEL_REQUESTED']),
   WAITING_APPROVAL: new Set(['RUNNING', 'READY', 'SUCCEEDED', 'FAILED', 'CANCEL_REQUESTED', 'CANCELLED']),
   WAITING_AGENT: new Set(['RUNNING', 'SUCCEEDED', 'FAILED', 'INTERRUPTED', 'CANCEL_REQUESTED']),
+  WAITING_USER_INPUT: new Set(['RUNNING', 'FAILED', 'INTERRUPTED', 'CANCEL_REQUESTED', 'CANCELLED']),
   CANCEL_REQUESTED: new Set(['CANCELLED', 'INTERRUPTED']),
   INTERRUPTED: new Set(['READY', 'CANCELLED']),
   FAILED: new Set(['READY', 'CANCELLED']),
@@ -213,6 +216,25 @@ export class TaskStore {
         decision TEXT NOT NULL DEFAULT 'pending',
         expires_at TEXT NOT NULL,
         created TEXT DEFAULT CURRENT_TIMESTAMP,
+        resolved_at TEXT
+      );
+      CREATE TABLE IF NOT EXISTS sa_task_questions (
+        id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL REFERENCES sa_runs(id),
+        conversation_id TEXT,
+        task_id TEXT NOT NULL REFERENCES sa_tasks(id),
+        attempt_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        session_ref TEXT,
+        question TEXT NOT NULL,
+        context TEXT,
+        placeholder TEXT,
+        status TEXT NOT NULL DEFAULT 'pending',
+        answer TEXT,
+        resolution_reason TEXT,
+        created TEXT DEFAULT CURRENT_TIMESTAMP,
+        updated TEXT DEFAULT CURRENT_TIMESTAMP,
+        answered_at TEXT,
         resolved_at TEXT
       );
       CREATE TABLE IF NOT EXISTS sa_workspaces (
@@ -499,6 +521,9 @@ export class TaskStore {
       CREATE INDEX IF NOT EXISTS idx_sa_artifacts_run ON sa_artifacts(run_id);
       CREATE INDEX IF NOT EXISTS idx_sa_approvals_run ON sa_approvals(run_id);
       CREATE INDEX IF NOT EXISTS idx_sa_approvals_task ON sa_approvals(task_id);
+      CREATE INDEX IF NOT EXISTS idx_sa_task_questions_run ON sa_task_questions(run_id, status);
+      CREATE INDEX IF NOT EXISTS idx_sa_task_questions_task ON sa_task_questions(task_id, status);
+      CREATE INDEX IF NOT EXISTS idx_sa_task_questions_conv ON sa_task_questions(conversation_id, status);
       CREATE INDEX IF NOT EXISTS idx_sa_workspaces_run ON sa_workspaces(run_id);
       CREATE INDEX IF NOT EXISTS idx_sa_usage_run ON sa_usage(run_id);
       CREATE INDEX IF NOT EXISTS idx_sa_runs_conv ON sa_runs(conversation);
@@ -751,15 +776,43 @@ export class TaskStore {
 
       this.db.prepare("UPDATE sa_requests SET state='INTERRUPTED' WHERE state='PLANNING'").run();
       const inFlight = this.db
-        .prepare("SELECT id,task FROM sa_attempts WHERE state IN ('RUNNING','CANCEL_REQUESTED','WAITING_AGENT')")
+        .prepare("SELECT id,task,state FROM sa_attempts WHERE state IN ('RUNNING','CANCEL_REQUESTED','WAITING_AGENT','WAITING_USER_INPUT')")
         .all();
       for (const row of inFlight) {
         const convRow = this.db
           .prepare('SELECT r.conversation AS conversation FROM sa_tasks t JOIN sa_runs r ON r.id=t.run WHERE t.id=?')
           .get(row.task);
         if (convRow?.conversation) interruptedConvs.add(convRow.conversation);
-        this.finish(row.task, row.id, 'INTERRUPTED', '应用中断，请核查执行结果后再决定是否重试。');
+        const interruptMsg = row.state === 'WAITING_USER_INPUT'
+          ? '应用重启导致等待答复的原执行进程退出，提问已失效；请核查后决定是否重试（不会自动重执行）。'
+          : '应用中断，请核查执行结果后再决定是否重试。';
+        this.finish(row.task, row.id, 'INTERRUPTED', interruptMsg);
       }
+
+      const orphanedWaitingTasks = this.db
+        .prepare("SELECT t.id, r.conversation AS conversation FROM sa_tasks t JOIN sa_runs r ON r.id=t.run WHERE t.state='WAITING_USER_INPUT'")
+        .all();
+      for (const row of orphanedWaitingTasks) {
+        if (row.conversation) interruptedConvs.add(row.conversation);
+        this.db.prepare(
+          "UPDATE sa_tasks SET state='INTERRUPTED', result=?, waiting_reason=NULL, version=version+1, updated=? WHERE id=?"
+        ).run('应用重启导致等待答复的原执行进程退出，提问已失效；请核查后决定是否重试（不会自动重执行）。', nowIso, row.id);
+      }
+
+      const stalePendingQuestions = this.db
+        .prepare("SELECT id, conversation_id FROM sa_task_questions WHERE status='pending'")
+        .all();
+      for (const qRow of stalePendingQuestions) {
+        if (qRow.conversation_id) interruptedConvs.add(qRow.conversation_id);
+      }
+      this.db.prepare(`
+        UPDATE sa_task_questions
+        SET status='interrupted',
+            resolution_reason='应用重启导致原执行进程退出，提问已失效；请核查后决定是否重试。',
+            resolved_at=?,
+            updated=?
+        WHERE status='pending'
+      `).run(nowIso, nowIso);
 
       for (const convId of interruptedConvs) {
         const queuedCount = this.db
@@ -1238,8 +1291,16 @@ export class TaskStore {
         latestRunId: run,
       });
       if (meta.skipUserMessage && typeof meta.userMessageId === 'string' && meta.userMessageId) {
+        const prevRow = this.db.prepare('SELECT metadata_json FROM sa_messages WHERE id=?').get(meta.userMessageId);
+        let prevMeta = {};
+        if (prevRow?.metadata_json) {
+          try {
+            const parsed = JSON.parse(prevRow.metadata_json);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) prevMeta = parsed;
+          } catch {}
+        }
         this.db.prepare('UPDATE sa_messages SET run_id=?, metadata_json=? WHERE id=?')
-          .run(run, JSON.stringify({ kind: 'initial_goal' }), meta.userMessageId);
+          .run(run, JSON.stringify({ ...prevMeta, kind: 'initial_goal' }), meta.userMessageId);
       } else if (!meta.skipUserMessage) {
         this.addMessage({
           conversationId: meta.conversation,
@@ -1499,13 +1560,14 @@ export class TaskStore {
     if (!row) return null;
     const tasks = this.tasks(runId);
     const rawApprovals = this.listApprovals(runId);
+    const questions = this.listTaskQuestions(runId);
     const artifacts = this.listArtifacts(runId);
     const workspaces = this.listWorkspaces(runId);
     const activeTests = this.listActiveTests(runId);
-    return { row, tasks, rawApprovals, artifacts, workspaces, activeTests };
+    return { row, tasks, rawApprovals, questions, artifacts, workspaces, activeTests };
   }
 
-  #buildRoundWaitingItems({ runId, tasks = [], rawApprovals = [], activeTests = [] } = {}) {
+  #buildRoundWaitingItems({ runId, tasks = [], rawApprovals = [], questions = [], activeTests = [] } = {}) {
     const items = [];
     for (const t of activeTests) {
       items.push({
@@ -1515,6 +1577,18 @@ export class TaskStore {
         label: `运行测试：${t.command || '项目测试'}`,
         runId,
         taskId: t.taskId || null,
+      });
+    }
+    const questionTaskIds = new Set();
+    for (const q of questions) {
+      if (q.status !== 'pending') continue;
+      if (q.taskId) questionTaskIds.add(q.taskId);
+      items.push({
+        kind: 'question',
+        id: q.id,
+        label: `待答复：${String(q.question || '').replace(/\s+/g, ' ').trim().slice(0, 72)}`,
+        runId,
+        taskId: q.taskId || null,
       });
     }
     const approvalTaskIds = new Set();
@@ -1533,6 +1607,7 @@ export class TaskStore {
     for (const t of tasks) {
       if (['SUCCEEDED', 'CANCELLED', 'FAILED', 'INTERRUPTED'].includes(t.state)) continue;
       if (t.state === 'WAITING_APPROVAL' && approvalTaskIds.has(t.taskId)) continue;
+      if (t.state === 'WAITING_USER_INPUT' && questionTaskIds.has(t.taskId)) continue;
       const actor = t.roleName ? `@${t.roleName}` : (t.agent || t.agentId || 'Orca');
       const statusLabel = t.latestTool
         ? `工具 ${t.latestTool}`
@@ -1540,13 +1615,15 @@ export class TaskStore {
           ? '执行中'
           : t.state === 'WAITING_AGENT'
             ? '等待 Agent 响应'
-            : t.state === 'CANCEL_REQUESTED'
-              ? '停止确认中'
-              : t.state === 'BLOCKED'
-                ? '等待前置依赖'
-                : t.state === 'WAITING_APPROVAL'
-                  ? '等待人工审批'
-                  : '待执行';
+            : t.state === 'WAITING_USER_INPUT'
+              ? (t.waitingReason && t.waitingReason.includes('空位') ? '已答复，等待并发空位' : '等待用户答复')
+              : t.state === 'CANCEL_REQUESTED'
+                ? '停止确认中'
+                : t.state === 'BLOCKED'
+                  ? '等待前置依赖'
+                  : t.state === 'WAITING_APPROVAL'
+                    ? '等待人工审批'
+                    : '待执行';
       const obj = String(t.objective || t.planKey || '').replace(/\s+/g, ' ').trim();
       items.push({
         kind: 'task',
@@ -2726,7 +2803,7 @@ export class TaskStore {
       }
       const pendingTaskRow = this.db.prepare(`
         SELECT id, plan_key, spec, state FROM sa_tasks
-        WHERE run=? AND state IN ('RUNNING','WAITING_AGENT','CANCEL_REQUESTED','READY','BLOCKED','CREATED','WAITING_APPROVAL')
+        WHERE run=? AND state IN ('RUNNING','WAITING_AGENT','WAITING_USER_INPUT','CANCEL_REQUESTED','READY','BLOCKED','CREATED','WAITING_APPROVAL')
         ORDER BY rowid LIMIT 1
       `).get(existing.run_id);
       if (pendingTaskRow) {
@@ -2977,7 +3054,7 @@ export class TaskStore {
   getRun(runId) {
     const core = this.#loadRunCoreData(runId);
     if (!core) throw new Error('Run not found');
-    const { row, tasks, rawApprovals, artifacts, workspaces, activeTests } = core;
+    const { row, tasks, rawApprovals, questions, artifacts, workspaces, activeTests } = core;
     const workId = (typeof row.work_id === 'string' && row.work_id.trim()) ? row.work_id.trim() : row.id;
     const deliveryRound = Number(row.delivery_round || 1);
     const approvals = rawApprovals.map(ap => {
@@ -3038,6 +3115,7 @@ export class TaskStore {
           runId: rr.id,
           tasks: rrCore?.tasks || [],
           rawApprovals: rrCore?.rawApprovals || [],
+          questions: rrCore?.questions || [],
           activeTests: rrCore?.activeTests || [],
         }),
         delivery: rrDelivery,
@@ -3069,6 +3147,7 @@ export class TaskStore {
       tasks,
       messages,
       approvals,
+      questions,
       artifacts,
       workspaces,
       activeTests,
@@ -3155,6 +3234,7 @@ export class TaskStore {
         events: runId && includeEvents ? this.replayEvents(runId, 0, 200) : [],
         messages: this.listMessages(conv.id),
         approvals: runId ? this.listApprovals(runId) : [],
+        questions: runId ? this.listTaskQuestions(runId) : [],
         workspaces: runId && includeWorkspaces ? this.listWorkspaces(runId) : [],
         usage: runId && includeUsage ? this.getRunUsage(runId) : null,
         state: latestReq?.state || runRow?.status || 'DIRECT',
@@ -4044,8 +4124,20 @@ export class TaskStore {
     );
     const taskIds = rawTaskRows.map(r => r.id);
     const runningTaskIds = rawTaskRows
-      .filter(r => ['RUNNING', 'CANCEL_REQUESTED', 'WAITING_AGENT', 'WAITING_APPROVAL'].includes(r.state))
+      .filter(r => ['RUNNING', 'CANCEL_REQUESTED', 'WAITING_AGENT', 'WAITING_APPROVAL', 'WAITING_USER_INPUT'].includes(r.state))
       .map(r => r.id);
+
+    const pendingQuestionsByRunId = new Map();
+    const pendingQuestionByTaskId = new Map();
+    for (const qRow of this.#queryInChunks(matchedRunIds, (ph, ids) =>
+      this.db.prepare(`SELECT * FROM sa_task_questions WHERE run_id IN (${ph}) AND status='pending' ORDER BY rowid ASC`).all(...ids)
+    )) {
+      const q = this.#formatTaskQuestionRow(qRow);
+      const list = pendingQuestionsByRunId.get(q.runId) || [];
+      list.push(q);
+      pendingQuestionsByRunId.set(q.runId, list);
+      pendingQuestionByTaskId.set(q.taskId, q);
+    }
 
     const attemptByTaskId = new Map();
     for (const row of this.#queryInChunks(taskIds, (ph, ids) =>
@@ -4090,6 +4182,7 @@ export class TaskStore {
         maxRetries: r.max_retries ?? this.policy.maxRetriesPerTask,
         version: r.version ?? 1,
         waitingReason: r.waiting_reason ?? null,
+        pendingQuestion: pendingQuestionByTaskId.get(r.id) ?? null,
         result: r.result,
         sessionRef: attempt?.session ?? null,
         attemptId: attempt?.id ?? null,
@@ -4289,6 +4382,7 @@ export class TaskStore {
         runId: run.id,
         tasks: runTasks,
         rawApprovals: pendingApprovals,
+        questions: pendingQuestionsByRunId.get(run.id) || [],
         activeTests,
       });
 
@@ -4537,7 +4631,7 @@ export class TaskStore {
   get(id) {
     const row = this.db.prepare('SELECT * FROM sa_tasks WHERE id=?').get(id);
     if (!row) throw new Error('Task not found');
-    const running = ['RUNNING', 'CANCEL_REQUESTED', 'WAITING_AGENT', 'WAITING_APPROVAL'].includes(row.state);
+    const running = ['RUNNING', 'CANCEL_REQUESTED', 'WAITING_AGENT', 'WAITING_APPROVAL', 'WAITING_USER_INPUT'].includes(row.state);
     const deltaRows = running
       ? this.db.prepare("SELECT payload FROM sa_events WHERE task=? AND type='message.delta' ORDER BY seq DESC LIMIT 20").all(id)
       : [];
@@ -4556,6 +4650,18 @@ export class TaskStore {
     const latestAttempt = this.db
       .prepare('SELECT id,attempt_no,session,state,started,ended FROM sa_attempts WHERE task=? ORDER BY attempt_no DESC, rowid DESC LIMIT 1')
       .get(id);
+    const pendingQuestionRow = this.db
+      .prepare("SELECT * FROM sa_task_questions WHERE task_id=? AND status='pending' ORDER BY rowid DESC LIMIT 1")
+      .get(id);
+    const pendingQuestion = pendingQuestionRow ? this.#formatTaskQuestionRow(pendingQuestionRow) : null;
+    const latestAnsweredQuestionRow = (row.state === 'WAITING_USER_INPUT' && !pendingQuestion)
+      ? this.db
+          .prepare("SELECT * FROM sa_task_questions WHERE task_id=? AND status='answered' ORDER BY rowid DESC LIMIT 1")
+          .get(id)
+      : null;
+    const answeredWaitingSlotQuestion = latestAnsweredQuestionRow
+      ? this.#formatTaskQuestionRow(latestAnsweredQuestionRow)
+      : null;
     const spec = JSON.parse(row.spec);
     return {
       ...spec,
@@ -4573,6 +4679,8 @@ export class TaskStore {
       maxRetries: row.max_retries ?? this.policy.maxRetriesPerTask,
       version: row.version ?? 1,
       waitingReason: row.waiting_reason ?? null,
+      pendingQuestion,
+      answeredWaitingSlotQuestion,
       result: row.result,
       sessionRef: latestAttempt?.session ?? null,
       attemptId: latestAttempt?.id ?? null,
@@ -4747,7 +4855,7 @@ export class TaskStore {
   finish(id, attempt, state, result) {
     const nowIso = new Date().toISOString();
     const changed = this.db.prepare(
-      "UPDATE sa_attempts SET state=?, ended=? WHERE id=? AND task=? AND state IN ('RUNNING','CANCEL_REQUESTED','WAITING_AGENT')"
+      "UPDATE sa_attempts SET state=?, ended=? WHERE id=? AND task=? AND state IN ('RUNNING','CANCEL_REQUESTED','WAITING_AGENT','WAITING_USER_INPUT')"
     ).run(state, nowIso, attempt, id);
     if (!changed.changes) return false;
     const safeResult = typeof result === 'string' ? redactSecrets(result) : result;
@@ -4906,6 +5014,454 @@ export class TaskStore {
         }, { runId: r.run_id });
       }
       return rows.length;
+    });
+  }
+
+  #formatTaskQuestionRow(r) {
+    if (!r) return null;
+    return {
+      id: r.id,
+      runId: r.run_id,
+      conversationId: r.conversation_id ?? null,
+      taskId: r.task_id,
+      attemptId: r.attempt_id,
+      requestId: r.request_id,
+      sessionRef: r.session_ref ?? null,
+      question: r.question,
+      context: r.context ?? null,
+      placeholder: r.placeholder ?? null,
+      status: r.status,
+      answer: r.answer ?? null,
+      resolutionReason: r.resolution_reason ?? null,
+      created: r.created ?? null,
+      updated: r.updated ?? null,
+      answeredAt: r.answered_at ?? null,
+      resolvedAt: r.resolved_at ?? null,
+    };
+  }
+
+  createTaskQuestion({
+    runId,
+    taskId,
+    attemptId,
+    requestId,
+    sessionRef = null,
+    question,
+    context = null,
+    placeholder = null,
+  } = {}) {
+    const cleanQuestion = redactText(String(question ?? '')).trim();
+    if (!cleanQuestion) {
+      const err = new Error('提问内容不能为空');
+      err.code = 'TASK_QUESTION_INVALID';
+      throw err;
+    }
+    const cleanContext = context !== null && context !== undefined
+      ? (redactText(String(context)).trim() || null)
+      : null;
+    const cleanPlaceholder = placeholder !== null && placeholder !== undefined
+      ? (redactText(String(placeholder)).trim() || null)
+      : null;
+    const cleanRequestId = String(requestId ?? '').trim();
+    if (!cleanRequestId) {
+      const err = new Error('缺少提问请求标识');
+      err.code = 'TASK_QUESTION_INVALID';
+      throw err;
+    }
+
+    return this.transaction(() => {
+      const runRow = this.db.prepare('SELECT id, conversation, status, workflow_mode FROM sa_runs WHERE id=?').get(runId);
+      if (!runRow) {
+        const err = new Error('Run not found');
+        err.code = 'TASK_QUESTION_NOT_FOUND';
+        throw err;
+      }
+      if (runRow.workflow_mode !== WORKFLOW_MODE_ORCHESTRATION) {
+        const err = new Error('仅原生 /orchestration 协作子任务允许发起用户提问');
+        err.code = 'TASK_QUESTION_NOT_ORCHESTRATION';
+        throw err;
+      }
+      if (['CANCELLED', 'CANCELLING', 'COMPLETED', 'APPROVAL_REJECTED'].includes(runRow.status)) {
+        const err = new Error('当前协作运行已结束，无法发起提问');
+        err.code = 'TASK_QUESTION_EXPIRED';
+        throw err;
+      }
+      const taskRow = this.db.prepare('SELECT id, run, plan_key, state FROM sa_tasks WHERE id=?').get(taskId);
+      if (!taskRow || taskRow.run !== runId) {
+        const err = new Error('Task association mismatch');
+        err.code = 'TASK_QUESTION_ASSOCIATION_MISMATCH';
+        throw err;
+      }
+      if (taskRow.state !== 'RUNNING') {
+        const err = new Error(`任务当前状态不允许发起提问 (${taskRow.state})`);
+        err.code = 'INVALID_STATE_TRANSITION';
+        throw err;
+      }
+      const attemptRow = this.db.prepare('SELECT id, task, state FROM sa_attempts WHERE id=?').get(attemptId);
+      if (!attemptRow || attemptRow.task !== taskId || attemptRow.state !== 'RUNNING') {
+        const err = new Error('Attempt association mismatch or not running');
+        err.code = 'TASK_QUESTION_ASSOCIATION_MISMATCH';
+        throw err;
+      }
+      const existingPending = this.db.prepare(
+        "SELECT id FROM sa_task_questions WHERE task_id=? AND status='pending' LIMIT 1"
+      ).get(taskId);
+      if (existingPending) {
+        const err = new Error('该任务已存在待答复提问');
+        err.code = 'TASK_QUESTION_ALREADY_PENDING';
+        throw err;
+      }
+
+      const id = randomUUID();
+      const nowIso = new Date().toISOString();
+      const waitingReason = `等待用户答复：${cleanQuestion.slice(0, 120)}`;
+      this.db.prepare(`
+        INSERT INTO sa_task_questions(
+          id, run_id, conversation_id, task_id, attempt_id, request_id, session_ref,
+          question, context, placeholder, status, created, updated
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,'pending',?,?)
+      `).run(
+        id,
+        runId,
+        runRow.conversation ?? null,
+        taskId,
+        attemptId,
+        cleanRequestId,
+        sessionRef ?? null,
+        cleanQuestion,
+        cleanContext,
+        cleanPlaceholder,
+        nowIso,
+        nowIso,
+      );
+
+      assertTransition(taskRow.state, 'WAITING_USER_INPUT');
+      this.db.prepare("UPDATE sa_attempts SET state='WAITING_USER_INPUT' WHERE id=? AND task=? AND state='RUNNING'")
+        .run(attemptId, taskId);
+      this.db.prepare(
+        "UPDATE sa_tasks SET state='WAITING_USER_INPUT', waiting_reason=?, version=version+1, updated=? WHERE id=?"
+      ).run(waitingReason, nowIso, taskId);
+
+      this.event(taskId, attemptId, 'task.updated', {
+        state: 'WAITING_USER_INPUT',
+        waitingReason,
+        questionId: id,
+      }, { runId });
+      this.event(taskId, attemptId, 'task.question_requested', {
+        questionId: id,
+        runId,
+        conversationId: runRow.conversation ?? null,
+        taskId,
+        planKey: taskRow.plan_key,
+        attemptId,
+        sessionRef: sessionRef ?? null,
+        question: cleanQuestion,
+        context: cleanContext,
+        placeholder: cleanPlaceholder,
+      }, { runId });
+
+      return this.getTaskQuestion(id);
+    });
+  }
+
+  getTaskQuestion(questionId) {
+    const r = this.db.prepare('SELECT * FROM sa_task_questions WHERE id=?').get(questionId);
+    if (!r) {
+      const err = new Error('未找到对应的待答复提问。');
+      err.code = 'TASK_QUESTION_NOT_FOUND';
+      throw err;
+    }
+    return this.#formatTaskQuestionRow(r);
+  }
+
+  listTaskQuestions(runId, { taskId = null, status = null } = {}) {
+    if (!runId) return [];
+    let sql = 'SELECT * FROM sa_task_questions WHERE run_id=?';
+    const params = [runId];
+    if (taskId) {
+      sql += ' AND task_id=?';
+      params.push(taskId);
+    }
+    if (status) {
+      sql += ' AND status=?';
+      params.push(status);
+    }
+    sql += ' ORDER BY rowid ASC';
+    return this.db.prepare(sql).all(...params).map(r => this.#formatTaskQuestionRow(r));
+  }
+
+  answerTaskQuestion({
+    questionId,
+    answer,
+    conversationId,
+    runId = null,
+    taskId = null,
+    maxConcurrency = this.policy.maxConcurrency,
+  } = {}) {
+    if (typeof answer !== 'string' || !answer.trim()) {
+      const err = new Error('请输入有效的答复内容后再继续。');
+      err.code = 'TASK_QUESTION_EMPTY_ANSWER';
+      throw err;
+    }
+    const cleanAnswer = redactText(answer).trim();
+    if (!cleanAnswer) {
+      const err = new Error('请输入有效的答复内容后再继续。');
+      err.code = 'TASK_QUESTION_EMPTY_ANSWER';
+      throw err;
+    }
+    if (cleanAnswer.length > TASK_QUESTION_ANSWER_MAX_LENGTH) {
+      const err = new Error(`答复内容过长（最多 ${TASK_QUESTION_ANSWER_MAX_LENGTH} 字符）。`);
+      err.code = 'TASK_QUESTION_ANSWER_TOO_LONG';
+      throw err;
+    }
+    if (typeof questionId !== 'string' || !questionId.trim()) {
+      const err = new Error('未找到对应的待答复提问。');
+      err.code = 'TASK_QUESTION_NOT_FOUND';
+      throw err;
+    }
+    if (typeof conversationId !== 'string' || !conversationId.trim()) {
+      const err = new Error('缺少当前会话标识，拒绝跨会话答复。');
+      err.code = 'TASK_QUESTION_CONVERSATION_MISMATCH';
+      throw err;
+    }
+
+    const effMaxConcurrency = Math.max(1, Number(maxConcurrency ?? this.policy.maxConcurrency) || 1);
+
+    return this.transaction(() => {
+      const q = this.getTaskQuestion(questionId.trim());
+      if (!q.conversationId || q.conversationId !== conversationId.trim()) {
+        const err = new Error('不能跨会话答复其他会话的任务提问。');
+        err.code = 'TASK_QUESTION_CONVERSATION_MISMATCH';
+        throw err;
+      }
+      if (runId && q.runId !== runId) {
+        const err = new Error('提问与目标运行不匹配，已拒绝答复。');
+        err.code = 'TASK_QUESTION_ASSOCIATION_MISMATCH';
+        throw err;
+      }
+      if (taskId && q.taskId !== taskId) {
+        const err = new Error('提问与目标任务不匹配，已拒绝答复。');
+        err.code = 'TASK_QUESTION_ASSOCIATION_MISMATCH';
+        throw err;
+      }
+      if (q.status === 'answered') {
+        const err = new Error('该问题已答复并提交，请勿重复提交。');
+        err.code = 'TASK_QUESTION_ALREADY_ANSWERED';
+        throw err;
+      }
+      if (q.status !== 'pending') {
+        const err = new Error(q.resolutionReason || '该提问已过期、取消或中断，无法继续答复。');
+        err.code = 'TASK_QUESTION_EXPIRED';
+        throw err;
+      }
+
+      const runRow = this.db.prepare('SELECT id, conversation, status, workflow_mode FROM sa_runs WHERE id=?').get(q.runId);
+      if (!runRow || runRow.workflow_mode !== WORKFLOW_MODE_ORCHESTRATION) {
+        const err = new Error('仅原生 /orchestration 协作任务支持答复续跑。');
+        err.code = 'TASK_QUESTION_NOT_ORCHESTRATION';
+        throw err;
+      }
+      if (runRow.conversation !== conversationId.trim()) {
+        const err = new Error('不能跨会话答复其他会话的任务提问。');
+        err.code = 'TASK_QUESTION_CONVERSATION_MISMATCH';
+        throw err;
+      }
+      const nowIso = new Date().toISOString();
+      if (['CANCELLED', 'CANCELLING', 'COMPLETED', 'APPROVAL_REJECTED'].includes(runRow.status)) {
+        this.db.prepare(
+          "UPDATE sa_task_questions SET status='expired', resolution_reason=?, resolved_at=?, updated=? WHERE id=? AND status='pending'"
+        ).run('对应协作运行已结束，该提问已过期。', nowIso, nowIso, q.id);
+        const err = new Error('对应协作运行已结束，该提问已过期。');
+        err.code = 'TASK_QUESTION_EXPIRED';
+        throw err;
+      }
+
+      const taskRow = this.db.prepare('SELECT id, run, state FROM sa_tasks WHERE id=?').get(q.taskId);
+      const latestAttempt = this.db
+        .prepare('SELECT id, state FROM sa_attempts WHERE task=? ORDER BY attempt_no DESC, rowid DESC LIMIT 1')
+        .get(q.taskId);
+
+      if (
+        !taskRow ||
+        taskRow.run !== q.runId ||
+        taskRow.state !== 'WAITING_USER_INPUT' ||
+        !latestAttempt ||
+        latestAttempt.id !== q.attemptId ||
+        latestAttempt.state !== 'WAITING_USER_INPUT'
+      ) {
+        this.db.prepare(
+          "UPDATE sa_task_questions SET status='expired', resolution_reason=?, resolved_at=?, updated=? WHERE id=? AND status='pending'"
+        ).run('原任务状态或执行轮次已变更，该提问已过期。', nowIso, nowIso, q.id);
+        const err = new Error('原任务状态或执行轮次已变更，该提问已过期。');
+        err.code = 'TASK_QUESTION_EXPIRED';
+        throw err;
+      }
+
+      const upd = this.db.prepare(`
+        UPDATE sa_task_questions
+        SET status='answered', answer=?, answered_at=?, resolved_at=?, updated=?
+        WHERE id=? AND status='pending'
+      `).run(cleanAnswer, nowIso, nowIso, nowIso, q.id);
+      if (upd.changes !== 1) {
+        const err = new Error('该问题已答复并提交，请勿重复提交。');
+        err.code = 'TASK_QUESTION_ALREADY_ANSWERED';
+        throw err;
+      }
+
+      const activeCount = this.db
+        .prepare("SELECT count(*) AS n FROM sa_attempts WHERE state IN ('RUNNING','CANCEL_REQUESTED','WAITING_AGENT')")
+        .get().n;
+
+      if (activeCount < effMaxConcurrency) {
+        assertTransition(taskRow.state, 'RUNNING');
+        this.db.prepare("UPDATE sa_attempts SET state='RUNNING' WHERE id=? AND task=? AND state='WAITING_USER_INPUT'")
+          .run(q.attemptId, q.taskId);
+        this.db.prepare(
+          "UPDATE sa_tasks SET state='RUNNING', waiting_reason=NULL, version=version+1, updated=? WHERE id=?"
+        ).run(nowIso, q.taskId);
+
+        this.event(q.taskId, q.attemptId, 'task.question_answered', {
+          questionId: q.id,
+          runId: q.runId,
+          conversationId: q.conversationId,
+          taskId: q.taskId,
+          attemptId: q.attemptId,
+          queuedForSlot: false,
+          answerPreview: cleanAnswer.slice(0, 160),
+        }, { runId: q.runId });
+        this.event(q.taskId, q.attemptId, 'task.updated', {
+          state: 'RUNNING',
+          questionId: q.id,
+        }, { runId: q.runId });
+
+        return {
+          ...this.getTaskQuestion(q.id),
+          queuedForSlot: false,
+        };
+      }
+
+      const waitingReason = '已答复，等待并发空位后沿原会话继续';
+      this.db.prepare(
+        "UPDATE sa_tasks SET waiting_reason=?, version=version+1, updated=? WHERE id=? AND state='WAITING_USER_INPUT'"
+      ).run(waitingReason, nowIso, q.taskId);
+
+      this.event(q.taskId, q.attemptId, 'task.question_answered', {
+        questionId: q.id,
+        runId: q.runId,
+        conversationId: q.conversationId,
+        taskId: q.taskId,
+        attemptId: q.attemptId,
+        queuedForSlot: true,
+        waitingReason,
+        answerPreview: cleanAnswer.slice(0, 160),
+      }, { runId: q.runId });
+      this.event(q.taskId, q.attemptId, 'task.updated', {
+        state: 'WAITING_USER_INPUT',
+        waitingReason,
+        questionId: q.id,
+        queuedForSlot: true,
+      }, { runId: q.runId });
+
+      return {
+        ...this.getTaskQuestion(q.id),
+        queuedForSlot: true,
+      };
+    });
+  }
+
+  claimSlotForAnsweredTask({
+    taskId,
+    attemptId,
+    questionId = null,
+    maxConcurrency = this.policy.maxConcurrency,
+  } = {}) {
+    if (!taskId || !attemptId) return { claimed: false, stale: true };
+    const effMaxConcurrency = Math.max(1, Number(maxConcurrency ?? this.policy.maxConcurrency) || 1);
+    return this.transaction(() => {
+      const taskRow = this.db.prepare('SELECT id, run, state FROM sa_tasks WHERE id=?').get(taskId);
+      const attemptRow = this.db.prepare('SELECT id, task, state FROM sa_attempts WHERE id=?').get(attemptId);
+      if (
+        !taskRow ||
+        taskRow.state !== 'WAITING_USER_INPUT' ||
+        !attemptRow ||
+        attemptRow.task !== taskId ||
+        attemptRow.state !== 'WAITING_USER_INPUT'
+      ) {
+        return { claimed: false, stale: true };
+      }
+      if (questionId) {
+        const qRow = this.db.prepare('SELECT status FROM sa_task_questions WHERE id=?').get(questionId);
+        if (!qRow || qRow.status !== 'answered') {
+          return { claimed: false, stale: true };
+        }
+      }
+      const activeCount = this.db
+        .prepare("SELECT count(*) AS n FROM sa_attempts WHERE state IN ('RUNNING','CANCEL_REQUESTED','WAITING_AGENT')")
+        .get().n;
+      if (activeCount >= effMaxConcurrency) {
+        return { claimed: false, stale: false, activeCount, maxConcurrency: effMaxConcurrency };
+      }
+
+      const nowIso = new Date().toISOString();
+      assertTransition(taskRow.state, 'RUNNING');
+      this.db.prepare("UPDATE sa_attempts SET state='RUNNING' WHERE id=? AND task=? AND state='WAITING_USER_INPUT'")
+        .run(attemptId, taskId);
+      this.db.prepare(
+        "UPDATE sa_tasks SET state='RUNNING', waiting_reason=NULL, version=version+1, updated=? WHERE id=?"
+      ).run(nowIso, taskId);
+      this.event(taskId, attemptId, 'task.updated', {
+        state: 'RUNNING',
+        questionId: questionId ?? null,
+        resumedFromSlotQueue: true,
+      }, { runId: taskRow.run });
+      return { claimed: true, stale: false, task: this.get(taskId) };
+    });
+  }
+
+  resolvePendingQuestionsForTask(taskId, status = 'cancelled', reason = '任务已结束，提问已关闭。') {
+    if (!taskId) return 0;
+    const safeStatus = ['cancelled', 'interrupted', 'expired'].includes(status) ? status : 'interrupted';
+    const safeReason = redactText(String(reason || '')).trim() || '提问已关闭。';
+    const nowIso = new Date().toISOString();
+    return this.transaction(() => {
+      const rows = this.db.prepare(
+        "SELECT id, run_id, conversation_id, attempt_id FROM sa_task_questions WHERE task_id=? AND status='pending'"
+      ).all(taskId);
+      if (!rows.length) return 0;
+      this.db.prepare(
+        "UPDATE sa_task_questions SET status=?, resolution_reason=?, resolved_at=?, updated=? WHERE task_id=? AND status='pending'"
+      ).run(safeStatus, safeReason, nowIso, nowIso, taskId);
+      for (const r of rows) {
+        this.event(taskId, r.attempt_id, 'task.question_resolved', {
+          questionId: r.id,
+          runId: r.run_id,
+          conversationId: r.conversation_id ?? null,
+          status: safeStatus,
+          reason: safeReason,
+        }, { runId: r.run_id });
+      }
+      return rows.length;
+    });
+  }
+
+  markTaskQuestionInterrupted(questionId, reason = '执行进程已退出，待答复提问已中断。') {
+    if (!questionId) return null;
+    const safeReason = redactText(String(reason || '')).trim();
+    const nowIso = new Date().toISOString();
+    return this.transaction(() => {
+      const row = this.db.prepare('SELECT id, run_id, conversation_id, task_id, attempt_id FROM sa_task_questions WHERE id=?').get(questionId);
+      if (!row) return null;
+      this.db.prepare(
+        "UPDATE sa_task_questions SET status='interrupted', resolution_reason=?, resolved_at=?, updated=? WHERE id=?"
+      ).run(safeReason, nowIso, nowIso, questionId);
+      this.event(row.task_id, row.attempt_id, 'task.question_resolved', {
+        questionId: row.id,
+        runId: row.run_id,
+        conversationId: row.conversation_id ?? null,
+        status: 'interrupted',
+        reason: safeReason,
+      }, { runId: row.run_id });
+      return this.getTaskQuestion(questionId);
     });
   }
 
@@ -5115,7 +5671,16 @@ export class TaskStore {
           AND COALESCE(c.archived, 0) = 0
       `).get()?.cnt || 0,
     );
-    return apCount + delCount + failCount + wfInputCount;
+    const taskQuestionCount = Number(
+      this.db.prepare(`
+        SELECT COUNT(DISTINCT q.id) AS cnt
+        FROM sa_task_questions q
+        LEFT JOIN sa_conversations c ON c.id = q.conversation_id
+        WHERE q.status = 'pending'
+          AND COALESCE(c.archived, 0) = 0
+      `).get()?.cnt || 0,
+    );
+    return apCount + delCount + failCount + wfInputCount + taskQuestionCount;
   }
 
   /**
