@@ -1362,7 +1362,10 @@ function switchView(target, settingsSection = null) {
     // Role Skills picker needs the current project's skill list.
     void refreshSkills().then(() => { if (currentView === 'roles') renderRolesView(); });
   }
-  if (target === 'team') renderTeamMatrix();
+  if (target === 'team') {
+    rolesPanel.syncTeamBusyState?.();
+    renderTeamMatrix();
+  }
   if (target === 'canvas') {
     const canvasCtrl = ensureConversationCanvas();
     if (canvasCtrl) canvasCtrl.open(canvasFocusConvId || active);
@@ -3465,6 +3468,7 @@ const rolesPanel = window.createRolesPanel({
   setExcluded: val => { excluded = val; },
   getTeam: () => team(),
   getReplyingCount: () => replyingConversations.size,
+  isTeamBusy: () => replyingConversations.size > 0 || drafts.some(d => isConversationBusy(d)),
   getCurrentView: () => currentView,
   getInstalledSkills: () => installedSkills || [],
   scan: () => scan(),
@@ -3476,6 +3480,7 @@ const rolesPanel = window.createRolesPanel({
   setConfirmDialogBusy: (...args) => setConfirmDialogBusy(...args),
   closeConfirmDialog: (...args) => closeConfirmDialog(...args),
   cleanIpcError: (...args) => cleanIpcError(...args),
+  switchView: (...args) => switchView(...args),
 });
 
 function displayTeam() {
@@ -16871,6 +16876,7 @@ function displayDrafts(opts = {}) {
   if (currentView === 'canvas' && conversationCanvas) {
     conversationCanvas.refresh({ preserveViewport: true });
   }
+  rolesPanel.syncTeamBusyState?.();
 }
 
 el('search-threads').addEventListener('compositionstart', () => {
@@ -17889,6 +17895,7 @@ function applyHistoryRecords(records = []) {
   if (currentView === 'canvas' && conversationCanvas) {
     conversationCanvas.refresh({ preserveViewport: true });
   }
+  rolesPanel.syncTeamBusyState?.();
 }
 
 function computeQueueStateSig(draft) {
@@ -18122,6 +18129,7 @@ async function flushPendingRunSyncs() {
     }
 
     renderSidebarThreads();
+    rolesPanel.syncTeamBusyState?.();
     if (currentView === 'canvas' && conversationCanvas) {
       conversationCanvas.refresh({ preserveViewport: true });
     }
@@ -18219,6 +18227,7 @@ window.desktop.onRuntimeEvent(evt => {
       conversationCanvas.refresh({ preserveViewport: true });
     }
     scheduleSidebarRender();
+    rolesPanel.syncTeamBusyState?.();
     return;
   }
 

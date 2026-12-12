@@ -70,6 +70,22 @@
   }) {
     let toastTimer = null;
     let modelFetchSeq = 0;
+    let modelTestSeq = 0;
+    let activeTestSeq = 0;
+    let modelFormEditVersion = 0;
+    let hasLoadedModelForm = false;
+    let isSavingModel = false;
+    let isClearingKey = false;
+    let modelFormDirty = false;
+    let modelInputUserDirty = false;
+    let activeSettingsSection = 'general';
+    let returnToModelsFromAgents = false;
+    let lastAcpExecutableCount = null;
+    let pendingDeleteAgentId = null;
+    let securitySaveSeq = 0;
+    let securityPendingCount = 0;
+    let securitySaveQueue = Promise.resolve();
+    const pendingSecurityValues = new Map();
     const cliCommandHintByAgent = new Map();
     const settingsAgentModelPickers = [];
     let setDuoLeadModelPicker = null;
@@ -107,6 +123,212 @@
         div.append(dt, dd);
         kv.append(div);
       }
+    }
+
+    const SECURITY_RUNTIME_MODE_LABELS = {
+      'approval-required': '监督（只读放行，其余逐条确认）',
+      'auto-accept-edits': '自动改文件（改文件放行，命令确认）',
+      auto: '自动（常规命令放行，高危确认）',
+      'full-access': '完全放行（硬红线仍需确认）',
+    };
+
+    const SECURITY_CONTROL_BINDINGS = [
+      { id: 'set-default-runtime-mode', key: 'defaultRuntimeMode', kind: 'select', read: s => normalizeRuntimeModeValue(s.defaultRuntimeMode) },
+      { id: 'set-default-interaction-mode', key: 'defaultInteractionMode', kind: 'select', read: s => normalizeInteractionModeValue(s.defaultInteractionMode) },
+      { id: 'set-autopilot-mode', key: 'autopilotMode', kind: 'checkbox', read: s => Boolean(s.autopilotMode) },
+      { id: 'set-auto-accept-delivery', key: 'autoAcceptDelivery', kind: 'checkbox', read: s => Boolean(s.autoAcceptDelivery) },
+      { id: 'set-approval-ttl', key: 'approvalTtlMin', kind: 'input', read: s => String(s.approvalTtlMin) },
+      { id: 'set-cancel-grace', key: 'cancelGraceSec', kind: 'input', read: s => String(s.cancelGraceSec) },
+      { id: 'set-acp-max-concurrency', key: 'acpMaxConcurrencyPerAgent', kind: 'input', read: s => String(s.acpMaxConcurrencyPerAgent ?? 1) },
+      { id: 'set-acp-min-interval', key: 'acpMinIntervalSec', kind: 'input', read: s => String(s.acpMinIntervalSec ?? 3) },
+      { id: 'set-acp-max-rph', key: 'acpMaxRequestsPerHour', kind: 'input', read: s => String(s.acpMaxRequestsPerHour ?? 30) },
+      { id: 'set-acp-cooldown-min', key: 'acpCooldownOnRateLimitMin', kind: 'input', read: s => String(s.acpCooldownOnRateLimitMin ?? 15) },
+    ];
+
+    function showSecurityPolicyStatus(text = '', { error = false } = {}) {
+      const node = el('security-policy-status');
+      if (!node) return;
+      node.textContent = text;
+      node.classList.toggle('is-error', Boolean(error && text));
+      node.classList.toggle('hidden', !text);
+    }
+
+    function syncSecurityControlsLockState() {
+      const locked = securityPendingCount > 0;
+      for (const spec of SECURITY_CONTROL_BINDINGS) {
+        const node = el(spec.id);
+        if (node) node.disabled = locked;
+      }
+    }
+
+    function syncSecurityPolicyControls({ respectPending = true } = {}) {
+      const appSettings = getAppSettings();
+      for (const spec of SECURITY_CONTROL_BINDINGS) {
+        const node = el(spec.id);
+        if (!node) continue;
+        const pending = respectPending ? pendingSecurityValues.get(spec.key) : null;
+        if (spec.kind === 'checkbox') {
+          node.checked = pending ? Boolean(pending.value) : Boolean(spec.read(appSettings));
+        } else {
+          node.value = pending ? String(pending.value) : String(spec.read(appSettings));
+        }
+      }
+      syncSecurityControlsLockState();
+    }
+
+    function renderSecurityPolicySummary() {
+      const appSettings = getAppSettings();
+      const runtimeMode = normalizeRuntimeModeValue(appSettings.defaultRuntimeMode);
+      const interactionMode = normalizeInteractionModeValue(appSettings.defaultInteractionMode);
+      const autopilot = Boolean(appSettings.autopilotMode);
+      const autoAccept = Boolean(appSettings.autoAcceptDelivery);
+      const requireMerge = appSettings.requireMergeApproval !== false;
+
+      const mergePill = el('security-merge-approval-pill');
+      if (mergePill) {
+        if (requireMerge && !autopilot) {
+          mergePill.textContent = '配置：开启 · 生效：需人工审批';
+          mergePill.className = 'pill info';
+        } else if (requireMerge && autopilot) {
+          mergePill.textContent = '配置：开启 · 无人值守时普通任务自动合并（/orchestration 仍审批）';
+          mergePill.className = 'pill warn';
+        } else {
+          mergePill.textContent = '配置：关闭 · 生效：普通任务自动合并（/orchestration 仍审批）';
+          mergePill.className = 'pill warn';
+        }
+      }
+
+      const relationNote = el('security-policy-relation-note');
+      if (relationNote) {
+        let noteText = '';
+        let tone = '';
+        if (autopilot && interactionMode === 'plan') {
+          noteText = 'Plan 优先：尽管开启了无人值守，默认交互模式为「仅规划（Plan）」时仍阻止写文件与命令，不会提升为完全放行。';
+          tone = 'info';
+        } else if (autopilot) {
+          noteText = '无人值守已开启：新建非 Plan 会话、普通委派与 Duo 将提升为完全放行、无冲突自动本地合并并隐含自动验收；原生 /orchestration 与硬红线仍强制人工确认。';
+          tone = 'warn';
+        } else if (autoAccept) {
+          noteText = '自动验收已开启：普通委派通过审查且无待审批后自动归档，合并审批仍遵循「工作区与 Git」设置；原生 /orchestration 仍需人工验收。';
+          tone = 'info';
+        }
+        relationNote.textContent = noteText;
+        relationNote.className = `security-inline-note${tone ? ` is-${tone}` : ''}${noteText ? '' : ' hidden'}`;
+      }
+
+      const overview = el('security-policy-overview');
+      if (!overview) return;
+
+      const effectivePerm = interactionMode === 'plan'
+        ? '仅规划（Plan 优先，阻止改文件与命令）'
+        : (autopilot
+            ? `无人值守提升 → 完全放行（原默认：${SECURITY_RUNTIME_MODE_LABELS[runtimeMode] || runtimeMode}）`
+            : (SECURITY_RUNTIME_MODE_LABELS[runtimeMode] || runtimeMode));
+      const permTone = interactionMode === 'plan'
+        ? 'info'
+        : (autopilot || runtimeMode === 'full-access' ? 'warn' : 'ok');
+
+      const effectiveMerge = autopilot
+        ? '普通任务自动本地合并（脏工作区/冲突降级审批）'
+        : (requireMerge ? '需人工确认合并' : '普通任务自动本地合并（冲突降级审批）');
+      const mergeTone = (!autopilot && requireMerge) ? 'ok' : 'warn';
+
+      const effectiveAccept = (autopilot || autoAccept)
+        ? (autopilot && !autoAccept ? '由无人值守自动验收（检查通过后）' : '通过检查后自动验收归档')
+        : '需人工验收确认';
+      const acceptTone = (autopilot || autoAccept) ? 'warn' : 'ok';
+
+      const items = [
+        { k: '当前默认权限', v: effectivePerm, tone: permTone },
+        { k: '本地合并审批', v: effectiveMerge, tone: mergeTone },
+        { k: '工程交付验收', v: effectiveAccept, tone: acceptTone },
+        {
+          k: '作用范围与 /orchestration 例外',
+          v: '默认作用于新会话、普通委派与 Duo（会话底部可临时覆盖）。原生 /orchestration 强制禁用无人值守，合并与验收始终人工确认；git push / 越界写入 / 破坏性清除永不自动放行。',
+          tone: 'scope',
+          wide: true,
+        },
+      ];
+
+      overview.replaceChildren(...items.map(item => {
+        const cell = document.createElement('div');
+        cell.className = `security-overview-cell${item.wide ? ' is-wide' : ''}`;
+        const labelEl = document.createElement('span');
+        labelEl.className = 'security-overview-label';
+        labelEl.textContent = item.k;
+        const valEl = document.createElement('span');
+        valEl.className = `security-overview-value is-${item.tone}`;
+        valEl.textContent = item.v;
+        cell.append(labelEl, valEl);
+        return cell;
+      }));
+    }
+
+    function updateSecurityPolicySetting(patch, { label = '安全策略' } = {}) {
+      const reqSeq = ++securitySaveSeq;
+      const patchKeys = Object.keys(patch || {});
+      const startingFreshBurst = securityPendingCount === 0;
+      securityPendingCount += 1;
+      for (const key of patchKeys) {
+        pendingSecurityValues.set(key, { value: patch[key], seq: reqSeq });
+      }
+      syncSecurityControlsLockState();
+      if (startingFreshBurst || !el('security-policy-status')?.classList.contains('is-error')) {
+        showSecurityPolicyStatus(`正在保存「${label}」…`);
+      }
+
+      const runTask = async () => {
+        try {
+          const saved = await desktop.saveSettings(patch);
+          setAppSettings(saved);
+          for (const key of patchKeys) {
+            if (pendingSecurityValues.get(key)?.seq === reqSeq) {
+              pendingSecurityValues.delete(key);
+            }
+          }
+          applyAppearance(saved);
+          renderSettingsPanel();
+          displayDrafts();
+          notifyPluginViewSubscribers({ type: 'host.context_changed', context: getCurrentPluginHostContext() });
+          if (securityPendingCount <= 1) {
+            if (!el('security-policy-status')?.classList.contains('is-error')) {
+              showSecurityPolicyStatus('');
+            }
+            showSettingsToast('✓ 已保存');
+          }
+          return saved;
+        } catch (err) {
+          for (const key of patchKeys) {
+            if (pendingSecurityValues.get(key)?.seq === reqSeq) {
+              pendingSecurityValues.delete(key);
+            }
+          }
+          syncSecurityPolicyControls();
+          renderSecurityPolicySummary();
+          syncComposerModeControls();
+          const detail = cleanIpcError(err, '写入配置失败');
+          showSecurityPolicyStatus(`保存「${label}」失败（${detail}），已恢复为当前生效策略。`, { error: true });
+          showSettingsToast('保存失败，已恢复原值');
+          return getAppSettings();
+        } finally {
+          securityPendingCount = Math.max(0, securityPendingCount - 1);
+          if (securityPendingCount === 0) {
+            syncSecurityPolicyControls({ respectPending: false });
+            renderSecurityPolicySummary();
+            syncComposerModeControls();
+            const statusEl = el('security-policy-status');
+            if (statusEl && !statusEl.classList.contains('is-error') && !statusEl.classList.contains('hidden')) {
+              showSecurityPolicyStatus('');
+            }
+          } else {
+            syncSecurityControlsLockState();
+          }
+        }
+      };
+
+      const nextPromise = securitySaveQueue.then(runTask, runTask);
+      securitySaveQueue = nextPromise.catch(() => {});
+      return nextPromise;
     }
 
     function ensureDuoSettingsModelPickers() {
@@ -290,18 +512,6 @@
       el('set-auto-dispatch').checked = Boolean(appSettings.autoDispatchReady);
 
       el('set-default-mode').value = appSettings.defaultTaskMode;
-      if (el('set-default-runtime-mode')) {
-        el('set-default-runtime-mode').value = normalizeRuntimeModeValue(appSettings.defaultRuntimeMode);
-      }
-      if (el('set-default-interaction-mode')) {
-        el('set-default-interaction-mode').value = normalizeInteractionModeValue(appSettings.defaultInteractionMode);
-      }
-      if (el('set-autopilot-mode')) {
-        el('set-autopilot-mode').checked = Boolean(appSettings.autopilotMode);
-      }
-      if (el('set-auto-accept-delivery')) {
-        el('set-auto-accept-delivery').checked = Boolean(appSettings.autoAcceptDelivery);
-      }
       syncComposerModeControls();
       el('set-wt-mode').value = appSettings.worktreeRootMode;
       el('set-wt-dir-desc').textContent = appSettings.worktreeRootMode === 'custom' && appSettings.customWorktreeDir
@@ -311,13 +521,9 @@
       el('set-require-merge-approval').checked = Boolean(appSettings.requireMergeApproval);
       el('set-preserve-failed').checked = Boolean(appSettings.preserveFailedWorktree);
 
-      el('set-approval-ttl').value = String(appSettings.approvalTtlMin);
-      el('set-cancel-grace').value = String(appSettings.cancelGraceSec);
-      if (el('set-acp-max-concurrency')) el('set-acp-max-concurrency').value = String(appSettings.acpMaxConcurrencyPerAgent ?? 1);
-      if (el('set-acp-min-interval')) el('set-acp-min-interval').value = String(appSettings.acpMinIntervalSec ?? 3);
-      if (el('set-acp-max-rph')) el('set-acp-max-rph').value = String(appSettings.acpMaxRequestsPerHour ?? 30);
-      if (el('set-acp-cooldown-min')) el('set-acp-cooldown-min').value = String(appSettings.acpCooldownOnRateLimitMin ?? 15);
+      syncSecurityPolicyControls();
       renderInspectorPolicySummary();
+      renderSecurityPolicySummary();
       renderRecentProjects();
       renderDuoSettingsSection();
     }
@@ -338,6 +544,200 @@
       }
     }
 
+    function getCurrentFormSnapshot() {
+      const provider = el('sm-provider')?.value || 'openai';
+      const hint = PROVIDER_HINTS[provider] || PROVIDER_HINTS.openai;
+      return {
+        provider,
+        model: String(el('sm-model')?.value || '').trim(),
+        baseUrl: hint.showUrl ? String(el('sm-base-url')?.value || '').trim() : '',
+        apiMode: hint.showApiMode ? (el('sm-api-mode')?.value || hint.defaultApiMode) : hint.defaultApiMode,
+      };
+    }
+
+    function isModelFormDirtyAgainstSaved(settings = getLastModelSettings()) {
+      if (!settings) return false;
+      const cur = getCurrentFormSnapshot();
+      const savedProvider = settings.provider || 'openai';
+      const savedHint = PROVIDER_HINTS[savedProvider] || PROVIDER_HINTS.openai;
+      const savedModel = String(settings.model || '').trim();
+      const savedBaseUrl = savedHint.showUrl ? String(settings.baseUrl || '').trim() : '';
+      const savedApiMode = savedHint.showApiMode ? (settings.apiMode || savedHint.defaultApiMode) : savedHint.defaultApiMode;
+      return cur.provider !== savedProvider
+        || cur.model !== savedModel
+        || cur.baseUrl !== savedBaseUrl
+        || cur.apiMode !== savedApiMode;
+    }
+
+    function getProviderKeyReady(settings, provider) {
+      const statuses = settings?.providerStatuses || {};
+      const info = statuses[provider] || null;
+      if (provider === 'acp') {
+        const avail = info?.availableCount ?? lastAcpExecutableCount ?? 0;
+        return Boolean((settings?.provider === 'acp' && settings?.hasKey) || avail > 0);
+      }
+      if (info && typeof info.hasKey === 'boolean') return info.hasKey;
+      if (settings?.provider === provider) return Boolean(settings.hasKey);
+      return false;
+    }
+
+    const SHORT_PROVIDER_LABELS = {
+      openai: 'OpenAI',
+      anthropic: 'Anthropic',
+      deepseek: 'DeepSeek',
+      'openai-compatible': '兼容 API',
+    };
+
+    function isSavedModelConfigReady(settings = getLastModelSettings()) {
+      const s = settings || {};
+      const provider = s.provider || 'openai';
+      return Boolean(String(s.model || '').trim())
+        && (Boolean(s.hasKey) || (provider === 'openai-compatible' && Boolean(s.isLoopback)));
+    }
+
+    function syncModelActionButtons(settings = getLastModelSettings()) {
+      const s = settings || {};
+      const mutating = isSavingModel || isClearingKey;
+      const testing = activeTestSeq > 0 && activeTestSeq === modelTestSeq;
+      const formProvider = el('sm-provider')?.value || s.provider || 'openai';
+      const formHint = PROVIDER_HINTS[formProvider] || PROVIDER_HINTS.openai;
+      const formIsAcp = formProvider === 'acp';
+      const providerInfo = s.providerStatuses?.[formProvider] || null;
+      const formKeySource = providerInfo?.source
+        || ((s.provider === formProvider && s.hasKey) ? 'keychain' : 'none');
+
+      if (el('sm-save')) el('sm-save').disabled = mutating;
+      if (el('sm-enter-key')) {
+        const enterTitle = `录入或更新 ${formHint.label} API Key（将同时保存当前表单中的提供方、模型与 Base URL）`;
+        el('sm-enter-key').disabled = mutating;
+        el('sm-enter-key').title = enterTitle;
+        el('sm-enter-key').setAttribute('aria-label', enterTitle);
+      }
+      if (el('sm-test')) el('sm-test').disabled = mutating || testing;
+
+      const clearBtn = el('sm-clear-key');
+      if (clearBtn) {
+        const shortLabel = SHORT_PROVIDER_LABELS[formProvider] || formHint.label;
+        const hasKeychainKey = !formIsAcp && formKeySource === 'keychain';
+        clearBtn.textContent = `清除 ${shortLabel} 密钥`;
+        clearBtn.classList.toggle('hidden', !hasKeychainKey);
+        clearBtn.disabled = mutating || !hasKeychainKey;
+        const clearTitle = formKeySource === 'env'
+          ? `当前 ${formHint.label} 密钥由环境变量${providerInfo?.envVar ? `（${providerInfo.envVar}）` : ''}提供，应用内无法删除`
+          : `仅清除 ${formHint.label} 保存在本机钥匙串中的 API Key，不影响环境变量与其他未保存表单项`;
+        clearBtn.title = clearTitle;
+        clearBtn.setAttribute('aria-label', clearTitle);
+      }
+    }
+
+    function markModelFormEdited() {
+      modelFormEditVersion += 1;
+      modelTestSeq += 1;
+      syncModelActionButtons();
+    }
+
+    function syncModelEffectiveAndNextStep(settings = getLastModelSettings()) {
+      const s = settings || {};
+      const savedProvider = s.provider || 'openai';
+      const savedHint = PROVIDER_HINTS[savedProvider] || PROVIDER_HINTS.openai;
+      const savedIsAcp = savedProvider === 'acp';
+      const savedModel = String(s.model || '').trim();
+      const savedReady = isSavedModelConfigReady(s);
+      const savedProviderInfo = s.providerStatuses?.[savedProvider] || null;
+
+      const dot = el('sm-effective-dot');
+      const summary = el('sm-effective-summary');
+      const dirtyBadge = el('sm-dirty-badge');
+      const dirty = isModelFormDirtyAgainstSaved(s);
+      modelFormDirty = dirty;
+
+      if (dot) {
+        dot.classList.toggle('is-ready', savedReady);
+        dot.classList.toggle('is-pending', !savedReady);
+      }
+      if (summary) {
+        let text;
+        if (!savedReady) {
+          if (savedIsAcp) {
+            text = savedModel
+              ? `当前生效：本地 ACP · ${s.acpAgent?.name || savedModel}（尚未检测到可执行 CLI · 未就绪）`
+              : '当前生效：本地 ACP（尚未选择主 Agent · 未就绪）';
+          } else if (!savedModel && s.hasKey) {
+            const keyNote = savedProviderInfo?.source === 'env' ? '环境变量密钥' : '密钥已存';
+            text = `当前生效：${savedHint.label}（${keyNote}，尚未填写模型 · 未就绪）`;
+          } else if (savedModel && !s.hasKey) {
+            text = `当前生效：${savedHint.label} · ${savedModel}（缺少密钥 · 未就绪）`;
+          } else {
+            text = '当前生效：尚未完成模型配置（未就绪）';
+          }
+        } else if (savedIsAcp) {
+          const acpLabel = s.acpAgent?.name || savedModel;
+          const acpModel = s.acpAgent?.model ? ` · ${s.acpAgent.model}` : '';
+          text = `当前生效：本地 ACP · ${acpLabel}${acpModel}（免 Key）`;
+        } else {
+          const keyNote = s.hasKey
+            ? (savedProviderInfo?.source === 'env' ? '环境变量密钥' : '密钥已存')
+            : '本机环回免 Key';
+          text = `当前生效：${savedHint.label} · ${savedModel}（${keyNote}）`;
+        }
+        summary.textContent = text;
+        summary.title = text;
+      }
+      if (dirtyBadge) {
+        dirtyBadge.textContent = dirty ? '未保存更改' : (savedReady ? '已生效' : '未就绪');
+        dirtyBadge.className = 'pill sm-dirty-badge ' + (dirty ? 'warn' : (savedReady ? 'success' : ''));
+      }
+
+      const formProvider = el('sm-provider')?.value || savedProvider;
+      const formHint = PROVIDER_HINTS[formProvider] || PROVIDER_HINTS.openai;
+      const formIsAcp = formProvider === 'acp';
+      const formModel = String(el('sm-model')?.value || '').trim();
+      const formUrl = String(el('sm-base-url')?.value || '').trim();
+      const formUrlLoopback = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(formUrl);
+      const formHasKey = getProviderKeyReady(s, formProvider);
+      const acpCount = lastAcpExecutableCount !== null
+        ? lastAcpExecutableCount
+        : (s.providerStatuses?.acp?.availableCount ?? (getAgents() || []).filter(a => a.nativeAcp && a.canExecute).length);
+
+      syncModelActionButtons(s);
+
+      const nextBox = el('sm-next-step');
+      const nextText = el('sm-next-step-text');
+      const gotoAgentsBtn = el('sm-goto-agents-btn');
+      if (nextBox && nextText && gotoAgentsBtn) {
+        if (formIsAcp && acpCount === 0) {
+          nextText.textContent = '本机尚无可执行 ACP Agent：请先前往「本地 Agent」添加并检测/登录 CLI，再返回此处完成保存。';
+          gotoAgentsBtn.classList.remove('hidden');
+          nextBox.classList.remove('hidden');
+        } else if (!formIsAcp && !formHasKey && !(formProvider === 'openai-compatible' && formUrlLoopback)) {
+          nextText.textContent = `下一步：点击下方「录入 API Key」保存 ${formHint.label} 密钥（会同时保存当前表单中的提供方、模型与 Base URL）；若未填写模型，请随后补全并保存。`;
+          gotoAgentsBtn.classList.add('hidden');
+          nextBox.classList.remove('hidden');
+        } else if (!formModel) {
+          nextText.textContent = formIsAcp
+            ? '下一步：从可用列表中选择一个可执行 ACP Agent，然后点击「保存配置」。'
+            : '下一步：从下拉列表选择或手动输入模型 ID，然后点击「保存配置」。';
+          gotoAgentsBtn.classList.add('hidden');
+          nextBox.classList.remove('hidden');
+        } else if (dirty) {
+          nextText.textContent = '当前表单包含未保存修改，点击「保存配置」后生效并用于对话与连接测试。';
+          gotoAgentsBtn.classList.add('hidden');
+          nextBox.classList.remove('hidden');
+        } else {
+          gotoAgentsBtn.classList.add('hidden');
+          nextBox.classList.add('hidden');
+        }
+      }
+
+      const modelInput = el('sm-model');
+      if (modelInput) modelInput.title = modelInput.value || '';
+      const modelSelect = el('sm-model-select');
+      if (modelSelect) {
+        const selOpt = modelSelect.options?.[modelSelect.selectedIndex];
+        modelSelect.title = selOpt?.textContent || '';
+      }
+    }
+
     function syncSettingsModelFields(provider, preserveValues = true) {
       const hint = PROVIDER_HINTS[provider] || PROVIDER_HINTS.openai;
       const isAcp = Boolean(hint.isAcp);
@@ -348,23 +748,21 @@
       el('sm-api-row').classList.toggle('hidden', !hint.showApiMode);
       if (el('sm-model-id-row')) el('sm-model-id-row').classList.toggle('hidden', isAcp);
       el('sm-enter-key').classList.toggle('hidden', isAcp);
-      el('sm-clear-key').classList.toggle('hidden', isAcp);
       if (el('sm-models-label')) {
         el('sm-models-label').textContent = isAcp ? '选择主 ACP Agent（免 API Key）' : '可用模型列表';
       }
-      el('sm-test').textContent = isAcp ? '测试 ACP 握手' : '测试连接';
+      el('sm-test').textContent = isAcp ? '测试已生效握手' : '测试已生效连接';
       if (!preserveValues) {
         el('sm-api-mode').value = hint.defaultApiMode;
         if (!hint.showUrl) el('sm-base-url').value = '';
       }
+      syncModelEffectiveAndNextStep();
     }
 
-    function syncSettingsModelForm(settings, statusText) {
-      const provider = settings.provider || 'openai';
-      const hint = PROVIDER_HINTS[provider] || PROVIDER_HINTS.openai;
-      const statuses = settings.providerStatuses || {};
-
+    function renderProviderSelectOptions(settings, selectedProvider) {
+      const statuses = settings?.providerStatuses || {};
       const providerSelect = el('sm-provider');
+      if (!providerSelect) return;
       const readyGroup = document.createElement('optgroup');
       readyGroup.label = '已就绪';
       const unconfiguredGroup = document.createElement('optgroup');
@@ -374,14 +772,14 @@
         const info = statuses[id] || { hasKey: false, source: 'none' };
         const opt = document.createElement('option');
         opt.value = id;
-        const isReadyProvider = info.hasKey || id === provider;
+        const isReadyProvider = info.hasKey || id === selectedProvider;
         const badge = info.source === 'acp'
           ? `免 Key · ${info.availableCount || 0} 个可用`
           : info.source === 'keychain'
-            ? '✓ Keychain 已存'
+            ? '已存 Keychain'
             : info.source === 'env'
-              ? '✓ 环境变量'
-              : (id === 'acp' ? '未手动添加' : '未配置 Key');
+              ? '环境变量'
+              : (id === 'acp' ? '未添加可执行实例' : '未配置 Key');
         opt.textContent = `${meta.label}（${badge}）`;
         if (isReadyProvider) readyGroup.append(opt);
         else unconfiguredGroup.append(opt);
@@ -390,16 +788,25 @@
       if (readyGroup.children.length) groupsToMount.push(readyGroup);
       if (unconfiguredGroup.children.length) groupsToMount.push(unconfiguredGroup);
       providerSelect.replaceChildren(...groupsToMount);
+      providerSelect.value = selectedProvider;
+    }
 
-      providerSelect.value = provider;
+    function syncSettingsModelForm(settings, statusText) {
+      const provider = settings.provider || 'openai';
+      const hint = PROVIDER_HINTS[provider] || PROVIDER_HINTS.openai;
+      renderProviderSelectOptions(settings, provider);
+
       el('sm-model').value = settings.model || '';
       el('sm-base-url').value = settings.baseUrl || '';
       el('sm-api-mode').value = settings.apiMode || hint.defaultApiMode;
+      modelInputUserDirty = false;
+      modelFormDirty = false;
       syncSettingsModelFields(provider, true);
       el('sm-status').textContent = statusText;
       if (settings.model && [...el('sm-model-select').options].some(o => o.value === settings.model)) {
         el('sm-model-select').value = settings.model;
       }
+      syncModelEffectiveAndNextStep(settings);
     }
 
     function displaySettings(settings, opts = {}) {
@@ -421,54 +828,117 @@
           `提供方: ${hint.label}\n模型: ${settings.model || '未配置'}\n密钥: ${settings.hasKey ? '已安全配置' : (provider === 'openai-compatible' && settings.isLoopback ? '本机环回免 Key' : '未配置')}`;
       }
 
+      const activeProviderInfo = settings.providerStatuses?.[provider] || null;
+      const activeEnvName = activeProviderInfo?.envVar ? ` ${activeProviderInfo.envVar}` : '';
       const statusText = isAcp
-        ? (settings.hasKey
-            ? `✓ 已启用本地 ACP：${settings.acpAgent?.name || settings.model}${settings.acpAgent?.model ? ` · ${settings.acpAgent.model}` : ''}（免 API Key）`
-            : '请选择一个本机已安装且可执行的 ACP Agent 及模型')
+        ? (isReady
+            ? `已生效本地 ACP：${settings.acpAgent?.name || settings.model}${settings.acpAgent?.model ? ` · ${settings.acpAgent.model}` : ''}（免 API Key）`
+            : '尚未启用可执行本地 ACP Agent（未就绪）')
         : settings.hasKey
-          ? `✓ ${hint.label} API Key 已安全配置`
+          ? (!String(settings.model || '').trim()
+              ? `${hint.label} 密钥已就绪，但尚未填写模型 ID（未就绪）`
+              : activeProviderInfo?.source === 'env'
+                ? `${hint.label} 正在使用环境变量${activeEnvName}提供的 API Key（应用内无法删除环境变量）`
+                : `${hint.label} API Key 已安全保存（不回显明文）`)
           : provider === 'openai-compatible' && settings.isLoopback
-            ? '✓ 本机环回端点可免 Key 使用（如需鉴权可录入 API Key）'
-            : `等待配置 ${hint.label} API Key（点击「录入 API Key」）`;
+            ? (String(settings.model || '').trim()
+                ? '本机环回端点可免 Key 使用（如需鉴权可录入 API Key）'
+                : '本机环回端点免 Key，请填写模型 ID 后保存生效（未就绪）')
+            : `尚未配置 ${hint.label} API Key（未就绪）`;
 
-      syncSettingsModelForm(settings, statusText);
+      const shouldSyncForm = opts.forceSyncForm === true
+        || (opts.preserveForm !== true && (!hasLoadedModelForm || !modelFormDirty));
+      if (shouldSyncForm) {
+        hasLoadedModelForm = true;
+        modelTestSeq += 1;
+        syncSettingsModelForm(settings, statusText);
+      } else {
+        const currentFormProvider = el('sm-provider')?.value || provider;
+        renderProviderSelectOptions(settings, currentFormProvider);
+        syncModelEffectiveAndNextStep(settings);
+      }
       if (!opts.skipCatalogRefresh) {
         void refreshComposerModels();
       }
     }
 
     async function saveFromSettingsModels(replaceKey) {
-      if (!replaceKey && !el('settings-model-form').reportValidity()) return;
-      if (replaceKey && el('sm-base-url').required && !el('sm-base-url').reportValidity()) return;
-      el('sm-save').disabled = el('sm-enter-key').disabled = el('sm-test').disabled = true;
+      if (isSavingModel || isClearingKey) return null;
+      if (!replaceKey && !el('settings-model-form').reportValidity()) return null;
+      if (replaceKey && el('sm-base-url').required && !el('sm-base-url').reportValidity()) return null;
+      const submitSnapshot = getCurrentFormSnapshot();
+      const submitProvider = submitSnapshot.provider;
+      const submitHint = PROVIDER_HINTS[submitProvider] || PROVIDER_HINTS.openai;
+      if (!replaceKey && !submitSnapshot.model) {
+        el('sm-status').textContent = '请先选择或填写模型 ID 后再保存配置（当前未就绪）。';
+        return null;
+      }
+
+      const submitVersion = modelFormEditVersion;
+      isSavingModel = true;
+      modelTestSeq += 1;
+      syncModelActionButtons();
       try {
-        const provider = el('sm-provider').value;
-        const hint = PROVIDER_HINTS[provider] || PROVIDER_HINTS.openai;
         const saved = await desktop.saveModel({
-          provider,
-          model: el('sm-model').value.trim(),
-          baseUrl: hint.showUrl ? el('sm-base-url').value.trim() : '',
-          apiMode: hint.showApiMode ? el('sm-api-mode').value : hint.defaultApiMode,
+          provider: submitSnapshot.provider,
+          model: submitSnapshot.model,
+          baseUrl: submitSnapshot.baseUrl,
+          apiMode: submitSnapshot.apiMode,
           replaceKey,
         });
-        displaySettings(saved);
-        showSettingsToast(replaceKey ? '✓ 密钥已保存' : '✓ 模型已保存');
-        if (replaceKey) void loadProviderModels({ autoSelect: true });
+        const editedDuringSave = modelFormEditVersion !== submitVersion;
+        const savedReady = isSavedModelConfigReady(saved);
+        const savedHint = PROVIDER_HINTS[saved?.provider || submitProvider] || submitHint;
+        const savedModel = String(saved?.model || '').trim();
+
+        if (!editedDuringSave) {
+          modelFormDirty = false;
+          modelInputUserDirty = false;
+          displaySettings(saved, { forceSyncForm: true });
+          if (savedReady) {
+            showSettingsToast(replaceKey ? '✓ 密钥与配置已保存并生效' : '✓ 配置已保存并生效');
+          } else {
+            const notReadyReason = saved?.provider === 'acp'
+              ? '已保存本地 ACP 选择，但未检测到可执行 CLI（未就绪）'
+              : !savedModel
+                ? `${savedHint.label} 密钥及提供方已保存，但模型 ID 为空（未就绪）；请补全模型后保存。`
+                : `已保存 ${savedHint.label} · ${savedModel}，但缺少 API Key（未就绪）；请先录入 API Key。`;
+            el('sm-status').textContent = notReadyReason;
+            showSettingsToast(replaceKey ? '✓ 密钥已保存（未就绪，请补全模型）' : '已保存配置（未就绪）');
+          }
+        } else {
+          displaySettings(saved, { preserveForm: true });
+          showSettingsToast(savedReady
+            ? (replaceKey ? '✓ 上一次密钥与配置已保存（表单含新修改）' : '✓ 上一次提交已保存（表单含新修改）')
+            : (replaceKey ? '✓ 上一次密钥已保存（未就绪，表单含新修改）' : '上一次提交已保存（未就绪，表单含新修改）'));
+        }
+
+        const stillSameProviderAndUrl = el('sm-provider')?.value === submitProvider
+          && (submitHint.showUrl ? String(el('sm-base-url')?.value || '').trim() : '') === submitSnapshot.baseUrl;
+        if (replaceKey && stillSameProviderAndUrl) {
+          void loadProviderModels({ autoSelect: false });
+        }
+        return saved;
       } catch (error) {
-        const msg = String(error?.message || '');
-        el('sm-status').textContent = msg.includes('KEY_ENTRY_CANCELLED')
-          ? '已取消录入'
-          : msg.includes('INSECURE_BASE_URL')
-            ? 'Base URL 仅允许 https:// 或本机环回 http://127.0.0.1'
-            : msg.includes('INVALID_BASE_URL')
-              ? '请填写合法的 Base URL'
-              : '保存失败，请核对配置或系统钥匙串。';
+        if (modelFormEditVersion === submitVersion) {
+          const msg = String(error?.message || '');
+          el('sm-status').textContent = msg.includes('KEY_ENTRY_CANCELLED')
+            ? '已取消密钥录入，原有表单内容已保留'
+            : msg.includes('INSECURE_BASE_URL')
+              ? 'Base URL 仅允许 https:// 或本机环回 http://127.0.0.1'
+              : msg.includes('INVALID_BASE_URL')
+                ? '请填写合法的 Base URL'
+                : '保存失败，请核对配置或系统钥匙串后重试（表单内容已保留）。';
+        }
+        return null;
       } finally {
-        el('sm-save').disabled = el('sm-enter-key').disabled = el('sm-test').disabled = false;
+        isSavingModel = false;
+        syncModelActionButtons();
+        syncModelEffectiveAndNextStep();
       }
     }
 
-    async function loadProviderModels({ autoSelect = true, refresh = false } = {}) {
+    async function loadProviderModels({ autoSelect = false, refresh = false } = {}) {
       const seq = ++modelFetchSeq;
       const provider = el('sm-provider').value;
       const hint = PROVIDER_HINTS[provider] || PROVIDER_HINTS.openai;
@@ -478,43 +948,59 @@
 
       el('sm-refresh-models').disabled = true;
       hintEl.textContent = provider === 'acp'
-        ? '正在通过 ACP 协议探测本机可执行 Agent 及可用模型列表…'
-        : `正在从 ${hint.label} 自动获取可用模型列表…`;
+        ? '正在检测本机可执行 ACP Agent 列表…'
+        : `正在从 ${hint.label} 获取可用模型列表…`;
+
+      const isRequestStillCurrent = () => {
+        if (seq !== modelFetchSeq) return false;
+        if (el('sm-provider')?.value !== provider) return false;
+        const currentBaseUrl = hint.showUrl ? String(el('sm-base-url')?.value || '').trim() : '';
+        return currentBaseUrl === baseUrl;
+      };
 
       try {
         const res = await desktop.listModels({ provider, baseUrl, refresh });
-        if (seq !== modelFetchSeq) return;
+        if (!isRequestStillCurrent()) return;
 
         if (!res.ok) {
+          if (provider === 'acp') lastAcpExecutableCount = 0;
           select.replaceChildren();
           const opt = document.createElement('option');
           opt.value = '';
           opt.textContent = res.error === 'SUPERVISOR_KEY_REQUIRED'
-            ? '录入 API Key 后自动拉取模型列表'
-            : '未能自动拉取列表（可手动填写模型 ID）';
+            ? '请先录入 API Key 后拉取模型列表'
+            : '拉取失败（可点击刷新重试或手动填写）';
           select.append(opt);
           hintEl.textContent = res.error === 'SUPERVISOR_KEY_REQUIRED'
-            ? `请先点击「录入 API Key」保存 ${hint.label} 密钥，保存后将自动读取模型列表。`
-            : `拉取失败（${res.status ? `HTTP ${res.status} · ` : ''}${res.error || '请检查地址或密钥'}），仍可手动填写模型 ID。`;
+            ? `尚未配置 ${hint.label} API Key：请先点击「录入 API Key」，保存后可自动获取列表，或直接手动填写模型 ID。`
+            : `拉取失败（${res.status ? `HTTP ${res.status} · ` : ''}${res.error || '请检查地址或密钥'}），可点击「刷新」重试或手动填写模型 ID。`;
+          syncModelEffectiveAndNextStep();
           return;
         }
 
         const models = res.models || [];
+        const executableCount = provider === 'acp' ? models.filter(m => m.canExecute).length : models.length;
+        if (provider === 'acp') lastAcpExecutableCount = executableCount;
         const currentModel = el('sm-model').value.trim();
         select.replaceChildren();
         if (!models.length) {
           const opt = document.createElement('option');
           opt.value = '';
-          opt.textContent = '服务端返回空列表，请手动填写模型 ID';
+          opt.textContent = provider === 'acp'
+            ? '本机暂未添加可执行 ACP Agent'
+            : '接口返回空列表，可手动填写模型 ID';
           select.append(opt);
-          hintEl.textContent = '接口已连通，但未返回模型条目，请手动输入模型 ID。';
+          hintEl.textContent = provider === 'acp'
+            ? '未检测到可执行本地 ACP Agent，可点击上方「前往本地 Agent」添加或检测。'
+            : '接口已连通但未返回模型条目，请直接在下方手动输入模型 ID，或点击「刷新」重试。';
+          syncModelEffectiveAndNextStep();
           return;
         }
 
         const placeholderOpt = document.createElement('option');
         placeholderOpt.value = '';
         placeholderOpt.textContent = provider === 'acp'
-          ? `请选择本地 ACP Agent（共 ${models.filter(m => m.canExecute).length} 个可执行）`
+          ? `请选择本地 ACP Agent（共 ${executableCount} 个可执行）`
           : `请选择模型（共 ${models.length} 个）`;
         select.append(placeholderOpt);
 
@@ -529,23 +1015,25 @@
 
         if (currentModel && models.some(m => m.id === currentModel)) {
           select.value = currentModel;
-        } else if (autoSelect && !currentModel && models.length > 0) {
+        } else if (autoSelect && !modelInputUserDirty && !currentModel && models.length > 0) {
           const preferred = provider === 'acp'
             ? models.find(m => m.canExecute)
             : (models.find(m => m.id === 'deepseek-chat') || models[0]);
           if (preferred) {
             select.value = preferred.id;
             el('sm-model').value = preferred.id;
-            void saveFromSettingsModels(false);
           }
         }
 
         hintEl.textContent = provider === 'acp'
-          ? `✓ 检测到 ${models.filter(m => m.canExecute).length} 个可执行本地 ACP Agent，选中后无需 API Key 即可直接驱动 Orca。`
-          : `✓ 已自动读取 ${models.length} 个可用模型，下拉选中即可切换并保存。`;
+          ? (executableCount > 0
+              ? `检测到 ${executableCount} 个可执行本地 ACP Agent；选择后点击「保存配置」生效。`
+              : '列表中的本地 ACP Agent 尚未就绪（缺失 CLI / 未登录 / 仅握手），请前往「本地 Agent」处理。')
+          : `已获取 ${models.length} 个可用模型；选择后会填入模型 ID，点击「保存配置」后生效。`;
+        syncModelEffectiveAndNextStep();
       } catch {
-        if (seq !== modelFetchSeq) return;
-        hintEl.textContent = '拉取模型列表失败，可重试或手动填写模型 ID。';
+        if (!isRequestStillCurrent()) return;
+        hintEl.textContent = '拉取模型列表失败，可点击「刷新」重试或手动填写模型 ID。';
       } finally {
         if (seq === modelFetchSeq) el('sm-refresh-models').disabled = false;
       }
@@ -983,17 +1471,20 @@
       const focusedSelStart = focusedAuthId ? focusedEl.selectionStart : null;
       const focusedSelEnd = focusedAuthId ? focusedEl.selectionEnd : null;
       const agents = getAgents() || [];
+      lastAcpExecutableCount = agents.filter(a => a.nativeAcp && a.canExecute).length;
+      if (pendingDeleteAgentId && !agents.some(a => a.id === pendingDeleteAgentId)) {
+        pendingDeleteAgentId = null;
+      }
       const agyCliInstallState = getAgyCliInstallState();
 
       if (!agents.length) {
         const emptyCard = document.createElement('div');
-        emptyCard.className = 'matrix-card';
+        emptyCard.className = 'matrix-card agent-item-card';
         const title = document.createElement('strong');
-        title.textContent = '尚未添加任何 ACP Agent';
+        title.textContent = '尚未添加任何本地 ACP Agent';
         const desc = document.createElement('div');
         desc.className = 'muted';
-        desc.style.marginTop = '4px';
-        desc.textContent = '默认不自动启用或探测本地 ACP。请在上方选择驱动模板（如 Antigravity）并可多次添加多个独立登录实例，或点击「＋ 自定义命令」注册。';
+        desc.textContent = '默认不自动启用或探测本机 CLI。可在上方选择官方模板添加实例，或点击「自定义命令」注册本地 ACP 命令。';
         emptyCard.append(title, desc);
         list.replaceChildren(emptyCard);
         return;
@@ -1001,44 +1492,82 @@
 
       list.replaceChildren(...agents.map(agent => {
         const card = document.createElement('div');
-        card.className = 'matrix-card';
+        card.className = 'matrix-card agent-item-card';
+        card.dataset.agentId = agent.id;
+        const isIsolated = agent.profileIsolation === 'isolated';
+        const needsAuthFirst = isIsolated && agent.authStatus !== 'signed_in';
+
         const top = document.createElement('div');
-        top.className = 'matrix-top';
+        top.className = 'matrix-top agent-item-top';
+
         const info = document.createElement('div');
+        info.className = 'agent-head-meta';
+
+        const headRow = document.createElement('div');
+        headRow.className = 'agent-identity-row';
         const strong = document.createElement('strong');
+        strong.className = 'agent-title';
         strong.textContent = `${agent.name} (${agent.vendor})`;
         const driverBadge = document.createElement('span');
         driverBadge.className = 'mono-tag';
-        driverBadge.style.marginLeft = '6px';
         driverBadge.textContent = agent.driverKind || 'acp';
         const idBadge = document.createElement('span');
         idBadge.className = 'mono-tag';
-        idBadge.style.marginLeft = '4px';
         idBadge.textContent = agent.id;
-        const headRow = document.createElement('div');
         headRow.append(strong, driverBadge, idBadge);
 
+        const statusRow = document.createElement('div');
+        statusRow.className = 'agent-status-pills';
+        if (!agent.binary) {
+          const cliPill = document.createElement('span');
+          cliPill.className = 'pill warn';
+          cliPill.textContent = '缺失 CLI';
+          statusRow.append(cliPill);
+        } else {
+          if (isIsolated) {
+            const authPill = document.createElement('span');
+            const signedIn = agent.authStatus === 'signed_in';
+            authPill.className = 'pill ' + (signedIn ? 'success' : 'warn');
+            authPill.textContent = signedIn
+              ? (agent.accountLabel ? `已登录 · ${agent.accountLabel}` : '已登录')
+              : '未登录';
+            statusRow.append(authPill);
+          }
+          if (!needsAuthFirst) {
+            const execPill = document.createElement('span');
+            if (agent.canExecute) {
+              execPill.className = 'pill success';
+              execPill.textContent = '可执行';
+            } else if (agent.nativeAcp && agent.protocolVersion) {
+              execPill.className = 'pill info';
+              execPill.textContent = '仅握手';
+            } else {
+              execPill.className = 'pill';
+              execPill.textContent = '未启用';
+            }
+            statusRow.append(execPill);
+          }
+        }
+        const profilePill = document.createElement('span');
+        profilePill.className = 'pill agent-profile-pill';
+        profilePill.textContent = isIsolated ? '独立目录' : '默认目录';
+        if (isIsolated && agent.profileDir) profilePill.title = agent.profileDir;
+        statusRow.append(profilePill);
+
         const sub = document.createElement('div');
-        sub.className = 'muted';
+        sub.className = 'muted agent-sub-line';
         const cmdInfo = agent.binary
           ? `${agent.binary}${agent.binarySource === 'managed' && agent.managedVersion ? ` (托管 v${agent.managedVersion})` : ''}${agent.args?.length ? ' ' + agent.args.join(' ') : ''}`
-          : (agent.isCustom ? `命令不可执行：${agent.command}` : '未安装 CLI');
-        const profileNote = agent.profileIsolation === 'isolated' && agent.profileDir
-          ? ` · 独立目录 (${agent.profileDir})`
-          : ' · 默认目录';
-        const accountNote = agent.authStatus === 'signed_in' && agent.accountLabel
-          ? ` · 账号：${agent.accountLabel}`
-          : '';
+          : (agent.isCustom ? `命令不可执行：${agent.command}` : '本机未检测到 CLI');
         const probeNote = agent.protocolVersion
-          ? ` · 已握手 ACP v${agent.protocolVersion}${agent.agentInfo?.name ? ` (${agent.agentInfo.name})` : ''}`
+          ? ` · ACP v${agent.protocolVersion}${agent.agentInfo?.name ? ` (${agent.agentInfo.name})` : ''}`
           : '';
-        sub.textContent = cmdInfo + profileNote + accountNote + probeNote;
-        info.append(headRow, sub);
+        sub.textContent = cmdInfo + probeNote;
+        sub.title = cmdInfo + (isIsolated && agent.profileDir ? ` · ${agent.profileDir}` : '') + probeNote;
+        info.append(headRow, statusRow, sub);
 
         const right = document.createElement('div');
-        right.className = 'btn-row';
-        const isIsolated = agent.profileIsolation === 'isolated';
-        const needsAuthFirst = isIsolated && agent.authStatus !== 'signed_in';
+        right.className = 'btn-row agent-action-bar';
 
         if (!agent.binary && agent.driverKind === 'antigravity-acp' && typeof desktop.installProviderCli === 'function') {
           const installRunning = agyCliInstallState && ['fetching_manifest', 'downloading', 'verifying', 'extracting'].includes(agyCliInstallState.phase);
@@ -1054,9 +1583,10 @@
         if (agent.nativeAcp && agent.binary && !needsAuthFirst) {
           const toggleLabel = document.createElement('label');
           toggleLabel.className = 'switch';
-          toggleLabel.title = agent.canExecute ? '点击禁用此 Agent 参与编排' : '点击启用此 Agent 参与编排';
+          toggleLabel.title = agent.canExecute ? '禁用此 Agent 参与编排' : '启用此 Agent 参与编排';
           const toggleInput = document.createElement('input');
           toggleInput.type = 'checkbox';
+          toggleInput.setAttribute('aria-label', `启用 ${agent.name}`);
           toggleInput.checked = Boolean(agent.canExecute);
           toggleInput.onchange = async () => {
             toggleInput.disabled = true;
@@ -1109,7 +1639,7 @@
           const probeBtn = document.createElement('button');
           probeBtn.type = 'button';
           probeBtn.className = 'btn-secondary small';
-          probeBtn.textContent = '测试 ACP 握手';
+          probeBtn.textContent = '测试握手';
           probeBtn.onclick = async () => {
             probeBtn.disabled = true;
             el('settings-agent-probe').textContent = `正在测试 ${agent.name} ACP 握手并协商能力…`;
@@ -1152,45 +1682,54 @@
           right.append(logoutBtn);
         }
 
-        const delBtn = document.createElement('button');
-        delBtn.type = 'button';
-        delBtn.className = 'btn-danger-ghost small';
-        delBtn.textContent = '移除';
-        delBtn.onclick = async () => {
-          delBtn.disabled = true;
-          try {
-            await desktop.deleteCustomAgent(agent.id);
-            agentAuthFlows.delete(agent.id);
-            agentAuthDraftCodes.delete(agent.id);
-            cliCommandHintByAgent.delete(agent.id);
-            showSettingsToast(`✓ 已移除 ${agent.name}`);
-            await scan();
-          } catch {
-            el('settings-agent-probe').textContent = '移除失败';
-          }
-        };
-        right.append(delBtn);
-
-        if (!agent.binary) {
-          const cliPill = document.createElement('span');
-          cliPill.className = 'pill warn';
-          cliPill.textContent = '未安装 CLI';
-          right.append(cliPill);
-        } else if (isIsolated) {
-          const authPill = document.createElement('span');
-          const signedIn = agent.authStatus === 'signed_in';
-          authPill.className = 'pill ' + (signedIn ? 'success' : '');
-          authPill.textContent = signedIn
-            ? (agent.accountLabel ? `✓ 已登录 · ${agent.accountLabel}` : '✓ 已登录')
-            : '未登录';
-          right.append(authPill);
-        }
-
-        if (agent.binary && !needsAuthFirst) {
-          const pill = document.createElement('span');
-          pill.className = 'pill ' + (agent.canExecute ? 'success' : agent.nativeAcp ? 'info' : '');
-          pill.textContent = agent.canExecute ? '可执行' : agent.nativeAcp ? '仅握手' : '未启用';
-          right.append(pill);
+        if (pendingDeleteAgentId === agent.id) {
+          const confirmWrap = document.createElement('span');
+          confirmWrap.className = 'agent-delete-confirm';
+          confirmWrap.setAttribute('role', 'group');
+          confirmWrap.setAttribute('aria-label', `确认移除 ${agent.name}`);
+          const confirmBtn = document.createElement('button');
+          confirmBtn.type = 'button';
+          confirmBtn.className = 'btn-danger-ghost small is-confirm';
+          confirmBtn.dataset.confirmDeleteAgent = agent.id;
+          confirmBtn.textContent = '确认移除';
+          confirmBtn.onclick = async () => {
+            confirmBtn.disabled = true;
+            try {
+              await desktop.deleteCustomAgent(agent.id);
+              pendingDeleteAgentId = null;
+              agentAuthFlows.delete(agent.id);
+              agentAuthDraftCodes.delete(agent.id);
+              cliCommandHintByAgent.delete(agent.id);
+              showSettingsToast(`✓ 已移除 ${agent.name}`);
+              await scan();
+            } catch {
+              confirmBtn.disabled = false;
+              el('settings-agent-probe').textContent = '移除失败，请重试';
+            }
+          };
+          const cancelDelBtn = document.createElement('button');
+          cancelDelBtn.type = 'button';
+          cancelDelBtn.className = 'btn-secondary small';
+          cancelDelBtn.dataset.cancelDeleteAgent = agent.id;
+          cancelDelBtn.textContent = '取消';
+          cancelDelBtn.onclick = () => {
+            pendingDeleteAgentId = null;
+            renderSettingsAgents();
+          };
+          confirmWrap.append(confirmBtn, cancelDelBtn);
+          right.append(confirmWrap);
+        } else {
+          const delBtn = document.createElement('button');
+          delBtn.type = 'button';
+          delBtn.className = 'btn-danger-ghost small';
+          delBtn.dataset.requestDeleteAgent = agent.id;
+          delBtn.textContent = '移除';
+          delBtn.onclick = () => {
+            pendingDeleteAgentId = agent.id;
+            renderSettingsAgents();
+            list.querySelector(`button[data-confirm-delete-agent="${agent.id}"]`)?.focus();
+          };
+          right.append(delBtn);
         }
         top.append(info, right);
 
@@ -1521,11 +2060,33 @@
       }));
     }
 
+    function getSettingsNavRoot() {
+      const settingsView = el('view-settings');
+      return settingsView?.querySelector?.('.settings-nav') || document.querySelector('.settings-nav');
+    }
+
+    function syncSettingsNavRovingFocus(focusedSection = activeSettingsSection) {
+      const navRoot = getSettingsNavRoot();
+      if (!navRoot) return;
+      for (const b of navRoot.querySelectorAll('.settings-nav-item')) {
+        b.tabIndex = b.dataset.section === focusedSection ? 0 : -1;
+      }
+    }
+
     function switchSettingsSection(section) {
-      for (const b of document.querySelectorAll('.settings-nav-item')) {
+      activeSettingsSection = section;
+      if (section !== 'agents') {
+        returnToModelsFromAgents = false;
+      }
+      if (el('agents-return-models-btn')) {
+        el('agents-return-models-btn').classList.toggle('hidden', !(section === 'agents' && returnToModelsFromAgents));
+      }
+      const navRoot = getSettingsNavRoot();
+      for (const b of (navRoot ? navRoot.querySelectorAll('.settings-nav-item') : document.querySelectorAll('.settings-nav-item'))) {
         const isCurrent = b.dataset.section === section;
         b.classList.toggle('active', isCurrent);
         b.setAttribute('aria-selected', String(isCurrent));
+        b.tabIndex = isCurrent ? 0 : -1;
       }
       let targetSec = null;
       for (const id of ['general', 'models', 'orchestration', 'workspace', 'security', 'agents', 'plugins']) {
@@ -1536,7 +2097,10 @@
         if (show) targetSec = node;
       }
       if (targetSec) runSubtleFadeIn(targetSec, 100);
-      if (section === 'models') void loadProviderModels();
+      if (section === 'models') {
+        syncModelEffectiveAndNextStep();
+        void loadProviderModels({ autoSelect: false });
+      }
       if (section === 'agents') {
         void refreshAgyCliStatus();
         renderSettingsAgents();
@@ -1553,8 +2117,42 @@
     }
 
     function wireEvents() {
-      for (const b of document.querySelectorAll('.settings-nav-item')) {
+      const navEl = getSettingsNavRoot();
+      for (const b of (navEl ? navEl.querySelectorAll('.settings-nav-item') : document.querySelectorAll('.settings-nav-item'))) {
         b.onclick = () => switchSettingsSection(b.dataset.section);
+      }
+      if (navEl && !navEl._orcaNavKeyBound) {
+        navEl._orcaNavKeyBound = true;
+        navEl.addEventListener('keydown', e => {
+          const items = [...navEl.querySelectorAll('.settings-nav-item')];
+          if (!items.length) return;
+          const idx = items.indexOf(document.activeElement);
+          if (idx < 0) return;
+          let nextIdx = -1;
+          if (e.key === 'ArrowDown' || e.key === 'ArrowRight') nextIdx = (idx + 1) % items.length;
+          else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') nextIdx = (idx - 1 + items.length) % items.length;
+          else if (e.key === 'Home') nextIdx = 0;
+          else if (e.key === 'End') nextIdx = items.length - 1;
+          else if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            const sec = items[idx]?.dataset?.section;
+            if (sec) switchSettingsSection(sec);
+            return;
+          } else {
+            return;
+          }
+          e.preventDefault();
+          const target = items[nextIdx];
+          if (target) {
+            syncSettingsNavRovingFocus(target.dataset.section);
+            target.focus();
+          }
+        });
+        navEl.addEventListener('focusout', e => {
+          if (!navEl.contains(e.relatedTarget)) {
+            syncSettingsNavRovingFocus(activeSettingsSection);
+          }
+        });
       }
 
       for (const btn of el('seg-theme')?.querySelectorAll('button') || []) {
@@ -1622,10 +2220,30 @@
       });
 
       if (el('set-default-mode')) el('set-default-mode').onchange = e => void updateAppSettings({ defaultTaskMode: e.target.value });
-      if (el('set-default-runtime-mode')) el('set-default-runtime-mode').onchange = e => void updateAppSettings({ defaultRuntimeMode: e.target.value });
-      if (el('set-default-interaction-mode')) el('set-default-interaction-mode').onchange = e => void updateAppSettings({ defaultInteractionMode: e.target.value });
-      if (el('set-autopilot-mode')) el('set-autopilot-mode').onchange = e => void updateAppSettings({ autopilotMode: e.target.checked });
-      if (el('set-auto-accept-delivery')) el('set-auto-accept-delivery').onchange = e => void updateAppSettings({ autoAcceptDelivery: e.target.checked });
+      if (el('set-default-runtime-mode')) {
+        el('set-default-runtime-mode').onchange = e => void updateSecurityPolicySetting(
+          { defaultRuntimeMode: e.target.value },
+          { controlEl: e.target, label: '默认 Agent 权限模式' },
+        );
+      }
+      if (el('set-default-interaction-mode')) {
+        el('set-default-interaction-mode').onchange = e => void updateSecurityPolicySetting(
+          { defaultInteractionMode: e.target.value },
+          { controlEl: e.target, label: '默认交互模式' },
+        );
+      }
+      if (el('set-autopilot-mode')) {
+        el('set-autopilot-mode').onchange = e => void updateSecurityPolicySetting(
+          { autopilotMode: e.target.checked },
+          { label: '新会话默认启用无人值守' },
+        );
+      }
+      if (el('set-auto-accept-delivery')) {
+        el('set-auto-accept-delivery').onchange = e => void updateSecurityPolicySetting(
+          { autoAcceptDelivery: e.target.checked },
+          { controlEl: e.target, label: '自动验收交付' },
+        );
+      }
       if (el('set-wt-mode')) el('set-wt-mode').onchange = e => void updateAppSettings({ worktreeRootMode: e.target.value });
       if (el('set-pick-wt')) {
         el('set-pick-wt').onclick = async () => {
@@ -1639,12 +2257,42 @@
       if (el('set-protect-dirty')) el('set-protect-dirty').onchange = e => void updateAppSettings({ protectDirtyWorktree: e.target.checked });
       if (el('set-require-merge-approval')) el('set-require-merge-approval').onchange = e => void updateAppSettings({ requireMergeApproval: e.target.checked });
       if (el('set-preserve-failed')) el('set-preserve-failed').onchange = e => void updateAppSettings({ preserveFailedWorktree: e.target.checked });
-      if (el('set-approval-ttl')) el('set-approval-ttl').onchange = e => void updateAppSettings({ approvalTtlMin: Number(e.target.value) });
-      if (el('set-cancel-grace')) el('set-cancel-grace').onchange = e => void updateAppSettings({ cancelGraceSec: Number(e.target.value) });
-      if (el('set-acp-max-concurrency')) el('set-acp-max-concurrency').onchange = e => void updateAppSettings({ acpMaxConcurrencyPerAgent: Number(e.target.value) });
-      if (el('set-acp-min-interval')) el('set-acp-min-interval').onchange = e => void updateAppSettings({ acpMinIntervalSec: Number(e.target.value) });
-      if (el('set-acp-max-rph')) el('set-acp-max-rph').onchange = e => void updateAppSettings({ acpMaxRequestsPerHour: Number(e.target.value) });
-      if (el('set-acp-cooldown-min')) el('set-acp-cooldown-min').onchange = e => void updateAppSettings({ acpCooldownOnRateLimitMin: Number(e.target.value) });
+      if (el('set-approval-ttl')) {
+        el('set-approval-ttl').onchange = e => void updateSecurityPolicySetting(
+          { approvalTtlMin: Number(e.target.value) },
+          { controlEl: e.target, label: '审批单有效期' },
+        );
+      }
+      if (el('set-cancel-grace')) {
+        el('set-cancel-grace').onchange = e => void updateSecurityPolicySetting(
+          { cancelGraceSec: Number(e.target.value) },
+          { controlEl: e.target, label: 'ACP 取消宽限期' },
+        );
+      }
+      if (el('set-acp-max-concurrency')) {
+        el('set-acp-max-concurrency').onchange = e => void updateSecurityPolicySetting(
+          { acpMaxConcurrencyPerAgent: Number(e.target.value) },
+          { controlEl: e.target, label: '单 ACP 账号最大并发数' },
+        );
+      }
+      if (el('set-acp-min-interval')) {
+        el('set-acp-min-interval').onchange = e => void updateSecurityPolicySetting(
+          { acpMinIntervalSec: Number(e.target.value) },
+          { controlEl: e.target, label: '单 ACP 账号最小请求间隔' },
+        );
+      }
+      if (el('set-acp-max-rph')) {
+        el('set-acp-max-rph').onchange = e => void updateSecurityPolicySetting(
+          { acpMaxRequestsPerHour: Number(e.target.value) },
+          { controlEl: e.target, label: '单 ACP 账号每小时调用上限' },
+        );
+      }
+      if (el('set-acp-cooldown-min')) {
+        el('set-acp-cooldown-min').onchange = e => void updateSecurityPolicySetting(
+          { acpCooldownOnRateLimitMin: Number(e.target.value) },
+          { controlEl: e.target, label: '限流熔断冷却时间' },
+        );
+      }
 
       if (el('settings-reset')) {
         el('settings-reset').onclick = async () => {
@@ -1659,10 +2307,54 @@
         };
       }
 
-      if (el('sm-refresh-models')) el('sm-refresh-models').onclick = () => void loadProviderModels({ autoSelect: true, refresh: true });
+      if (el('sm-refresh-models')) el('sm-refresh-models').onclick = () => void loadProviderModels({ autoSelect: false, refresh: true });
+      if (el('sm-return-chat-btn')) {
+        el('sm-return-chat-btn').onclick = () => {
+          const backBtn = el('settings-back');
+          if (backBtn) backBtn.click();
+          else switchView('workspace');
+        };
+      }
+      if (el('sm-goto-agents-btn')) {
+        el('sm-goto-agents-btn').onclick = () => {
+          returnToModelsFromAgents = true;
+          switchSettingsSection('agents');
+        };
+      }
+      if (el('agents-return-models-btn')) {
+        el('agents-return-models-btn').onclick = () => {
+          returnToModelsFromAgents = false;
+          switchSettingsSection('models');
+        };
+      }
       if (el('sm-base-url')) {
+        el('sm-base-url').oninput = () => {
+          modelFetchSeq += 1;
+          markModelFormEdited();
+          syncModelEffectiveAndNextStep();
+        };
         el('sm-base-url').onchange = () => {
+          syncModelEffectiveAndNextStep();
           if (el('sm-base-url').value.trim()) void loadProviderModels({ autoSelect: false });
+        };
+      }
+      if (el('sm-api-mode')) {
+        el('sm-api-mode').onchange = () => {
+          markModelFormEdited();
+          syncModelEffectiveAndNextStep();
+        };
+      }
+      if (el('sm-model')) {
+        el('sm-model').oninput = () => {
+          modelInputUserDirty = true;
+          markModelFormEdited();
+          const typed = el('sm-model').value.trim();
+          const sel = el('sm-model-select');
+          if (sel) {
+            const hasOpt = typed && [...sel.options].some(o => o.value === typed);
+            sel.value = hasOpt ? typed : '';
+          }
+          syncModelEffectiveAndNextStep();
         };
       }
       if (el('sm-model-select')) {
@@ -1670,49 +2362,119 @@
           const chosen = el('sm-model-select').value;
           if (!chosen) return;
           el('sm-model').value = chosen;
-          void saveFromSettingsModels(false);
+          modelInputUserDirty = false;
+          markModelFormEdited();
+          syncModelEffectiveAndNextStep();
+          if (isModelFormDirtyAgainstSaved()) {
+            el('sm-status').textContent = '已选择模型，请点击「保存配置」使其生效';
+          }
         };
       }
       if (el('sm-provider')) {
         el('sm-provider').onchange = () => {
+          modelFetchSeq += 1;
+          markModelFormEdited();
           const id = el('sm-provider').value;
           const last = getLastModelSettings();
+          const hint = PROVIDER_HINTS[id] || PROVIDER_HINTS.openai;
+          const info = last?.providerStatuses?.[id] || null;
+          modelInputUserDirty = false;
           el('sm-model').value = id === last?.provider ? (last?.model || '') : '';
           syncSettingsModelFields(id, false);
-          void loadProviderModels({ autoSelect: true });
+          syncModelEffectiveAndNextStep();
+          if (id === 'acp') {
+            el('sm-status').textContent = '已切换表单至本地 ACP，选择主 Agent 后点击「保存配置」生效';
+          } else if (info?.source === 'env') {
+            el('sm-status').textContent = `${hint.label} 已检测到环境变量${info.envVar ? ` ${info.envVar}` : ''} 密钥（应用内无法删除），确认模型后点击「保存配置」生效`;
+          } else if (info?.source === 'keychain') {
+            el('sm-status').textContent = `${hint.label} 已存本机钥匙串密钥，确认模型后点击「保存配置」生效`;
+          } else {
+            el('sm-status').textContent = `已切换表单至 ${hint.label}；点击「录入 API Key」将同时保存当前表单中的提供方、模型与 Base URL`;
+          }
+          void loadProviderModels({ autoSelect: false });
         };
       }
       if (el('settings-model-form')) el('settings-model-form').onsubmit = e => { e.preventDefault(); void saveFromSettingsModels(false); };
       if (el('sm-enter-key')) el('sm-enter-key').onclick = () => void saveFromSettingsModels(true);
       if (el('sm-clear-key')) {
         el('sm-clear-key').onclick = async () => {
+          if (isSavingModel || isClearingKey) return;
+          const targetProvider = el('sm-provider')?.value || '';
+          if (!targetProvider || targetProvider === 'acp') return;
+          const targetHint = PROVIDER_HINTS[targetProvider] || PROVIDER_HINTS.openai;
+          const preInfo = getLastModelSettings()?.providerStatuses?.[targetProvider] || null;
+          if (preInfo?.source === 'env') {
+            const envName = preInfo.envVar ? `（${preInfo.envVar}）` : '';
+            el('sm-status').textContent = `${targetHint.label} 当前密钥由环境变量${envName}提供，应用无法删除环境变量。`;
+            showSettingsToast('环境变量密钥无法在此删除');
+            return;
+          }
+
+          const clearVersion = modelFormEditVersion;
+          isClearingKey = true;
+          modelTestSeq += 1;
+          syncModelActionButtons();
           try {
-            const saved = await desktop.clearModelKey(el('sm-provider').value);
-            displaySettings(saved);
-            showSettingsToast('✓ 密钥已清除');
+            const saved = await desktop.clearModelKey(targetProvider);
+            displaySettings(saved, { preserveForm: true });
+            const postInfo = saved?.providerStatuses?.[targetProvider] || null;
+            const stillEnv = postInfo?.source === 'env';
+            const envName = postInfo?.envVar ? `（${postInfo.envVar}）` : '';
+            if (stillEnv) {
+              if (modelFormEditVersion === clearVersion) {
+                el('sm-status').textContent = `已清除 ${targetHint.label} 本机钥匙串密钥，但环境变量${envName}仍提供密钥（未删除）。`;
+              }
+              showSettingsToast('已清本地密钥（环境变量仍生效）');
+            } else {
+              if (modelFormEditVersion === clearVersion) {
+                el('sm-status').textContent = `已清除 ${targetHint.label} 本机钥匙串密钥（未改动其他表单项）。`;
+              }
+              showSettingsToast(`✓ 已清除 ${targetHint.label} 本地密钥`);
+            }
           } catch {
-            el('sm-status').textContent = '清除失败';
+            if (modelFormEditVersion === clearVersion) {
+              el('sm-status').textContent = `清除 ${targetHint.label} 密钥失败，请重试（表单内容已保留）。`;
+            }
+          } finally {
+            isClearingKey = false;
+            syncModelActionButtons();
+            syncModelEffectiveAndNextStep();
           }
         };
       }
       if (el('sm-test')) {
         el('sm-test').onclick = async () => {
-          el('sm-test').disabled = true;
-          el('sm-status').textContent = '正在测试模型端点连通性…';
+          if (isSavingModel || isClearingKey || (activeTestSeq > 0 && activeTestSeq === modelTestSeq)) return;
+          if (isModelFormDirtyAgainstSaved()) {
+            el('sm-status').textContent = '表单有未保存更改，请先点击「保存配置」后再测试当前生效端点。';
+            return;
+          }
+          const testSeq = ++modelTestSeq;
+          activeTestSeq = testSeq;
+          const testVersion = modelFormEditVersion;
+          const testSavedRef = getLastModelSettings();
+          const testSavedModel = el('sm-model')?.value || testSavedRef?.model || '';
+          syncModelActionButtons();
+          el('sm-status').textContent = '正在测试当前已生效模型端点连通性…';
+          const isTestStillCurrent = () => (
+            testSeq === modelTestSeq
+            && modelFormEditVersion === testVersion
+            && getLastModelSettings() === testSavedRef
+          );
           try {
-            if (el('settings-model-form').reportValidity()) {
-              await saveFromSettingsModels(false);
-            }
             const res = await desktop.testModel();
+            if (!isTestStillCurrent()) return;
             el('sm-status').textContent = res.ok
               ? (res.protocolVersion
-                  ? `✓ ACP v${res.protocolVersion} 握手成功（${res.agentInfo?.name || el('sm-model').value} · ${res.latencyMs}ms）`
+                  ? `✓ ACP v${res.protocolVersion} 握手成功（${res.agentInfo?.name || testSavedModel} · ${res.latencyMs}ms）`
                   : `✓ 连接成功（HTTP ${res.status} · ${res.latencyMs}ms）`)
               : `× 连接失败（${res.status ? `HTTP ${res.status} · ` : ''}${res.error || '请检查模型与密钥'}）`;
           } catch (err) {
+            if (!isTestStillCurrent()) return;
             el('sm-status').textContent = `× 无法测试：${String(err?.message || '').replace(/^Error invoking remote method '[^']+':\s*(Error:\s*)?/, '')}`;
           } finally {
-            el('sm-test').disabled = false;
+            if (activeTestSeq === testSeq) activeTestSeq = 0;
+            syncModelActionButtons();
           }
         };
       }

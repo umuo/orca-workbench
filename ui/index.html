@@ -606,9 +606,9 @@
     <section id="view-roles" class="view-pane hidden">
       <div class="stage wide">
         <div class="view-header">
-          <div>
+          <div class="view-header-main">
             <h2>职位配置（@Role）</h2>
-            <p class="muted">将业务职位绑定到具体执行 Agent 与运行模式，可新建自定义职位。修改或删除职位不会篡改历史任务的已锁定执行者。</p>
+            <p class="muted">按职位绑定执行 Agent、模型与工作模式。改动仅影响新建任务，不修改历史任务已锁定的执行者。</p>
             <p id="roles-status" class="roles-status hidden" role="status" aria-live="polite"></p>
           </div>
           <div class="btn-row roles-header-actions">
@@ -624,9 +624,13 @@
               <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>
               <span>新建职位</span>
             </button>
-            <button id="roles-back" class="btn-secondary small">← 返回对话</button>
+            <button id="roles-back" type="button" class="btn-secondary small">
+              <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3.5 5.5 8 10 12.5"/></svg>
+              <span>返回对话</span>
+            </button>
           </div>
         </div>
+        <div id="roles-summary-bar" class="u4-summary-bar" aria-live="polite"></div>
         <div id="roles-grid" class="roles-grid"></div>
       </div>
     </section>
@@ -635,15 +639,22 @@
     <section id="view-team" class="view-pane hidden">
       <div class="stage wide">
         <div class="view-header">
-          <div>
-            <h2>本地 Agent 与实测能力矩阵</h2>
-            <p class="muted">能力由适配器契约与真实 ACP 握手决定，不根据模型名称臆测。未核实的 CLI 保持禁用。</p>
+          <div class="view-header-main">
+            <h2>执行团队与能力矩阵</h2>
+            <p class="muted">按真实 ACP 握手结果展示可执行性、启用状态、关联职位与下一步操作；未核实的 CLI 保持禁用。</p>
           </div>
-          <div class="btn-row">
-            <button id="rescan-team" class="btn-secondary small">↻ 重新检测本机 CLI</button>
-            <button id="team-back" class="btn-secondary small">← 返回对话</button>
+          <div class="btn-row team-header-actions">
+            <button id="rescan-team" type="button" class="btn-secondary small">
+              <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.4-3.5M13 3v2.5h-2.5"/></svg>
+              <span>重新检测本机 CLI</span>
+            </button>
+            <button id="team-back" type="button" class="btn-secondary small">
+              <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M10 3.5 5.5 8 10 12.5"/></svg>
+              <span>返回对话</span>
+            </button>
           </div>
         </div>
+        <div id="team-summary-bar" class="u4-summary-bar" aria-live="polite"></div>
         <div id="team-matrix" class="team-matrix"></div>
       </div>
     </section>
@@ -929,14 +940,14 @@
       <aside class="settings-rail">
         <button id="settings-back" class="settings-back-btn"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8H3.6M7.5 4.1 3.6 8l3.9 3.9"/></svg><span>返回应用</span></button>
         <div class="settings-rail-title">设置</div>
-        <nav class="settings-nav" role="tablist" aria-label="设置分类">
-          <button class="settings-nav-item active" data-section="general" role="tab" aria-selected="true"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 5h6M11.8 5h1.7M2.5 11h1.7M7.5 11h6"/><circle cx="10.1" cy="5" r="1.6"/><circle cx="5.9" cy="11" r="1.6"/></svg> 通用与外观</button>
-          <button class="settings-nav-item" data-section="models" role="tab" aria-selected="false"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1.6"/><path d="M6.5 1.8V4M9.5 1.8V4M6.5 12v2.2M9.5 12v2.2M1.8 6.5H4M1.8 9.5H4M12 6.5h2.2M12 9.5h2.2"/></svg> 模型与提供方</button>
-          <button class="settings-nav-item" data-section="orchestration" role="tab" aria-selected="false"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="4.5" height="4" rx="1"/><rect x="9.5" y="9.5" width="4.5" height="4" rx="1"/><path d="M4.25 6.5V9a2 2 0 0 0 2 2H9.5"/></svg> 编排与策略</button>
-          <button class="settings-nav-item" data-section="workspace" role="tab" aria-selected="false"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="4.5" cy="3.6" r="1.5"/><circle cx="4.5" cy="12.4" r="1.5"/><circle cx="11.5" cy="5" r="1.5"/><path d="M4.5 5.1v5.8M11.5 6.5a4 4 0 0 1-4 4H4.6"/></svg> Git 与工作空间</button>
-          <button class="settings-nav-item" data-section="security" role="tab" aria-selected="false"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.8 13 3.8v4c0 3-2.2 5.2-5 6.4-2.8-1.2-5-3.4-5-6.4v-4z"/><path d="m5.8 8 1.6 1.6 2.9-3"/></svg> 安全与审批</button>
-          <button class="settings-nav-item" data-section="agents" role="tab" aria-selected="false"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.8" y="2.8" width="12.4" height="10.4" rx="2"/><path d="m4.8 6.3 2 1.7-2 1.7M8.6 10h2.6"/></svg> 本地 Agent</button>
-          <button class="settings-nav-item" data-section="plugins" role="tab" aria-selected="false"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="9" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="2.5" y="9" width="4.5" height="4.5" rx="1"/><rect x="9" y="9" width="4.5" height="4.5" rx="1"/></svg> 插件</button>
+        <nav class="settings-nav" role="tablist" aria-label="设置分类" aria-orientation="vertical">
+          <button type="button" class="settings-nav-item active" data-section="general" role="tab" aria-selected="true" aria-controls="set-sec-general" tabindex="0"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 5h6M11.8 5h1.7M2.5 11h1.7M7.5 11h6"/><circle cx="10.1" cy="5" r="1.6"/><circle cx="5.9" cy="11" r="1.6"/></svg><span>通用与外观</span></button>
+          <button type="button" class="settings-nav-item" data-section="models" role="tab" aria-selected="false" aria-controls="set-sec-models" tabindex="-1"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="4" y="4" width="8" height="8" rx="1.6"/><path d="M6.5 1.8V4M9.5 1.8V4M6.5 12v2.2M9.5 12v2.2M1.8 6.5H4M1.8 9.5H4M12 6.5h2.2M12 9.5h2.2"/></svg><span>模型与提供方</span></button>
+          <button type="button" class="settings-nav-item" data-section="orchestration" role="tab" aria-selected="false" aria-controls="set-sec-orchestration" tabindex="-1"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="2.5" width="4.5" height="4" rx="1"/><rect x="9.5" y="9.5" width="4.5" height="4" rx="1"/><path d="M4.25 6.5V9a2 2 0 0 0 2 2H9.5"/></svg><span>编排与策略</span></button>
+          <button type="button" class="settings-nav-item" data-section="workspace" role="tab" aria-selected="false" aria-controls="set-sec-workspace" tabindex="-1"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="4.5" cy="3.6" r="1.5"/><circle cx="4.5" cy="12.4" r="1.5"/><circle cx="11.5" cy="5" r="1.5"/><path d="M4.5 5.1v5.8M11.5 6.5a4 4 0 0 1-4 4H4.6"/></svg><span>Git 与工作空间</span></button>
+          <button type="button" class="settings-nav-item" data-section="security" role="tab" aria-selected="false" aria-controls="set-sec-security" tabindex="-1"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1.8 13 3.8v4c0 3-2.2 5.2-5 6.4-2.8-1.2-5-3.4-5-6.4v-4z"/><path d="m5.8 8 1.6 1.6 2.9-3"/></svg><span>安全与审批</span></button>
+          <button type="button" class="settings-nav-item" data-section="agents" role="tab" aria-selected="false" aria-controls="set-sec-agents" tabindex="-1"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="1.8" y="2.8" width="12.4" height="10.4" rx="2"/><path d="m4.8 6.3 2 1.7-2 1.7M8.6 10h2.6"/></svg><span>本地 Agent</span></button>
+          <button type="button" class="settings-nav-item" data-section="plugins" role="tab" aria-selected="false" aria-controls="set-sec-plugins" tabindex="-1"><svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="9" y="2.5" width="4.5" height="4.5" rx="1"/><rect x="2.5" y="9" width="4.5" height="4.5" rx="1"/><rect x="9" y="9" width="4.5" height="4.5" rx="1"/></svg><span>插件</span></button>
         </nav>
         <div class="settings-rail-footer">
           <button id="settings-reset" class="text-btn">恢复默认设置</button>
@@ -1028,18 +1039,37 @@
         </div>
 
         <!-- 2. Models & Providers -->
-        <div id="set-sec-models" class="settings-section hidden">
-          <div class="settings-heading">
-            <h2>主 Agent 驱动与模型</h2>
-            <p>通过下拉框选择本机 ACP Agent（免 API Key）或任意官方模型厂商，各厂商密钥独立加密保存。</p>
+        <div id="set-sec-models" class="settings-section hidden" role="tabpanel" aria-label="模型与提供方">
+          <div class="settings-heading sm-section-head">
+            <div class="sm-section-head-text">
+              <h2>主 Agent 驱动与模型</h2>
+              <p>选择本机 ACP Agent（免 API Key）或官方 API 提供方，修改后点击「保存配置」生效。</p>
+            </div>
+            <button type="button" id="sm-return-chat-btn" class="btn-secondary small sm-return-btn">
+              <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8H3.6M7.5 4.1 3.6 8l3.9 3.9"/></svg>
+              <span>返回对话</span>
+            </button>
+          </div>
+
+          <div id="sm-effective-bar" class="sm-effective-bar" role="status" aria-live="polite">
+            <div class="sm-effective-main">
+              <span id="sm-effective-dot" class="sm-status-dot" aria-hidden="true"></span>
+              <span id="sm-effective-summary" class="sm-effective-summary">当前生效：读取中…</span>
+            </div>
+            <span id="sm-dirty-badge" class="pill sm-dirty-badge">已生效</span>
+          </div>
+
+          <div id="sm-next-step" class="sm-next-step hidden" role="region" aria-label="下一步配置引导">
+            <span id="sm-next-step-text" class="sm-next-step-text"></span>
+            <button type="button" id="sm-goto-agents-btn" class="btn-secondary small hidden">前往本地 Agent →</button>
           </div>
 
           <div class="setting-group">
             <form id="settings-model-form" class="settings-form-body">
               <div class="setting-row">
                 <div class="setting-info">
-                  <strong>主 Agent 厂商 / 驱动</strong>
-                  <span>切换厂商不会清除其他厂商已保存的密钥。</span>
+                  <strong>提供方 / 驱动方式</strong>
+                  <span>各厂商密钥独立加密保存，切换表单不会删除已存密钥。</span>
                 </div>
                 <select id="sm-provider" class="setting-control wide-control" aria-label="选择主 Agent 厂商或驱动">
                   <option value="acp">本地 ACP Agent（免 API Key）</option>
@@ -1058,52 +1088,64 @@
                 <input id="sm-base-url" class="setting-control wide-control" type="url" maxlength="300" placeholder="https://api.example.com/v1">
               </div>
 
-              <div class="setting-row" id="sm-api-row">
-                <div class="setting-info">
-                  <strong>API 协议模式</strong>
-                  <span>DeepSeek 及多数兼容服务使用 Chat Completions。</span>
-                </div>
-                <select id="sm-api-mode" class="setting-control">
-                  <option value="chat">Chat Completions</option>
-                  <option value="responses">Responses</option>
-                </select>
-              </div>
-
               <div class="setting-row">
                 <div class="setting-info">
                   <strong id="sm-models-label">可用模型列表</strong>
-                  <span id="sm-models-hint">自动从当前提供方拉取可用模型，选中即切换。</span>
+                  <span id="sm-models-hint">拉取当前提供方的可用模型，选择后点击「保存配置」生效。</span>
                 </div>
                 <div class="model-picker-controls">
                   <select id="sm-model-select" class="setting-control wide-control" aria-label="从拉取的模型列表中选择">
-                    <option value="">请先配置 API Key 或点击刷新获取</option>
+                    <option value="">请先配置密钥或点击刷新获取</option>
                   </select>
-                  <button type="button" id="sm-refresh-models" class="btn-secondary small" title="重新拉取可用列表">↻ 刷新</button>
+                  <button type="button" id="sm-refresh-models" class="btn-secondary small sm-icon-btn" title="重新拉取可用列表">
+                    <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.35-3.42"/><path d="M13 3.5V7H9.5"/></svg>
+                    <span class="btn-label">刷新</span>
+                  </button>
                 </div>
               </div>
 
               <div class="setting-row" id="sm-model-id-row">
                 <div class="setting-info">
-                  <strong>模型 ID（当前选中 / 手动覆盖）</strong>
-                  <span>下拉选择会自动同步到这里；若兼容端点未开放 /models，也可直接手动填写。</span>
+                  <strong>模型 ID（手动输入或覆盖）</strong>
+                  <span>下拉选择会填入此处；也可直接手填自定义模型 ID。</span>
                 </div>
                 <input id="sm-model" class="setting-control wide-control" required maxlength="160" placeholder="输入模型 ID">
               </div>
 
-              <div class="setting-row">
-                <div class="setting-info">
-                  <strong>规划调用超时（秒）</strong>
-                  <span>主 Agent 单次规划超时上限（30–300 秒）。</span>
+              <details id="sm-advanced-details" class="sm-advanced-details">
+                <summary class="sm-advanced-summary">
+                  <svg class="ico sm-advanced-chev" viewBox="0 0 16 16" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg>
+                  <span>高级选项</span>
+                  <span class="sm-advanced-meta">协议模式与规划超时</span>
+                </summary>
+                <div class="sm-advanced-body">
+                  <div class="setting-row" id="sm-api-row">
+                    <div class="setting-info">
+                      <strong>API 协议模式</strong>
+                      <span>DeepSeek 及多数兼容服务使用 Chat Completions。</span>
+                    </div>
+                    <select id="sm-api-mode" class="setting-control">
+                      <option value="chat">Chat Completions</option>
+                      <option value="responses">Responses</option>
+                    </select>
+                  </div>
+
+                  <div class="setting-row">
+                    <div class="setting-info">
+                      <strong>规划调用超时（秒）</strong>
+                      <span>主 Agent 单次规划超时上限（30–300 秒）。</span>
+                    </div>
+                    <input id="set-plan-timeout" class="setting-control num-control" type="number" min="30" max="300" step="10">
+                  </div>
                 </div>
-                <input id="set-plan-timeout" class="setting-control num-control" type="number" min="30" max="300" step="10">
-              </div>
+              </details>
 
               <div class="setting-row actions-row">
                 <div id="sm-status" class="muted" role="status">读取中…</div>
-                <div class="btn-row">
+                <div class="btn-row sm-action-btns">
                   <button type="button" id="sm-test" class="btn-secondary small">测试连接</button>
-                  <button type="button" id="sm-clear-key" class="btn-danger-ghost small">清除密钥</button>
-                  <button type="button" id="sm-enter-key" class="btn-secondary small">录入 API Key</button>
+                  <button type="button" id="sm-clear-key" class="btn-danger-ghost small" title="仅清除当前所选提供方保存在本机钥匙串中的 API Key，不影响环境变量与其他表单项">清除密钥</button>
+                  <button type="button" id="sm-enter-key" class="btn-secondary small" title="录入或更新当前提供方的 API Key（将同时保存当前表单中的提供方、模型与 Base URL）">录入 API Key</button>
                   <button type="submit" id="sm-save" class="btn-primary small">保存配置</button>
                 </div>
               </div>
@@ -1320,30 +1362,22 @@
         <div id="set-sec-security" class="settings-section hidden">
           <div class="settings-heading">
             <h2>安全与审批</h2>
-            <p>审批时效、取消确认宽限期以及进程隔离与数据存储边界。</p>
+            <p>按风险等级与使用频率组织默认权限、审批时效、无人值守边界与账号合规护栏。</p>
           </div>
 
-          <div class="setting-group">
-            <div class="setting-row">
-              <div class="setting-info">
-                <strong>无人值守（免审批托管）默认开启</strong>
-                <span>开启后新会话与新建委派自动放行常规执行权限、无冲突时自动本地合并并自动验收交付（仍受禁止 git push、防覆盖脏工作区与高危删除硬红线保护）。</span>
-              </div>
-              <label class="switch"><input id="set-autopilot-mode" type="checkbox"><span></span></label>
-            </div>
+          <div id="security-policy-status" class="security-policy-status hidden" role="alert" aria-live="assertive"></div>
+          <div id="security-policy-overview" class="security-policy-overview" aria-label="当前生效安全策略概览"></div>
 
-            <div class="setting-row">
-              <div class="setting-info">
-                <strong>通过检查后自动验收交付</strong>
-                <span>无需手动点击「验收通过」，所有子任务与验收测试完成后自动确认交付归档。</span>
-              </div>
-              <label class="switch"><input id="set-auto-accept-delivery" type="checkbox"><span></span></label>
+          <div class="setting-group">
+            <div class="setting-group-label">
+              <span>常用 · 默认权限与交互模式</span>
+              <span class="security-tier-tag">新建会话默认</span>
             </div>
 
             <div class="setting-row">
               <div class="setting-info">
                 <strong>默认 Agent 权限模式</strong>
-                <span>决定读取、修改文件与运行终端命令时是否自动放行（可在对话底部随时临时覆盖）。</span>
+                <span>决定读取、修改工作区文件与运行终端命令时是否自动放行；可在对话底部按会话临时覆盖。</span>
               </div>
               <select id="set-default-runtime-mode" class="setting-control">
                 <option value="approval-required">监督（只读放行，其余逐条确认）</option>
@@ -1356,12 +1390,52 @@
             <div class="setting-row">
               <div class="setting-info">
                 <strong>默认交互模式</strong>
-                <span>选择默认执行还是优先进入 Plan 只读规划模式。</span>
+                <span>选择默认执行或优先进入 Plan 只读规划（Plan 模式下阻止改文件与写命令，且不会因无人值守提升为完全放行）。</span>
               </div>
               <select id="set-default-interaction-mode" class="setting-control">
                 <option value="default">默认执行（Default）</option>
                 <option value="plan">仅规划（Plan：不改文件不写命令）</option>
               </select>
+            </div>
+
+            <div id="security-policy-relation-note" class="security-inline-note hidden" aria-live="polite"></div>
+          </div>
+
+          <div class="setting-group security-high-risk-group">
+            <div class="setting-group-label">
+              <span>高影响 · 无人值守、合并审批与自动验收</span>
+              <span class="security-tier-tag is-warn">高影响</span>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>新会话默认启用无人值守（免审批托管）</strong>
+                <span>开启后作用于新建会话、普通委派与 Duo：非 Plan 模式下自动放行常规执行（提升为完全放行）、无冲突时自动本地合并（脏工作区或冲突自动降级为人工审批）并隐含自动验收。默认关闭；仍受硬红线约束，且对原生 /orchestration 强制不生效。</span>
+              </div>
+              <label class="switch"><input id="set-autopilot-mode" type="checkbox"><span></span></label>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
+                <strong>新会话检查通过后自动验收交付</strong>
+                <span>开启后所有任务成功、无待审批项且叶节点审查通过即自动确认交付归档（默认关闭；开启无人值守时非 /orchestration 任务已自动验收；原生 /orchestration 始终需人工验收）。</span>
+              </div>
+              <label class="switch"><input id="set-auto-accept-delivery" type="checkbox"><span></span></label>
+            </div>
+
+            <div class="setting-row compact-row security-ref-row">
+              <div class="setting-info">
+                <strong>合并前人工审批（关联策略 · 工作区与 Git）</strong>
+                <span>区分配置值与实际生效：普通委派未开无人值守时遵循该开关，开启无人值守时普通任务自动本地合并；原生 /orchestration 始终强制人工合并审批，且永不自动 git push。</span>
+              </div>
+              <span id="security-merge-approval-pill" class="pill info">配置：开启 · 生效：需人工审批</span>
+            </div>
+          </div>
+
+          <div class="setting-group">
+            <div class="setting-group-label">
+              <span>审批护栏与不可绕过红线</span>
+              <span class="security-tier-tag">全局生效</span>
             </div>
 
             <div class="setting-row">
@@ -1382,6 +1456,14 @@
 
             <div class="setting-row">
               <div class="setting-info">
+                <strong>硬红线强制人工确认</strong>
+                <span>git push、破坏性系统清除命令及越出工作区根目录的文件修改永不自动放行。</span>
+              </div>
+              <span class="pill success">强制启用</span>
+            </div>
+
+            <div class="setting-row">
+              <div class="setting-info">
                 <strong>密钥与凭据自动脱敏</strong>
                 <span>覆盖 OpenAI / Anthropic / DeepSeek / GitHub / Bearer / Private Key，防止写入 Context 与事件流。</span>
               </div>
@@ -1390,7 +1472,10 @@
           </div>
 
           <div class="setting-group">
-            <div class="setting-group-label">ACP 账号合规与防封号保护</div>
+            <div class="setting-group-label">
+              <span>ACP 账号合规与防封号保护</span>
+              <span class="security-tier-tag">账号风控</span>
+            </div>
 
             <div class="setting-row">
               <div class="setting-info">
@@ -1438,54 +1523,79 @@
                 <span>展示各本地 ACP Agent 活跃会话、近 1 小时用量及熔断保护状态。</span>
               </div>
               <div class="btn-row">
-                <button type="button" id="refresh-compliance" class="btn-secondary small">↻ 刷新状态</button>
+                <button type="button" id="refresh-compliance" class="btn-secondary small">
+                  <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.4-3.5M13 3v2.5h-2.5"/></svg>
+                  <span>刷新状态</span>
+                </button>
                 <button type="button" id="reset-compliance-circuit" class="btn-secondary small">解除熔断</button>
               </div>
             </div>
             <div id="acp-compliance-status" class="meta-grid"></div>
           </div>
 
-          <div class="setting-group">
-            <div class="setting-group-label">运行时与隔离信息</div>
+          <details class="setting-group security-diag-details">
+            <summary class="setting-group-label security-diag-summary">
+              <span>诊断与进程隔离信息（运行时、沙箱与脱敏日志）</span>
+              <span class="security-diag-hint">按需展开</span>
+            </summary>
             <div id="settings-runtime-meta" class="meta-grid"></div>
-          </div>
-
-          <div class="setting-group">
-            <div class="setting-row compact-row">
+            <div class="setting-row compact-row security-logs-head">
               <div class="setting-info">
                 <strong>运行日志（自动脱敏 JSONL）</strong>
                 <span>记录主进程、ACP 调度与 IPC 异常，密钥与凭据均已自动脱敏。</span>
               </div>
-              <button type="button" id="refresh-logs" class="btn-secondary small">↻ 刷新日志</button>
+              <button type="button" id="refresh-logs" class="btn-secondary small">
+                <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.4-3.5M13 3v2.5h-2.5"/></svg>
+                <span>刷新日志</span>
+              </button>
             </div>
             <pre id="logs-viewer" class="logs-viewer">点击「刷新日志」加载最近运行日志…</pre>
-          </div>
+          </details>
         </div>
 
         <!-- 6. Local Agents & Custom ACP Providers -->
-        <div id="set-sec-agents" class="settings-section hidden">
-          <div class="settings-heading">
-            <h2>本地 Agent 与 ACP 注册表</h2>
-            <p>出于账号安全与合规考虑，Orca 默认不自动添加或探测任何本地 ACP。请在此按需手动添加官方驱动模板或自定义本地 ACP 命令。</p>
+        <div id="set-sec-agents" class="settings-section hidden" role="tabpanel" aria-label="本地 Agent">
+          <div class="settings-heading agents-section-head">
+            <div class="agents-section-head-text">
+              <h2>本地 Agent 与 ACP 接入</h2>
+              <p>默认不自动探测本机 CLI。可按需添加官方 ACP 实例或注册自定义本地命令。</p>
+            </div>
+            <button type="button" id="agents-return-models-btn" class="btn-secondary small hidden">
+              <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8H3.6M7.5 4.1 3.6 8l3.9 3.9"/></svg>
+              <span>返回模型配置</span>
+            </button>
           </div>
 
-          <div class="btn-row" style="margin-bottom: 12px; flex-wrap: wrap;">
-            <select id="builtin-acp-select" class="setting-control compact-select" aria-label="选择要添加的 ACP 驱动模板">
-              <option value="">选择 ACP 驱动模板…</option>
-              <option value="antigravity">Antigravity (agy acp)</option>
-              <option value="codex">Codex (codex-acp)</option>
-              <option value="claude">Claude Code</option>
-              <option value="opencode">OpenCode</option>
-            </select>
-            <input id="builtin-acp-name" class="setting-control" maxlength="64" placeholder="实例名（如 Antigravity · 工作号，可选）" style="min-width:190px;">
-            <select id="builtin-acp-isolation" class="setting-control compact-select" aria-label="选择登录环境隔离方式">
-              <option value="isolated">独立登录目录（可分别登录）</option>
-              <option value="default">复用本机默认登录</option>
-            </select>
-            <button type="button" id="btn-add-builtin-acp" class="btn-primary small">＋ 添加 ACP 实例</button>
-            <button type="button" id="set-toggle-custom-acp" class="btn-secondary small">＋ 自定义命令</button>
-            <button type="button" id="set-rescan-agents" class="btn-secondary small">↻ 刷新状态</button>
-            <button type="button" id="set-goto-roles" class="btn-secondary small">职位配置（@Role）→</button>
+          <div class="agents-toolbar-group">
+            <div class="agents-add-row">
+              <select id="builtin-acp-select" class="setting-control compact-select" aria-label="选择要添加的 ACP 驱动模板">
+                <option value="">选择 ACP 驱动模板…</option>
+                <option value="antigravity">Antigravity (agy acp)</option>
+                <option value="codex">Codex (codex-acp)</option>
+                <option value="claude">Claude Code</option>
+                <option value="opencode">OpenCode</option>
+              </select>
+              <input id="builtin-acp-name" class="setting-control agents-name-input" maxlength="64" placeholder="实例名（可选，如工作号）">
+              <select id="builtin-acp-isolation" class="setting-control compact-select" aria-label="选择登录环境隔离方式">
+                <option value="isolated">独立登录目录</option>
+                <option value="default">复用本机默认登录</option>
+              </select>
+              <button type="button" id="btn-add-builtin-acp" class="btn-primary small sm-icon-btn">
+                <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.5v9M3.5 8h9"/></svg>
+                <span class="btn-label">添加实例</span>
+              </button>
+            </div>
+            <div class="agents-util-row">
+              <button type="button" id="set-toggle-custom-acp" class="btn-secondary small sm-icon-btn">
+                <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3.5v9M3.5 8h9"/></svg>
+                <span class="btn-label">自定义命令</span>
+              </button>
+              <button type="button" id="set-rescan-agents" class="btn-secondary small sm-icon-btn">
+                <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.35-3.42"/><path d="M13 3.5V7H9.5"/></svg>
+                <span class="btn-label">刷新状态</span>
+              </button>
+              <button type="button" id="set-goto-roles" class="btn-secondary small">职位配置（@Role）→</button>
+            </div>
           </div>
 
           <div id="custom-acp-box" class="setting-group hidden">
@@ -1503,11 +1613,11 @@
               <div class="setting-row">
                 <div class="setting-info">
                   <strong>实例 ID 与显示名称</strong>
-                  <span>ID 仅含小写字母/数字/-/_，保存后即可在团队、职位与 @ 指派中使用。</span>
+                  <span>ID 仅含小写字母、数字、-、_，保存后可用于团队与 @ 指派。</span>
                 </div>
-                <div class="btn-row">
-                  <input id="ca-id" class="setting-control" required pattern="[a-z][a-z0-9_-]{1,39}" placeholder="例如 my-agent" style="min-width:130px;width:140px;">
-                  <input id="ca-name" class="setting-control" required maxlength="64" placeholder="显示名称（如 My ACP Agent）" style="min-width:160px;">
+                <div class="agents-form-pair">
+                  <input id="ca-id" class="setting-control" required pattern="[a-z][a-z0-9_-]{1,39}" placeholder="例如 my-agent">
+                  <input id="ca-name" class="setting-control" required maxlength="64" placeholder="显示名称（如 My ACP Agent）">
                 </div>
               </div>
               <div class="setting-row">
@@ -1515,19 +1625,19 @@
                   <strong>可执行命令与参数</strong>
                   <span>支持 PATH 中的命令或绝对路径；参数按空格分隔（如 <code>--acp</code>）。</span>
                 </div>
-                <div class="btn-row">
-                  <input id="ca-cmd" class="setting-control" required maxlength="512" placeholder="命令（如 agy / /usr/local/bin/agent）" style="min-width:190px;">
-                  <input id="ca-args" class="setting-control" maxlength="256" placeholder="参数（可选，空格分隔）" style="min-width:150px;">
+                <div class="agents-form-pair">
+                  <input id="ca-cmd" class="setting-control" required maxlength="512" placeholder="命令（如 agy / /usr/local/bin/agent）">
+                  <input id="ca-args" class="setting-control" maxlength="256" placeholder="参数（可选，空格分隔）">
                 </div>
               </div>
               <div class="setting-row">
                 <div class="setting-info">
                   <strong>厂商标识与默认模式</strong>
-                  <span>写模式支持通过统一审批卡片实时批准或拒绝外部 Agent 权限请求。</span>
+                  <span>写模式支持通过统一审批卡片批准或拒绝外部 Agent 权限请求。</span>
                 </div>
-                <div class="btn-row">
-                  <input id="ca-vendor" class="setting-control" maxlength="48" placeholder="厂商（如 Custom）" value="Custom" style="min-width:110px;width:120px;">
-                  <select id="ca-mode" class="setting-control" style="min-width:160px;">
+                <div class="agents-form-pair">
+                  <input id="ca-vendor" class="setting-control" maxlength="48" placeholder="厂商（如 Custom）" value="Custom">
+                  <select id="ca-mode" class="setting-control">
                     <option value="read-only">只读（read-only）</option>
                     <option value="workspace-write">隔离 Worktree（workspace-write）</option>
                   </select>
