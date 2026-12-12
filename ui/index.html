@@ -256,19 +256,21 @@
             <!-- Delegated Sub-Agents Execution Panel (collapsed to compact summary by default) -->
             <section id="agent-turn" class="agent-turn hidden" aria-label="委派执行状态">
               <div id="exec-summary-bar" class="exec-summary-bar">
-                <div class="exec-summary-main">
-                  <span id="exec-summary-dot" class="roster-dot" aria-hidden="true"></span>
-                  <span id="plan-summary" class="exec-summary-text"></span>
+                <div class="exec-summary-row">
+                  <div class="exec-summary-main">
+                    <span id="exec-summary-dot" class="roster-dot" aria-hidden="true"></span>
+                    <span id="plan-summary" class="exec-summary-text"></span>
+                  </div>
+                  <div class="exec-summary-controls">
+                    <span id="exec-cta-slot" class="exec-cta-slot hidden"></span>
+                    <button type="button" id="btn-stop-turn" class="exec-stop-btn hidden" title="停止当前运行（保留队列）">停止</button>
+                    <button type="button" id="btn-toggle-exec-detail" class="exec-toggle-btn" aria-expanded="false" aria-controls="exec-detail-body">
+                      <span id="exec-toggle-label">查看详情</span>
+                      <svg class="ico exec-toggle-caret" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 6.25L8 9.75l3.5-3.5"/></svg>
+                    </button>
+                  </div>
                 </div>
                 <div id="exec-inline-alerts" class="exec-inline-alerts hidden"></div>
-                <div class="exec-summary-controls">
-                  <span id="exec-cta-slot" class="exec-cta-slot hidden"></span>
-                  <button type="button" id="btn-stop-turn" class="exec-stop-btn hidden" title="停止当前运行（保留队列）">停止</button>
-                  <button type="button" id="btn-toggle-exec-detail" class="exec-toggle-btn" aria-expanded="false" aria-controls="exec-detail-body">
-                    <span id="exec-toggle-label">查看详情</span>
-                    <span class="exec-toggle-caret" aria-hidden="true">▾</span>
-                  </button>
-                </div>
               </div>
 
               <div id="historical-run-banner" class="historical-run-banner hidden" role="status">

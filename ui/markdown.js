@@ -214,6 +214,8 @@
   function buildCodeBlock(lang, codeText, { plainOnly = false } = {}) {
     const wrap = document.createElement('div');
     wrap.className = 'md-code-block';
+    wrap._codeText = codeText;
+    wrap._codeLang = lang || '';
 
     const head = document.createElement('div');
     head.className = 'md-code-head';
@@ -232,7 +234,7 @@
       runBtn.onclick = () => {
         wrap.dispatchEvent(new CustomEvent('orca:send-to-terminal', {
           bubbles: true,
-          detail: { command: String(codeText || '').trim() },
+          detail: { command: String(wrap._codeText ?? codeText ?? '').trim() },
         }));
       };
       actions.append(runBtn);
@@ -241,7 +243,7 @@
     copyBtn.type = 'button';
     copyBtn.className = 'text-btn md-copy-btn';
     copyBtn.textContent = '复制';
-    copyBtn.onclick = () => copyText(codeText, copyBtn);
+    copyBtn.onclick = () => copyText(wrap._codeText ?? codeText, copyBtn);
     actions.append(copyBtn);
     head.append(badge, actions);
 
@@ -250,6 +252,8 @@
     highlightCodeInto(code, codeText, lang, { plainOnly });
     pre.append(code);
 
+    wrap._codePre = pre;
+    wrap._codeEl = code;
     wrap.append(head, pre);
     return wrap;
   }
@@ -312,6 +316,9 @@
         const codeText = codeLines.join('\n');
         const plainOnly = Boolean(streaming && !closed);
         blocks.push({
+          kind: plainOnly ? 'code-open' : 'code',
+          lang,
+          codeText,
           sig: `${plainOnly ? 'code-open' : 'code'}:${lang}:${codeText}`,
           build: () => buildCodeBlock(lang, codeText, { plainOnly }),
         });
@@ -456,6 +463,8 @@
         i += 1;
       }
       blocks.push({
+        kind: 'p',
+        pLines,
         sig: `p:${pLines.join('\n')}`,
         build: () => {
           const p = document.createElement('p');
@@ -482,9 +491,37 @@
     return frag;
   }
 
+  const INLINE_TOKEN_HINT_RE = /[`*[]/;
+
+  function patchTextNodeOrElement(el, text) {
+    const nextText = String(text ?? '');
+    const first = el.childNodes?.[0];
+    if (el.childNodes?.length === 1 && first && first.nodeType === 3 && 'data' in first) {
+      const prevText = first.data;
+      if (prevText === nextText) return;
+      if (nextText.startsWith(prevText) && typeof first.appendData === 'function') {
+        first.appendData(nextText.slice(prevText.length));
+        return;
+      }
+      first.data = nextText;
+      return;
+    }
+    el.textContent = nextText;
+  }
+
   function renderSafeMarkdownInto(container, rawText, { streaming = false } = {}) {
     if (!container) return;
-    const blocks = parseMarkdownBlocks(rawText, { streaming });
+    const normalizedRaw = String(rawText ?? '');
+    const isStreaming = Boolean(streaming);
+    if (
+      container._mdLastRaw === normalizedRaw
+      && container._mdLastStreaming === isStreaming
+      && (container.children.length > 0 || !normalizedRaw.trim())
+    ) {
+      return;
+    }
+
+    const blocks = parseMarkdownBlocks(normalizedRaw, { streaming: isStreaming });
     const existing = container.children;
     let matched = 0;
     const minLen = Math.min(existing.length, blocks.length);
@@ -492,18 +529,86 @@
       matched += 1;
     }
 
+    // Fast in-place update for a single growing trailing block during streaming
+    if (isStreaming && matched === blocks.length - 1 && existing[matched]) {
+      const targetNode = existing[matched];
+      const nextBlock = blocks[matched];
+      if (
+        nextBlock.kind === 'code-open'
+        && targetNode.dataset?.blockKind === 'code-open'
+        && targetNode._codeLang === (nextBlock.lang || '')
+        && targetNode._codeEl
+      ) {
+        while (container.children.length > matched + 1) {
+          container.lastElementChild.remove();
+        }
+        patchTextNodeOrElement(targetNode._codeEl, nextBlock.codeText);
+        targetNode._codeText = nextBlock.codeText;
+        targetNode.dataset.blockSig = nextBlock.sig;
+        container._mdLastRaw = normalizedRaw;
+        container._mdLastStreaming = isStreaming;
+        return;
+      }
+      if (
+        nextBlock.kind === 'p'
+        && targetNode.dataset?.blockKind === 'p'
+      ) {
+        while (container.children.length > matched + 1) {
+          container.lastElementChild.remove();
+        }
+        const pLines = nextBlock.pLines || [];
+        if (pLines.length === 1 && !INLINE_TOKEN_HINT_RE.test(pLines[0])) {
+          patchTextNodeOrElement(targetNode, pLines[0]);
+        } else {
+          const frag = document.createDocumentFragment();
+          pLines.forEach((pl, idx) => {
+            if (idx > 0) frag.append(document.createElement('br'));
+            frag.append(renderInline(pl));
+          });
+          targetNode.replaceChildren(frag);
+        }
+        targetNode.dataset.blockSig = nextBlock.sig;
+        container._mdLastRaw = normalizedRaw;
+        container._mdLastStreaming = isStreaming;
+        return;
+      }
+    }
+
+    // Preserve horizontal scrollLeft across code-block upgrades (e.g. open fence closing)
+    const savedPreScrollByIdx = new Map();
+    for (let idx = matched; idx < existing.length; idx += 1) {
+      const pre = existing[idx]?._codePre;
+      if (pre && Number.isFinite(pre.scrollLeft) && pre.scrollLeft > 0) {
+        savedPreScrollByIdx.set(idx, pre.scrollLeft);
+      }
+    }
+
     while (container.children.length > matched) {
       container.lastElementChild.remove();
     }
     if (matched < blocks.length) {
       const frag = document.createDocumentFragment();
+      const restoredPreNodes = [];
       for (let idx = matched; idx < blocks.length; idx += 1) {
-        const node = blocks[idx].build();
-        if (node.dataset) node.dataset.blockSig = blocks[idx].sig;
+        const block = blocks[idx];
+        const node = block.build();
+        if (node.dataset) {
+          node.dataset.blockSig = block.sig;
+          if (block.kind) node.dataset.blockKind = block.kind;
+        }
+        if (savedPreScrollByIdx.has(idx) && node._codePre) {
+          restoredPreNodes.push([node._codePre, savedPreScrollByIdx.get(idx)]);
+        }
         frag.append(node);
       }
       container.append(frag);
+      for (const [pre, left] of restoredPreNodes) {
+        pre.scrollLeft = left;
+      }
     }
+
+    container._mdLastRaw = normalizedRaw;
+    container._mdLastStreaming = isStreaming;
   }
 
   const EXT_TO_LANG = {

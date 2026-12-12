@@ -154,6 +154,7 @@ test('Electron E2E Conversation Switching: zero unchanged DOM rebuilds, anchor s
           typeof drafts !== 'undefined'
           && Array.isArray(drafts)
           && drafts.length >= 200
+          && Boolean(projectInfo?.rootPath)
           && document.querySelector('[data-thread-id="${ids.longConvA}"] .thread-item')
           && document.querySelector('[data-thread-id="${ids.longConvB}"] .thread-item')
         ) {

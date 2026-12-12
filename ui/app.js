@@ -216,6 +216,20 @@ let lastPipelineControlsSig = '';
 let lastExecCtaSig = '';
 const liveTurnByConv = new Map();
 let liveTurnRenderTimer = null;
+let liveTurnScrollRaf = null;
+let liveTurnScrollSeq = 0;
+let liveTurnFollowConvId = null;
+let liveTurnFollowMinTop = -1;
+
+function cancelLiveTurnScrollFollow() {
+  liveTurnScrollSeq += 1;
+  liveTurnFollowConvId = null;
+  liveTurnFollowMinTop = -1;
+  if (liveTurnScrollRaf !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(liveTurnScrollRaf);
+  }
+  liveTurnScrollRaf = null;
+}
 const pendingCanvasStreamConvs = new Set();
 let canvasLiveRenderTimer = null;
 
@@ -722,6 +736,7 @@ function isDraftReplying(draft) {
 
 function clearConversationReplyingState(convId, draftObj = null) {
   if (!convId) return;
+  if (convId === active) cancelLiveTurnScrollFollow();
   replyingConversations.delete(convId);
   replyingStartedAt.delete(convId);
   liveTurnByConv.delete(convId);
@@ -1198,17 +1213,22 @@ function restoreWorkspaceScroll(convId = active) {
     return scroller.scrollHeight;
   };
 
+  cancelLiveTurnScrollFollow();
   const targetTop = computeTargetTop();
   if (Number.isFinite(targetTop) && targetTop >= 0) {
     const seq = ++workspaceScrollRestoreSeq;
     suppressWorkspaceScrollSave = true;
     scroller.scrollTop = targetTop;
+    const appliedTop = scroller.scrollTop;
     requestAnimationFrame(() => {
       if (seq !== workspaceScrollRestoreSeq) return;
       if (currentView === 'workspace' && (!convId || active === convId)) {
-        const settledTop = computeTargetTop();
-        if (Number.isFinite(settledTop) && settledTop >= 0 && Math.abs(scroller.scrollTop - settledTop) > 0.5) {
-          scroller.scrollTop = settledTop;
+        const userScrolledAway = Math.abs(scroller.scrollTop - appliedTop) > 4;
+        if (!userScrolledAway) {
+          const settledTop = computeTargetTop();
+          if (Number.isFinite(settledTop) && settledTop >= 0 && Math.abs(scroller.scrollTop - settledTop) > 0.5) {
+            scroller.scrollTop = settledTop;
+          }
         }
         scheduleChatAnchorActiveSync();
       }
@@ -1228,6 +1248,9 @@ el('timeline-scroll').addEventListener('scroll', () => {
   if (currentView !== 'workspace' || suppressWorkspaceScrollSave) return;
   const scroller = el('timeline-scroll');
   const top = scroller.scrollTop;
+  if (liveTurnScrollRaf !== null && liveTurnFollowMinTop >= 0 && top < liveTurnFollowMinTop - 2) {
+    cancelLiveTurnScrollFollow();
+  }
   if (active && pendingScrollRestoreConvId === active && top === 0 && (workspaceScrollTopByConv.get(active) || 0) > 0) {
     return;
   }
@@ -6913,6 +6936,47 @@ function renderMessageBodyInto(card, msg) {
   }
 }
 
+const TURN_ACTION_SVG_NS = 'http://www.w3.org/2000/svg';
+const TURN_ACTION_ICON_PATHS = Object.freeze({
+  edit: [{ tag: 'path', attrs: { d: 'M11.6 2.4a1.4 1.4 0 0 1 2 2l-7 7-2.6.6.6-2.6z' } }],
+  rollback: [{ tag: 'path', attrs: { d: 'M5.5 4.2 2.5 7.2l3 3M3 7.2h6.2a3.3 3.3 0 1 1 0 6.6H7.2' } }],
+  fork: [
+    { tag: 'circle', attrs: { cx: '4.2', cy: '4', r: '1.4' } },
+    { tag: 'circle', attrs: { cx: '11.8', cy: '4', r: '1.4' } },
+    { tag: 'circle', attrs: { cx: '8', cy: '12.2', r: '1.4' } },
+    { tag: 'path', attrs: { d: 'M4.2 5.4v1.4A2.2 2.2 0 0 0 6.4 9H8m3.8-3.6v1.4A2.2 2.2 0 0 1 9.6 9H8v1.8' } },
+  ],
+  copy: [
+    { tag: 'rect', attrs: { x: '5.5', y: '5.5', width: '7.5', height: '7.5', rx: '1.4' } },
+    { tag: 'path', attrs: { d: 'M3.5 10.5H3a1.4 1.4 0 0 1-1.4-1.4V3A1.4 1.4 0 0 1 3 1.6h6.1A1.4 1.4 0 0 1 10.5 3v.5' } },
+  ],
+});
+
+function createTurnActionSvg(kind) {
+  const svg = document.createElementNS(TURN_ACTION_SVG_NS, 'svg');
+  svg.setAttribute('class', 'ico');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('aria-hidden', 'true');
+  for (const shape of TURN_ACTION_ICON_PATHS[kind] || []) {
+    const node = document.createElementNS(TURN_ACTION_SVG_NS, shape.tag);
+    for (const [k, v] of Object.entries(shape.attrs)) node.setAttribute(k, v);
+    svg.append(node);
+  }
+  return svg;
+}
+
+function buildTurnActionButton(kind, labelText, titleText) {
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'turn-act-btn';
+  btn.title = titleText;
+  const label = document.createElement('span');
+  label.textContent = labelText;
+  btn.append(createTurnActionSvg(kind), label);
+  btn._labelEl = label;
+  return btn;
+}
+
 function createTurnNode(draft, msg, key) {
   const isUser = msg.role === 'user';
   const card = document.createElement('article');
@@ -6926,11 +6990,7 @@ function createTurnNode(draft, msg, key) {
   actions.className = 'turn-actions';
 
   if (isUser) {
-    const editBtn = document.createElement('button');
-    editBtn.type = 'button';
-    editBtn.className = 'turn-act-btn';
-    editBtn.title = '重新编辑并从此处重发';
-    editBtn.textContent = '✎ 编辑';
+    const editBtn = buildTurnActionButton('edit', '编辑', '重新编辑并从此处重发');
     editBtn.onclick = () => {
       const m = card._msgRef;
       if (!m?.id || isDraftReplying(card._draftRef)) return;
@@ -6943,33 +7003,21 @@ function createTurnNode(draft, msg, key) {
       renderConversationTurns(card._draftRef, { skipAnimation: true });
     };
 
-    const rollbackBtn = document.createElement('button');
-    rollbackBtn.type = 'button';
-    rollbackBtn.className = 'turn-act-btn';
-    rollbackBtn.title = '回滚到此消息之前并放回输入框';
-    rollbackBtn.textContent = '↶ 回滚';
+    const rollbackBtn = buildTurnActionButton('rollback', '回滚', '回滚到此消息之前并放回输入框');
     rollbackBtn.onclick = () => void handleRollbackMessage(card._draftRef, card._msgRef, { putInComposer: true });
 
     card._editBtn = editBtn;
     card._rollbackBtn = rollbackBtn;
     actions.append(editBtn, rollbackBtn);
   } else {
-    const forkBtn = document.createElement('button');
-    forkBtn.type = 'button';
-    forkBtn.className = 'turn-act-btn';
-    forkBtn.title = '从此条 AI 回复分叉出一条新对话';
-    forkBtn.textContent = '⑂ 分叉';
+    const forkBtn = buildTurnActionButton('fork', '分叉', '从此条 AI 回复分叉出一条新对话');
     forkBtn.onclick = () => void handleForkFromMessage(card._draftRef, card._msgRef);
     card._forkBtn = forkBtn;
     actions.append(forkBtn);
   }
 
-  const copyBtn = document.createElement('button');
-  copyBtn.type = 'button';
-  copyBtn.className = 'turn-act-btn';
-  copyBtn.title = '复制内容';
-  copyBtn.textContent = '复制';
-  copyBtn.onclick = () => copyToClipboard(card._msgRef?.content || '', copyBtn);
+  const copyBtn = buildTurnActionButton('copy', '复制', '复制内容');
+  copyBtn.onclick = () => copyToClipboard(card._msgRef?.content || '', copyBtn._labelEl || copyBtn);
   actions.append(copyBtn);
 
   const time = document.createElement('span');
@@ -8440,17 +8488,17 @@ if (el('btn-toggle-exec-detail')) {
     if (!draft) return;
     const next = !isExecExpanded(draft);
     executionExpandedByConv.set(draft.id, next);
-    applyExecExpandedState(draft, next, { animate: true, preserveAnchor: true });
+    const summaryBar = el('exec-summary-bar');
+    const scroller = el('timeline-scroll');
+    const beforeTop = summaryBar ? summaryBar.getBoundingClientRect().top : null;
+    applyExecExpandedState(draft, next, { animate: true, preserveAnchor: false });
+    renderExecSummaryAndAlerts(draft, getDisplayedRunTasks(draft), getDisplayedRunId(draft));
     if (next) {
-      // Populate expanded details immediately while keeping summary bar anchored
-      const summaryBar = el('exec-summary-bar');
-      const scroller = el('timeline-scroll');
-      const beforeTop = summaryBar ? summaryBar.getBoundingClientRect().top : null;
       renderExpandedExecutionDetails(draft);
-      if (beforeTop !== null && summaryBar && scroller) {
-        const delta = summaryBar.getBoundingClientRect().top - beforeTop;
-        if (Math.abs(delta) > 0.5) scroller.scrollTop += delta;
-      }
+    }
+    if (beforeTop !== null && summaryBar && scroller) {
+      const delta = summaryBar.getBoundingClientRect().top - beforeTop;
+      if (Math.abs(delta) > 0.5) scroller.scrollTop += delta;
     }
   };
 }
@@ -10277,7 +10325,7 @@ function renderDeliverySummaryPanel(draft, runId) {
   if (!wrap) return;
   const runDetail = activeRunDetail?.runId === runId ? activeRunDetail : null;
   if (!runDetail) {
-    if (lastDeliveryPanelSig !== '') {
+    if (lastDeliveryPanelSig !== '' || !wrap.classList.contains('hidden') || wrap.childNodes.length) {
       lastDeliveryPanelSig = '';
       wrap.classList.add('hidden');
       if (wrap.childNodes.length) wrap.replaceChildren();
@@ -10296,7 +10344,7 @@ function renderDeliverySummaryPanel(draft, runId) {
   const isReworkInProgress = !currentDelivery && otherDeliveries.length > 0;
 
   if (!wf && !currentDelivery && otherDeliveries.length === 0) {
-    if (lastDeliveryPanelSig !== '') {
+    if (lastDeliveryPanelSig !== '' || !wrap.classList.contains('hidden') || wrap.childNodes.length) {
       lastDeliveryPanelSig = '';
       wrap.classList.add('hidden');
       if (wrap.childNodes.length) wrap.replaceChildren();
@@ -10327,7 +10375,7 @@ function renderDeliverySummaryPanel(draft, runId) {
   const handoffOpen = Boolean(wf && workflowHandoffExpandedByWork.get(workId));
   const guidanceOpen = Boolean(wf && workflowGuidanceOpenByWork.get(workId));
   if (wf && isActivelyRunningWf && !handoffOpen && !guidanceOpen) {
-    if (lastDeliveryPanelSig !== '') {
+    if (lastDeliveryPanelSig !== '' || !wrap.classList.contains('hidden') || wrap.childNodes.length) {
       lastDeliveryPanelSig = '';
       wrap.classList.add('hidden');
       if (wrap.childNodes.length) wrap.replaceChildren();
@@ -10464,6 +10512,79 @@ function renderDeliverySummaryPanel(draft, runId) {
   flushPendingDeliveryFocus();
 }
 
+function handleExecSummaryCtaClick(btn) {
+  const ctx = btn?._u1Ctx;
+  if (!ctx || !ctx.cta) return;
+  const curCta = ctx.cta;
+  if (curCta.kind === 'approve_merge') {
+    const wrap = el('exec-approval-rows');
+    const targetRow = (curCta.approvalId && wrap?.querySelector(`.exec-approval-row[data-approval-key="ap:${curCta.approvalId}"]`))
+      || wrap?.querySelector('.exec-approval-row.is-pending')
+      || wrap?.querySelector('.exec-approval-row');
+    if (targetRow) {
+      targetRow.classList.remove('just-focused');
+      void targetRow.offsetWidth;
+      targetRow.classList.add('just-focused');
+      setTimeout(() => targetRow.classList.remove('just-focused'), 1400);
+      targetRow.scrollIntoView({ block: 'nearest' });
+      const focusTarget = targetRow.querySelector('.exec-inline-btn.approve, .approval-ev-pill, button');
+      if (focusTarget) focusTarget.focus({ preventScroll: true });
+    }
+    return;
+  }
+  if (curCta.kind === 'handoff_failures') {
+    const workId = ctx.runDetail?.workflowSession?.workId
+      || ctx.runDetail?.workId
+      || ctx.draft?.workflowSession?.workId
+      || ctx.draft?.workId
+      || ctx.runId
+      || null;
+    if (workId) {
+      workflowHandoffExpandedByWork.set(workId, true);
+      lastDeliveryPanelSig = '';
+      renderDeliverySummaryPanel(ctx.draft, ctx.runId);
+    }
+    const wrap = el('delivery-summary-panel');
+    const roundCard = curCta.roundNo
+      ? wrap?.querySelector(`.handoff-round-card[data-round-no="${curCta.roundNo}"]`)
+      : wrap?.querySelector('.handoff-round-card');
+    const target = roundCard || wrap?.querySelector('.workflow-loop-card') || wrap;
+    if (target) {
+      target.classList.remove('just-focused');
+      void target.offsetWidth;
+      target.classList.add('just-focused');
+      setTimeout(() => target.classList.remove('just-focused'), 1400);
+      target.scrollIntoView({ block: 'nearest' });
+    }
+    return;
+  }
+  if (curCta.kind === 'open_review_task') {
+    const rev = (ctx.tasks || []).find(t => t.taskId === curCta.taskId)
+      || (ctx.tasks || []).find(t => t.kind === 'review' && t.acceptanceState === 'failed')
+      || (ctx.tasks || []).find(t => t.kind === 'review');
+    if (rev?.taskId) selectAgentTask(rev.taskId, true, true);
+    return;
+  }
+  if (curCta.kind === 'open_failed_task' || curCta.kind === 'failed_task') {
+    const failed = (ctx.tasks || []).find(t => t.taskId === curCta.taskId)
+      || (ctx.tasks || []).find(t => ['FAILED', 'INTERRUPTED'].includes(t.state));
+    if (failed?.taskId) selectAgentTask(failed.taskId, true, true);
+    return;
+  }
+  if (curCta.kind === 'open_delivery' || curCta.kind === 'acceptance') {
+    const wrap = el('delivery-summary-panel');
+    if (wrap && !wrap.classList.contains('hidden')) {
+      wrap.classList.remove('just-focused');
+      void wrap.offsetWidth;
+      wrap.classList.add('just-focused');
+      setTimeout(() => wrap.classList.remove('just-focused'), 1400);
+      wrap.scrollIntoView({ block: 'nearest' });
+      const focusTarget = wrap.querySelector('.delivery-btn.accept, .delivery-btn, button');
+      if (focusTarget) focusTarget.focus({ preventScroll: true });
+    }
+  }
+}
+
 function renderExecSummaryCta(draft, runId, runDetail, tasks, cta) {
   const slot = el('exec-cta-slot');
   if (!slot) return;
@@ -10474,87 +10595,417 @@ function renderExecSummaryCta(draft, runId, runDetail, tasks, cta) {
     return;
   }
   const ctaSig = JSON.stringify([runId || '', cta.kind || '', cta.label || '', cta.taskId || '', cta.approvalId || '', cta.roundNo || '']);
-  if (ctaSig === lastExecCtaSig && slot.firstElementChild) {
+  const existingBtn = slot.firstElementChild;
+  if (ctaSig === lastExecCtaSig && existingBtn) {
     slot.classList.remove('hidden');
-    slot.firstElementChild._u1Ctx = { draft, runId, runDetail, tasks, cta };
+    existingBtn._u1Ctx = { draft, runId, runDetail, tasks, cta };
     return;
   }
   lastExecCtaSig = ctaSig;
+  if (existingBtn && existingBtn.tagName === 'BUTTON' && existingBtn.dataset.ctaKind === (cta.kind || '')) {
+    const nextCls = `exec-cta-btn kind-${cta.kind || 'default'}`;
+    if (existingBtn.className !== nextCls) existingBtn.className = nextCls;
+    if (existingBtn.textContent !== cta.label) existingBtn.textContent = cta.label;
+    existingBtn.title = cta.title || cta.label;
+    existingBtn._u1Ctx = { draft, runId, runDetail, tasks, cta };
+    slot.classList.remove('hidden');
+    return;
+  }
   const btn = document.createElement('button');
   btn.type = 'button';
   btn.className = `exec-cta-btn kind-${cta.kind || 'default'}`;
   btn.dataset.ctaKind = cta.kind || '';
   btn.textContent = cta.label;
+  btn.title = cta.title || cta.label;
   btn._u1Ctx = { draft, runId, runDetail, tasks, cta };
-  btn.onclick = () => {
-    const ctx = btn._u1Ctx || { draft, runId, runDetail, tasks, cta };
-    const curCta = ctx.cta;
-    if (curCta.kind === 'approve_merge') {
-      const wrap = el('exec-approval-rows');
-      const targetRow = (curCta.approvalId && wrap?.querySelector(`.exec-approval-row[data-approval-key="ap:${curCta.approvalId}"]`))
-        || wrap?.querySelector('.exec-approval-row.is-pending')
-        || wrap?.querySelector('.exec-approval-row');
-      if (targetRow) {
-        targetRow.classList.remove('just-focused');
-        void targetRow.offsetWidth;
-        targetRow.classList.add('just-focused');
-        setTimeout(() => targetRow.classList.remove('just-focused'), 1400);
-        targetRow.scrollIntoView({ block: 'nearest' });
-        const focusTarget = targetRow.querySelector('.exec-inline-btn.approve, .approval-ev-pill, button');
-        if (focusTarget) focusTarget.focus({ preventScroll: true });
-      }
-      return;
-    }
-    if (curCta.kind === 'handoff_failures') {
-      const workId = ctx.runDetail?.workflowSession?.workId
-        || ctx.runDetail?.workId
-        || ctx.draft?.workflowSession?.workId
-        || ctx.draft?.workId
-        || ctx.runId
-        || null;
-      if (workId) {
-        workflowHandoffExpandedByWork.set(workId, true);
-        lastDeliveryPanelSig = '';
-        renderDeliverySummaryPanel(ctx.draft, ctx.runId);
-      }
-      const wrap = el('delivery-summary-panel');
-      const roundCard = curCta.roundNo
-        ? wrap?.querySelector(`.handoff-round-card[data-round-no="${curCta.roundNo}"]`)
-        : wrap?.querySelector('.handoff-round-card');
-      const target = roundCard || wrap?.querySelector('.workflow-loop-card') || wrap;
-      if (target) {
-        target.classList.remove('just-focused');
-        void target.offsetWidth;
-        target.classList.add('just-focused');
-        setTimeout(() => target.classList.remove('just-focused'), 1400);
-        target.scrollIntoView({ block: 'nearest' });
-      }
-      return;
-    }
-    if (curCta.kind === 'open_failed_task' || curCta.kind === 'failed_task') {
-      const failed = (ctx.tasks || []).find(t => t.taskId === curCta.taskId)
-        || (ctx.tasks || []).find(t => ['FAILED', 'INTERRUPTED'].includes(t.state));
-      if (failed?.taskId) selectAgentTask(failed.taskId, true, true);
-      return;
-    }
-    if (curCta.kind === 'open_delivery' || curCta.kind === 'acceptance') {
-      const wrap = el('delivery-summary-panel');
-      if (wrap && !wrap.classList.contains('hidden')) {
-        wrap.classList.remove('just-focused');
-        void wrap.offsetWidth;
-        wrap.classList.add('just-focused');
-        setTimeout(() => wrap.classList.remove('just-focused'), 1400);
-        wrap.scrollIntoView({ block: 'nearest' });
-      }
-    }
-  };
+  btn.onclick = () => handleExecSummaryCtaClick(btn);
   slot.classList.remove('hidden');
   slot.replaceChildren(btn);
+}
+
+function formatSummaryStopLabel(progress, tasks, runDetail) {
+  const raw = String(progress?.stopLabel || '停止').trim();
+  if (raw === '停止中') return '停止中';
+  const wf = runDetail?.workflowSession || null;
+  if (wf && isDuoModeValue(wf.mode)) return '停止协作';
+  return '停止';
+}
+
+function formatSummaryTaskLabel(task) {
+  if (!task) return '执行任务';
+  const owner = task.roleName || task.agent || task.agentId || '执行 Agent';
+  const cleanObj = String(task.objective || '').replace(/\s+/g, ' ').trim();
+  if (cleanObj && !/^(?:子任务|execute|verify|repair|review)$/i.test(cleanObj)) {
+    return `${owner} · ${cleanObj}`;
+  }
+  const cleanTool = String(task.latestTool || '').replace(/\s+/g, ' ').trim();
+  if (cleanTool) return `${owner} · ${cleanTool}`;
+  return `${owner}执行中`;
+}
+
+function deriveExecSummaryPresentation({ draft, tasks, runId, runDetail, progress, expanded, viewingHistorical }) {
+  const total = tasks.length;
+  const defaultHeadline = String(progress?.headline || '').trim();
+  if (!total) {
+    return {
+      headline: defaultHeadline,
+      title: defaultHeadline,
+      dotCls: progress?.dotCls || 'roster-dot',
+      compactExpanded: false,
+      cta: progress?.cta || null,
+      tone: 'neutral',
+    };
+  }
+
+  const runningTasks = tasks.filter(t => ['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED'].includes(t?.state));
+  const failedTasks = tasks.filter(t => ['FAILED', 'INTERRUPTED'].includes(t?.state));
+  const doneTasks = tasks.filter(t => t?.state === 'SUCCEEDED');
+  const pendingQuestions = getPendingTaskQuestionsForRun(draft, tasks, runId);
+  const queuedSlotEntries = getQueuedAnsweredSlotTasksForRun(draft, tasks, runId, pendingQuestions);
+  const queuedSlotTasks = queuedSlotEntries.length
+    ? queuedSlotEntries.map(x => x.task)
+    : tasks.filter(t => isTaskAnsweredWaitingSlot(t, runDetail || {}, draft));
+  const approvals = (runDetail && (!runId || !runDetail.runId || runDetail.runId === runId) && Array.isArray(runDetail.approvals))
+    ? runDetail.approvals
+    : (!viewingHistorical && Array.isArray(draft?.approvals) ? draft.approvals : []);
+  const pendingApprovals = approvals.filter(a => a?.decision === 'pending');
+  const pendingApprovalTasks = tasks.filter(t => t?.state === 'WAITING_APPROVAL');
+  const approvalCnt = Math.max(pendingApprovals.length, pendingApprovalTasks.length);
+  const mergeState = deriveRunMergeState(tasks, runId, runDetail, viewingHistorical ? null : draft);
+  const wf = runDetail?.workflowSession && isDuoModeValue(runDetail.workflowSession.mode)
+    ? runDetail.workflowSession
+    : (!viewingHistorical && draft?.workflowSession && isDuoModeValue(draft.workflowSession.mode) ? draft.workflowSession : null);
+  const activeTests = Array.isArray(runDetail?.activeTests) ? runDetail.activeTests : [];
+  const runStatus = (runDetail && (!runId || !runDetail.runId || runDetail.runId === runId))
+    ? (runDetail.status || null)
+    : (!viewingHistorical ? (draft?.runStatus || null) : null);
+  const delivery = (runDetail && (!runId || !runDetail.runId || runDetail.runId === runId) && runDetail.delivery)
+    ? runDetail.delivery
+    : (!viewingHistorical && draft?.delivery && (!runId || !draft.delivery.runId || draft.delivery.runId === runId) ? draft.delivery : null);
+  const deliveryStatus = delivery?.acceptanceStatus || null;
+  const completionBlocker = window.SuperAgentSidebar?.getOrchestrationCompletionBlocker
+    ? window.SuperAgentSidebar.getOrchestrationCompletionBlocker(tasks, {
+      workflowMode: runDetail?.workflowMode || draft?.workflowMode || null,
+      runStatus,
+    })
+    : null;
+  const hasPassedReview = tasks.some(t => t?.kind === 'review' && t?.state === 'SUCCEEDED' && t?.acceptanceState === 'passed');
+  const allSucceeded = total > 0 && doneTasks.length === total;
+
+  // Historical run: strictly scoped to displayed historical tasks, read-only semantics
+  if (viewingHistorical) {
+    let fullHeadline;
+    let dotCls = 'roster-dot';
+    let tone = 'neutral';
+    if (failedTasks.length > 0) {
+      const f = failedTasks[0];
+      const owner = f.roleName || f.agent || f.agentId || '任务';
+      fullHeadline = failedTasks.length > 1
+        ? `历史只读 · ${failedTasks.length} 项异常 · ${total} 个任务`
+        : `历史只读 · ${owner}${f.state === 'INTERRUPTED' ? '已中断' : '执行失败'} · ${total} 个任务`;
+      dotCls = 'roster-dot failed';
+      tone = 'danger';
+    } else if (completionBlocker?.kind === 'review_failed') {
+      fullHeadline = `历史只读 · 审查未通过 · ${total} 个任务`;
+      dotCls = 'roster-dot failed';
+      tone = 'danger';
+    } else if (mergeState.hasMerged) {
+      fullHeadline = total > 1 ? `历史只读 · 已完成并合并 · ${total} 个任务` : '历史只读 · 已完成并合并';
+      dotCls = 'roster-dot succeeded';
+      tone = 'success';
+    } else if (allSucceeded && hasPassedReview) {
+      const revText = mergeState.hasMergeTarget ? '审查通过（未合并）' : '审查通过';
+      fullHeadline = total > 1 ? `历史只读 · ${revText} · ${total} 个任务` : `历史只读 · ${revText}`;
+      dotCls = 'roster-dot succeeded';
+      tone = 'success';
+    } else {
+      fullHeadline = `历史只读 · 已完成 ${doneTasks.length}/${total}`;
+      dotCls = allSucceeded ? 'roster-dot succeeded' : 'roster-dot';
+      tone = allSucceeded ? 'success' : 'neutral';
+    }
+    return {
+      headline: expanded ? `历史摘要 · ${total} 个任务` : fullHeadline,
+      title: fullHeadline,
+      dotCls,
+      compactExpanded: expanded,
+      cta: null,
+      tone,
+    };
+  }
+
+  let fullHeadline = defaultHeadline;
+  let fullTitle = defaultHeadline;
+  let dotCls = progress?.dotCls || 'roster-dot';
+  let cta = progress?.cta || null;
+  let tone = 'neutral';
+  let expandedLabel = `执行摘要 · ${total} 个任务`;
+
+  if (approvalCnt > 0) {
+    const mergeAp = pendingApprovals.find(a => a.kind === 'git_merge' || a.kind === 'merge');
+    const anyPendingAp = mergeAp || pendingApprovals[0] || null;
+    const mergeTarget = anyPendingAp?.payload?.targetBranch || anyPendingAp?.targetBranch || 'main';
+    const isMergeAp = anyPendingAp?.kind === 'git_merge' || anyPendingAp?.kind === 'merge';
+    const apTitle = isMergeAp
+      ? `等待审批合并到 ${mergeTarget}`
+      : `存在 ${approvalCnt} 项待审批`;
+    const failNote = failedTasks.length > 0 ? ` · ${failedTasks.length} 项异常` : '';
+    const countNote = (!wf && total > 1) ? ` · ${total} 个任务` : '';
+    fullHeadline = wf?.phase === 'waiting_user_confirmation'
+      ? defaultHeadline
+      : `${apTitle}${failNote}${countNote}`;
+    fullTitle = fullHeadline;
+    dotCls = 'roster-dot waiting';
+    tone = 'warn';
+    expandedLabel = total > 1 ? `执行摘要 · 待审批 · ${total} 个任务` : '执行摘要 · 待审批';
+  } else if (!wf && pendingQuestions.length > 0) {
+    const firstQ = pendingQuestions[0];
+    const firstQTask = tasks.find(t => t.taskId === firstQ.taskId)
+      || tasks.find(t => t.state === 'WAITING_USER_INPUT');
+    const actor = firstQTask?.roleName ? `@${firstQTask.roleName}` : (firstQTask?.agent || '执行任务');
+    const runNote = runningTasks.length > 0 ? ` · ${runningTasks.length} 项运行中` : '';
+    const failNote = failedTasks.length > 0 ? ` · ${failedTasks.length} 项异常` : '';
+    const countNote = total > 1 ? ` · ${doneTasks.length}/${total} 已完成` : '';
+    fullHeadline = pendingQuestions.length > 1
+      ? `${pendingQuestions.length} 项任务待你答复${runNote}${failNote}${countNote}`
+      : `${actor} 待你答复${runNote}${failNote}${countNote}`;
+    fullTitle = firstQ.question ? `${fullHeadline}：${String(firstQ.question).replace(/\s+/g, ' ').trim()}` : fullHeadline;
+    dotCls = 'roster-dot waiting';
+    tone = 'warn';
+    cta = null;
+    expandedLabel = total > 1 ? `执行摘要 · 待答复 · ${total} 个任务` : '执行摘要 · 待答复';
+  } else if (runningTasks.length > 0 || activeTests.length > 0) {
+    if (!wf && runningTasks.length === 1 && activeTests.length === 0) {
+      const activeTask = runningTasks[0];
+      const baseLabel = formatSummaryTaskLabel(activeTask);
+      const slotNote = queuedSlotTasks.length > 0 ? ` · ${queuedSlotTasks.length} 项等空位` : '';
+      const failNote = failedTasks.length > 0 ? ` · ${failedTasks.length} 项异常` : '';
+      const countNote = total > 1 ? ` · ${total} 个任务` : '';
+      fullHeadline = `${baseLabel}${slotNote}${failNote}${countNote}`;
+      const toolName = String(activeTask.latestTool || '').trim();
+      fullTitle = toolName ? `${fullHeadline}（当前操作：${toolName}）` : fullHeadline;
+    } else if (!wf && runningTasks.length > 1) {
+      const roleNames = runningTasks.slice(0, 2).map(t => (t.roleName ? `@${t.roleName}` : (t.agent || 'Agent')));
+      const extraRun = runningTasks.length > 2 ? ` 等 ${runningTasks.length} 项` : '';
+      const slotNote = queuedSlotTasks.length > 0 ? ` · ${queuedSlotTasks.length} 项等空位` : '';
+      const failNote = failedTasks.length > 0 ? ` · ${failedTasks.length} 项异常` : '';
+      fullHeadline = `${runningTasks.length} 项运行中（${roleNames.join('、')}${extraRun}）${slotNote}${failNote} · 共 ${total} 个任务`;
+      fullTitle = defaultHeadline ? `${fullHeadline}｜${defaultHeadline}` : fullHeadline;
+    }
+    dotCls = 'roster-dot running pulse';
+    tone = failedTasks.length > 0 ? 'danger' : 'info';
+    expandedLabel = total > 1 ? `执行摘要 · ${total} 个任务` : '执行摘要 · 运行中';
+  } else if (!wf && queuedSlotTasks.length > 0) {
+    const firstSlot = queuedSlotTasks[0];
+    const actor = firstSlot?.roleName ? `@${firstSlot.roleName}` : (firstSlot?.agent || '执行任务');
+    const failNote = failedTasks.length > 0 ? ` · ${failedTasks.length} 项异常` : '';
+    const countNote = total > 1 ? ` · ${doneTasks.length}/${total} 已完成` : '';
+    fullHeadline = `${actor} 已答复，等待并发空位${failNote}${countNote}`;
+    fullTitle = fullHeadline;
+    dotCls = 'roster-dot running pulse';
+    tone = 'info';
+    cta = null;
+    expandedLabel = total > 1 ? `执行摘要 · ${total} 个任务` : '执行摘要 · 等待空位';
+  } else if (failedTasks.length > 0) {
+    const f = failedTasks[0];
+    const owner = f.roleName || f.agent || f.agentId || '任务';
+    fullHeadline = failedTasks.length > 1
+      ? `${owner}${f.state === 'INTERRUPTED' ? '已中断' : '执行失败'} 等 ${failedTasks.length} 项异常${total > 1 ? ` · ${total} 个任务` : ''}`
+      : `${owner}${f.state === 'INTERRUPTED' ? '已中断' : '执行失败'}${total > 1 ? ` · ${total} 个任务` : ''}`;
+    fullTitle = f.objective ? `${fullHeadline}：${String(f.objective).replace(/\s+/g, ' ').trim()}` : fullHeadline;
+    dotCls = 'roster-dot failed';
+    tone = 'danger';
+    expandedLabel = total > 1 ? `执行摘要 · ${total} 个任务` : '执行摘要 · 需处理';
+  } else if (deliveryStatus === 'pending') {
+    const prefix = mergeState.hasMerged ? '已合并 · 待人工验收' : '交付已就绪 · 待人工验收';
+    fullHeadline = total > 1 ? `${prefix} · ${total} 个任务` : prefix;
+    fullTitle = fullHeadline;
+    dotCls = 'roster-dot waiting';
+    tone = 'warn';
+    if (!cta && delivery?.id) {
+      cta = { kind: 'acceptance', deliveryId: delivery.id, label: '去验收确认' };
+    }
+    expandedLabel = total > 1
+      ? `执行摘要 · ${mergeState.hasMerged ? '已合并待验收' : '待验收'} · ${total} 个任务`
+      : `执行摘要 · ${mergeState.hasMerged ? '已合并待验收' : '待验收'}`;
+  } else if (completionBlocker && runningTasks.length === 0) {
+    const isRevFailed = completionBlocker.kind === 'review_failed';
+    const isUncovered = completionBlocker.kind === 'uncovered_write';
+    fullHeadline = isRevFailed
+      ? `审查未通过 · 请查看审查意见${total > 1 ? ` · ${total} 个任务` : ''}`
+      : (isUncovered
+        ? `待独立审查 · 请核查写入改动${total > 1 ? ` · ${total} 个任务` : ''}`
+        : `审查待确认 · 请查看审查详情${total > 1 ? ` · ${total} 个任务` : ''}`);
+    fullTitle = fullHeadline;
+    dotCls = isRevFailed ? 'roster-dot failed' : 'roster-dot waiting';
+    tone = isRevFailed ? 'danger' : 'warn';
+    if (isRevFailed && !expanded) {
+      const revTask = completionBlocker.task
+        || tasks.find(t => t.kind === 'review' && t.acceptanceState === 'failed')
+        || tasks.find(t => t.kind === 'review');
+      if (revTask?.taskId) {
+        cta = { kind: 'open_review_task', taskId: revTask.taskId, label: '查看审查', title: '展开并定位未通过的审查任务' };
+      }
+    }
+    expandedLabel = total > 1
+      ? `执行摘要 · ${isRevFailed ? '审查未通过' : '待审查'} · ${total} 个任务`
+      : `执行摘要 · ${isRevFailed ? '审查未通过' : '待审查'}`;
+  } else if (deliveryStatus === 'accepted' || runStatus === 'COMPLETED' || allSucceeded) {
+    if (mergeState.hasMerged) {
+      fullHeadline = total > 1 ? `已完成并合并 · ${total} 个任务` : '已完成并合并';
+      expandedLabel = total > 1 ? `执行摘要 · 已合并 · ${total} 个任务` : '执行摘要 · 已合并';
+    } else if (allSucceeded && hasPassedReview) {
+      const revText = mergeState.hasMergeTarget ? '审查通过（未合并）' : '审查通过';
+      fullHeadline = total > 1 ? `${revText} · ${total} 个任务` : revText;
+      expandedLabel = total > 1 ? `执行摘要 · ${revText} · ${total} 个任务` : `执行摘要 · ${revText}`;
+    } else {
+      expandedLabel = total > 1 ? `执行摘要 · ${total} 个任务` : '执行摘要 · 已完成';
+    }
+    fullTitle = fullHeadline;
+    dotCls = 'roster-dot succeeded';
+    tone = 'success';
+  }
+
+  return {
+    headline: expanded ? expandedLabel : fullHeadline,
+    title: fullTitle || fullHeadline,
+    dotCls,
+    compactExpanded: expanded,
+    cta,
+    tone,
+  };
+}
+
+function reconcileExecInlineAlerts(alertsWrap, failedTasks, draft, viewingHistorical) {
+  if (!alertsWrap) return;
+  const hasFailed = failedTasks.length > 0;
+  alertsWrap.classList.toggle('hidden', !hasFailed);
+  if (!hasFailed) {
+    if (lastInlineAlertsSig !== '' || alertsWrap.childNodes.length) {
+      lastInlineAlertsSig = '';
+      alertsWrap.replaceChildren();
+    }
+    return;
+  }
+
+  const alertSig = JSON.stringify([
+    draft?.id || '',
+    viewingHistorical,
+    failedTasks.map(t => [t.taskId || t.id, t.state, t.version, t.retryCount || 0, t.roleName || '', t.objective || '']),
+  ]);
+  const existingByKey = new Map();
+  for (const child of alertsWrap.children) {
+    if (child.dataset?.alertKey) existingByKey.set(child.dataset.alertKey, child);
+  }
+  if (alertSig === lastInlineAlertsSig && existingByKey.size > 0) {
+    for (const ft of failedTasks.slice(0, 2)) {
+      const key = `task:${ft.taskId || ft.id}`;
+      const pill = existingByKey.get(key);
+      if (pill) pill._u2AlertCtx = { task: ft, draft, viewingHistorical };
+    }
+    return;
+  }
+  lastInlineAlertsSig = alertSig;
+
+  const desired = [];
+  for (const ft of failedTasks.slice(0, 2)) {
+    const key = `task:${ft.taskId || ft.id}`;
+    const name = ft.roleName ? `@${ft.roleName}` : (ft.planKey || ft.id);
+    const statusWord = ft.state === 'INTERRUPTED' ? '已中断' : '失败';
+    const nextText = `${name} ${statusWord}`;
+    const nextTitle = ft.objective ? `${nextText}：${String(ft.objective).replace(/\s+/g, ' ').trim()}` : nextText;
+    const canRetry = Boolean(!viewingHistorical && ft.taskId && (ft.retryCount ?? 0) < (ft.maxRetries ?? 2));
+
+    let pill = existingByKey.get(key);
+    if (!pill || pill.dataset.conversationId !== (draft?.id || '')) {
+      pill = document.createElement('div');
+      pill.className = 'exec-alert-pill danger';
+      pill.dataset.alertKey = key;
+      pill.dataset.taskId = ft.taskId || ft.id || '';
+      pill.dataset.conversationId = draft?.id || '';
+
+      const label = document.createElement('span');
+      label.className = 'exec-alert-text';
+      label.textContent = nextText;
+      label.title = nextTitle;
+
+      const actions = document.createElement('span');
+      actions.className = 'exec-alert-actions';
+
+      const inspectBtn = document.createElement('button');
+      inspectBtn.type = 'button';
+      inspectBtn.className = 'exec-inline-btn neutral';
+      inspectBtn.dataset.alertAction = 'inspect';
+      inspectBtn.textContent = '排查';
+      inspectBtn.onclick = () => {
+        const cur = pill._u2AlertCtx;
+        if (cur?.task?.taskId) selectAgentTask(cur.task.taskId, true, true);
+      };
+
+      actions.append(inspectBtn);
+      pill.append(label, actions);
+    }
+
+    pill._u2AlertCtx = { task: ft, draft, viewingHistorical };
+    const labelEl = pill.querySelector('.exec-alert-text');
+    if (labelEl) {
+      if (labelEl.textContent !== nextText) labelEl.textContent = nextText;
+      if (labelEl.title !== nextTitle) labelEl.title = nextTitle;
+    }
+
+    const actionsEl = pill.querySelector('.exec-alert-actions');
+    if (actionsEl) {
+      const existingRetry = actionsEl.querySelector('[data-alert-action="retry"]');
+      const inspectBtn = actionsEl.querySelector('[data-alert-action="inspect"]');
+      if (canRetry && !existingRetry) {
+        const retryBtn = document.createElement('button');
+        retryBtn.type = 'button';
+        retryBtn.className = 'exec-inline-btn neutral';
+        retryBtn.dataset.alertAction = 'retry';
+        retryBtn.textContent = '重试';
+        retryBtn.onclick = () => {
+          const cur = pill._u2AlertCtx;
+          if (cur?.task?.taskId) void handleRetryButtonClick(retryBtn, cur.task.taskId, cur.task.version, cur.draft);
+        };
+        actionsEl.insertBefore(retryBtn, inspectBtn || null);
+      } else if (!canRetry && existingRetry) {
+        existingRetry.remove();
+      }
+    }
+    desired.push(pill);
+  }
+
+  if (failedTasks.length > 2) {
+    const moreCnt = failedTasks.length - 2;
+    const moreKey = 'overflow';
+    const moreLabel = `+${moreCnt} 项异常`;
+    let moreBtn = existingByKey.get(moreKey);
+    if (!moreBtn) {
+      moreBtn = document.createElement('button');
+      moreBtn.type = 'button';
+      moreBtn.className = 'exec-alert-overflow';
+      moreBtn.dataset.alertKey = moreKey;
+      moreBtn.onclick = () => {
+        const d = currentDraft();
+        if (!d) return;
+        executionExpandedByConv.set(d.id, true);
+        agentFilter = 'failed';
+        applyExecExpandedState(d, true, { animate: true, preserveAnchor: true });
+        renderExecSummaryAndAlerts(d, getDisplayedRunTasks(d), getDisplayedRunId(d));
+        renderExpandedExecutionDetails(d);
+      };
+    }
+    if (moreBtn.textContent !== moreLabel) moreBtn.textContent = moreLabel;
+    moreBtn.title = `展开查看全部 ${failedTasks.length} 项异常任务`;
+    desired.push(moreBtn);
+  }
+
+  reconcileContainerChildren(alertsWrap, desired, { preserveFocused: true });
 }
 
 function renderExecSummaryAndAlerts(draft, tasks, runId) {
   const runDetail = activeRunDetail?.runId === runId ? activeRunDetail : null;
   const viewingHistorical = isViewingHistoricalRun(draft);
+  const expanded = Boolean(tasks.length > 0 && isExecExpanded(draft));
   const failedTasks = tasks.filter(t => ['FAILED', 'INTERRUPTED'].includes(t.state));
   const replying = isDraftReplying(draft);
   const busy = isConversationBusy(draft);
@@ -10575,32 +11026,58 @@ function renderExecSummaryAndAlerts(draft, tasks, runId) {
       cta: null,
     };
 
-  el('plan-summary').textContent = progress.headline || '';
+  const presentation = deriveExecSummaryPresentation({
+    draft,
+    tasks,
+    runId,
+    runDetail,
+    progress,
+    expanded,
+    viewingHistorical,
+  });
+
+  const planSummaryEl = el('plan-summary');
+  if (planSummaryEl) {
+    if (planSummaryEl.textContent !== presentation.headline) {
+      planSummaryEl.textContent = presentation.headline;
+    }
+    if (planSummaryEl.title !== presentation.title) {
+      planSummaryEl.title = presentation.title;
+    }
+  }
 
   const summaryBar = document.getElementById('exec-summary-bar');
-  if (summaryBar && draft?.id) {
-    const prevKey = lastOwnerKeyByConv.get(draft.id);
-    if (prevKey && progress.ownerKey && prevKey !== progress.ownerKey && !prefersReducedMotion()) {
-      summaryBar.classList.remove('handoff-flash');
-      void summaryBar.offsetWidth;
-      summaryBar.classList.add('handoff-flash');
-      clearTimeout(summaryBar._handoffFlashTimer);
-      summaryBar._handoffFlashTimer = setTimeout(() => summaryBar.classList.remove('handoff-flash'), 680);
+  if (summaryBar) {
+    summaryBar.classList.toggle('is-expanded-compact', Boolean(presentation.compactExpanded));
+    summaryBar.classList.toggle('has-inline-alerts', failedTasks.length > 0);
+    const nextMode = presentation.compactExpanded ? 'expanded' : 'collapsed';
+    if (summaryBar.dataset.mode !== nextMode) summaryBar.dataset.mode = nextMode;
+    if (summaryBar.dataset.tone !== presentation.tone) summaryBar.dataset.tone = presentation.tone;
+    if (draft?.id) {
+      const prevKey = lastOwnerKeyByConv.get(draft.id);
+      if (prevKey && progress.ownerKey && prevKey !== progress.ownerKey && !prefersReducedMotion()) {
+        summaryBar.classList.remove('handoff-flash');
+        void summaryBar.offsetWidth;
+        summaryBar.classList.add('handoff-flash');
+        clearTimeout(summaryBar._handoffFlashTimer);
+        summaryBar._handoffFlashTimer = setTimeout(() => summaryBar.classList.remove('handoff-flash'), 680);
+      }
+      if (progress.ownerKey) lastOwnerKeyByConv.set(draft.id, progress.ownerKey);
     }
-    if (progress.ownerKey) lastOwnerKeyByConv.set(draft.id, progress.ownerKey);
   }
 
   const dot = el('exec-summary-dot');
-  if (dot) {
-    dot.className = progress.dotCls || 'roster-dot';
+  if (dot && dot.className !== presentation.dotCls) {
+    dot.className = presentation.dotCls;
   }
 
   const runPill = el('run-status-pill');
   if (runPill) {
     if (progress.pillText) {
-      runPill.textContent = progress.pillText;
-      runPill.className = `pill ${progress.pillTone || 'info'}`;
-    } else {
+      if (runPill.textContent !== progress.pillText) runPill.textContent = progress.pillText;
+      const nextPillCls = `pill ${progress.pillTone || 'info'}`;
+      if (runPill.className !== nextPillCls) runPill.className = nextPillCls;
+    } else if (!runPill.classList.contains('hidden') || runPill.textContent !== '') {
       runPill.textContent = '';
       runPill.classList.add('hidden');
     }
@@ -10608,17 +11085,21 @@ function renderExecSummaryAndAlerts(draft, tasks, runId) {
 
   const stopBtn = el('btn-stop-turn');
   const showStop = !viewingHistorical && Boolean(progress.canStop || busy);
+  const stopLabel = formatSummaryStopLabel(progress, tasks, runDetail);
+  const stopTitle = progress.stopTitle || (progress.stopLabel && progress.stopLabel !== '停止' ? `${progress.stopLabel}（保留队列）` : '停止当前运行（保留队列）');
   if (stopBtn) {
     stopBtn.classList.toggle('hidden', !showStop);
-    stopBtn.disabled = !showStop;
-    stopBtn.textContent = progress.stopLabel || '停止';
-    stopBtn.title = progress.stopTitle || '停止当前运行（保留队列）';
+    if (stopBtn.disabled !== !showStop) stopBtn.disabled = !showStop;
+    if (stopBtn.textContent !== stopLabel) stopBtn.textContent = stopLabel;
+    if (stopBtn.title !== stopTitle) stopBtn.title = stopTitle;
+    if (stopBtn.getAttribute('aria-label') !== stopTitle) stopBtn.setAttribute('aria-label', stopTitle);
   }
   const composerStopBtn = el('composer-stop-btn');
   if (composerStopBtn) {
     composerStopBtn.classList.toggle('hidden', !showStop);
-    composerStopBtn.disabled = !showStop;
-    composerStopBtn.title = progress.stopTitle || '停止当前运行';
+    if (composerStopBtn.disabled !== !showStop) composerStopBtn.disabled = !showStop;
+    const composerStopTitle = progress.stopTitle || '停止当前运行';
+    if (composerStopBtn.title !== composerStopTitle) composerStopBtn.title = composerStopTitle;
   }
 
   if (!tasks.length) {
@@ -10654,68 +11135,33 @@ function renderExecSummaryAndAlerts(draft, tasks, runId) {
   renderDeliverySummaryPanel(draft, runId);
 
   const hasFailed = failedTasks.length > 0;
-  // Single contextual CTA next to the summary controls (omit redundant approve or failed-task CTA when inline rows already surface them)
+  // Single contextual CTA next to the summary controls (omit redundant approve, failed-task, or already-visible primary acceptance CTAs)
+  const candidateCta = presentation.cta;
   const redundantApprovalCta = (
-    progress.cta?.kind === 'approve_merge'
+    candidateCta?.kind === 'approve_merge'
     && Boolean(el('exec-approval-rows')?.querySelector('.exec-approval-row.is-pending'))
   );
   const redundantFailedCta = (
-    (progress.cta?.kind === 'failed_task' || progress.cta?.kind === 'open_failed_task')
+    (candidateCta?.kind === 'failed_task' || candidateCta?.kind === 'open_failed_task')
     && hasFailed
   );
-  const effectiveCta = (redundantApprovalCta || redundantFailedCta) ? null : progress.cta;
+  const deliveryPanelEl = el('delivery-summary-panel');
+  const hasVisibleAcceptAction = Boolean(
+    deliveryPanelEl
+    && !deliveryPanelEl.classList.contains('hidden')
+    && deliveryPanelEl.querySelector('.delivery-card.status-pending .delivery-btn.accept'),
+  );
+  const redundantAcceptanceCta = (
+    (candidateCta?.kind === 'acceptance' || candidateCta?.kind === 'open_delivery')
+    && hasVisibleAcceptAction
+  );
+  const effectiveCta = (redundantApprovalCta || redundantFailedCta || redundantAcceptanceCta)
+    ? null
+    : candidateCta;
   renderExecSummaryCta(draft, runId, runDetail, tasks, effectiveCta);
 
-  // Inline alerts on summary bar are now reserved ONLY for failed/interrupted tasks
-  const alertsWrap = el('exec-inline-alerts');
-  if (!alertsWrap) return;
-
-  alertsWrap.classList.toggle('hidden', !hasFailed);
-  if (!hasFailed) {
-    if (lastInlineAlertsSig !== '') {
-      lastInlineAlertsSig = '';
-      alertsWrap.replaceChildren();
-    }
-    return;
-  }
-
-  const alertSig = JSON.stringify([
-    viewingHistorical,
-    failedTasks.map(t => [t.taskId, t.state, t.version, t.retryCount || 0]),
-  ]);
-  if (alertSig === lastInlineAlertsSig) return;
-  lastInlineAlertsSig = alertSig;
-
-  const nodes = [];
-  for (const ft of failedTasks.slice(0, 2)) {
-    const pill = document.createElement('div');
-    pill.className = 'exec-alert-pill danger';
-    const label = document.createElement('span');
-    label.className = 'exec-alert-text';
-    const name = ft.roleName ? `@${ft.roleName}` : (ft.planKey || ft.id);
-    label.title = ft.objective || name;
-    label.textContent = `${name} ${ft.state === 'INTERRUPTED' ? '已中断' : '失败'}`;
-    pill.append(label);
-
-    if (!viewingHistorical && ft.taskId && (ft.retryCount ?? 0) < (ft.maxRetries ?? 2)) {
-      const retryBtn = document.createElement('button');
-      retryBtn.type = 'button';
-      retryBtn.className = 'exec-inline-btn neutral';
-      retryBtn.textContent = '重试';
-      retryBtn.onclick = () => void handleRetryButtonClick(retryBtn, ft.taskId, ft.version, draft);
-      pill.append(retryBtn);
-    }
-
-    const inspectBtn = document.createElement('button');
-    inspectBtn.type = 'button';
-    inspectBtn.className = 'exec-inline-btn neutral';
-    inspectBtn.textContent = '排查';
-    inspectBtn.onclick = () => selectAgentTask(ft.taskId, true, true);
-    pill.append(inspectBtn);
-    nodes.push(pill);
-  }
-
-  alertsWrap.replaceChildren(...nodes);
+  // Inline alerts on summary bar are reserved for failed/interrupted tasks, reconciled in-place to preserve focus
+  reconcileExecInlineAlerts(el('exec-inline-alerts'), failedTasks, draft, viewingHistorical);
 }
 
 function formatSupervisorDisplayName() {
@@ -13835,7 +14281,15 @@ async function submitComposerPrimaryAction() {
       persistDrafts();
       displayTeam();
       if (active === draft.id) {
-        displayDrafts({ scrollToBottom: true });
+        const scroller = el('timeline-scroll');
+        const curPage = turnPageByConv.get(draft.id);
+        const shouldFollowBottom = Boolean(
+          scroller
+          && (!curPage || curPage.mode === 'tail')
+          && !isViewingHistoricalRun(draft)
+          && isTimelineNearBottom(scroller)
+        );
+        displayDrafts({ scrollToBottom: shouldFollowBottom });
         await refreshActiveRun();
       } else {
         scheduleSidebarRender();
@@ -13945,7 +14399,15 @@ async function submitComposerPrimaryAction() {
     persistDrafts();
     displayTeam();
     if (active === draft.id) {
-      displayDrafts({ scrollToBottom: true });
+      const scroller = el('timeline-scroll');
+      const curPage = turnPageByConv.get(draft.id);
+      const shouldFollowBottom = Boolean(
+        scroller
+        && (!curPage || curPage.mode === 'tail')
+        && !isViewingHistoricalRun(draft)
+        && isTimelineNearBottom(scroller)
+      );
+      displayDrafts({ scrollToBottom: shouldFollowBottom });
       await refreshActiveRun();
     } else {
       scheduleSidebarRender();
@@ -17014,6 +17476,7 @@ function ensureLiveTurnDomSkeleton(box) {
 }
 
 function resetLiveTurnDomSkeleton(box) {
+  cancelLiveTurnScrollFollow();
   if (!box) return;
   box.classList.add('hidden');
   if (box._worklogSlot) {
@@ -17027,7 +17490,11 @@ function resetLiveTurnDomSkeleton(box) {
   if (box._thoughtDetails) box._thoughtDetails.classList.add('hidden');
   if (box._thoughtPre && box._thoughtPre.textContent) box._thoughtPre.textContent = '';
   if (box._bodyWrap) box._bodyWrap.classList.add('hidden');
-  if (box._bodyMd && box._bodyMd.childNodes.length) box._bodyMd.replaceChildren();
+  if (box._bodyMd) {
+    delete box._bodyMd._mdLastRaw;
+    delete box._bodyMd._mdLastStreaming;
+    if (box._bodyMd.childNodes.length) box._bodyMd.replaceChildren();
+  }
   if (box._placeholderEl) box._placeholderEl.classList.add('hidden');
   if (box._cursorEl) box._cursorEl.classList.add('hidden');
   if (box._elapsedEl) {
@@ -17039,6 +17506,7 @@ function resetLiveTurnDomSkeleton(box) {
   box._lastThoughtText = '';
   box._lastReplyText = null;
   box._lastElapsedStart = '';
+  box._lastAnchorLiveSig = '';
   box._lastConvId = null;
 }
 
@@ -17064,24 +17532,53 @@ function renderLiveConversationTurn(draft) {
   const state = liveTurnByConv.get(draft.id);
   const effective = state || ensureLiveTurnState(draft.id);
   const scroller = el('timeline-scroll');
-  const wasNearBottom = Boolean(scroller && isTimelineNearBottom(scroller));
+  const page = turnPageByConv.get(draft.id);
+  const onTailPage = !page || page.mode === 'tail';
+  if (!onTailPage || isViewingHistoricalRun(draft)) {
+    cancelLiveTurnScrollFollow();
+    box.classList.add('hidden');
+    return;
+  }
+  const canAutoFollow = Boolean(
+    scroller
+    && !pendingScrollRestoreConvId
+    && currentView === 'workspace'
+    && active === draft.id
+  );
+  const followAlreadyArmed = Boolean(
+    canAutoFollow
+    && liveTurnScrollRaf !== null
+    && liveTurnFollowConvId === draft.id
+  );
+  const wasNearBottom = followAlreadyArmed || (canAutoFollow && isTimelineNearBottom(scroller));
 
   ensureLiveTurnDomSkeleton(box);
+  let anyDomChanged = false;
   if (box._lastConvId !== draft.id) {
+    cancelLiveTurnScrollFollow();
     box._lastWorklogSig = '';
     box._lastStepsSig = '';
     box._lastThoughtText = '';
     box._lastReplyText = null;
     box._lastElapsedStart = '';
+    box._lastAnchorLiveSig = '';
     box._lastConvId = draft.id;
+    delete box._bodyMd._mdLastRaw;
+    delete box._bodyMd._mdLastStreaming;
+    anyDomChanged = true;
   }
 
-  setNodeTextIfChanged(box._stageEl, effective.stageLabel || '正在思考…');
+  const nextStage = effective.stageLabel || '正在思考…';
+  if (box._stageEl.textContent !== nextStage) {
+    box._stageEl.textContent = nextStage;
+    anyDomChanged = true;
+  }
   const startedIso = new Date(effective.startedAt || Date.now()).toISOString();
   if (box._lastElapsedStart !== startedIso) {
     box._lastElapsedStart = startedIso;
     box._elapsedEl.dataset.elapsedStart = startedIso;
     box._elapsedEl.textContent = formatElapsed(startedIso, null);
+    anyDomChanged = true;
   }
 
   const workLogEvents = Array.isArray(effective.workLogEvents) ? effective.workLogEvents : [];
@@ -17091,6 +17588,7 @@ function renderLiveConversationTurn(draft) {
     const wlSig = `${workLogEvents.length}:${lastEv?.kind || ''}:${lastEv?.phase || ''}:${lastEv?.status || ''}:${lastEv?.toolName || ''}`;
     if (wlSig !== box._lastWorklogSig) {
       box._lastWorklogSig = wlSig;
+      anyDomChanged = true;
       const wlNode = buildWorkLogNode(workLogEvents, {
         isRunning: true,
         key: `live:${draft.id}`,
@@ -17105,6 +17603,7 @@ function renderLiveConversationTurn(draft) {
     }
   } else if (box._lastWorklogSig) {
     box._lastWorklogSig = '';
+    anyDomChanged = true;
     box._worklogSlot.classList.add('hidden');
     if (box._worklogSlot.childNodes.length) box._worklogSlot.replaceChildren();
   }
@@ -17113,42 +17612,64 @@ function renderLiveConversationTurn(draft) {
     const stepsSig = effective.steps.map(s => `${s.id}:${s.status}:${s.label}`).join('|');
     if (stepsSig !== box._lastStepsSig) {
       box._lastStepsSig = stepsSig;
+      anyDomChanged = true;
       box._stepsSlot.replaceChildren(...effective.steps.map(s => {
         const chip = document.createElement('span');
         chip.className = `live-step-chip ${s.status || ''}`.trim();
-        const icon = s.status === 'done' ? '✓ ' : s.status === 'failed' ? '× ' : s.status === 'active' ? '⋯ ' : '';
-        chip.textContent = `${icon}${s.label}`;
+        const statusDot = document.createElement('span');
+        statusDot.className = 'live-step-dot';
+        statusDot.setAttribute('aria-hidden', 'true');
+        const text = document.createElement('span');
+        text.textContent = s.label;
+        chip.append(statusDot, text);
         return chip;
       }));
     }
-    box._stepsSlot.classList.remove('hidden');
+    if (box._stepsSlot.classList.contains('hidden')) {
+      box._stepsSlot.classList.remove('hidden');
+      anyDomChanged = true;
+    }
   } else if (box._lastStepsSig || !box._stepsSlot.classList.contains('hidden')) {
     box._lastStepsSig = '';
+    anyDomChanged = true;
     box._stepsSlot.classList.add('hidden');
     if (box._stepsSlot.childNodes.length) box._stepsSlot.replaceChildren();
   }
 
   let thoughtChanged = false;
   if (effective.thought) {
-    box._thoughtDetails.classList.remove('hidden');
-    box._thoughtDetails.open = effective.thoughtOpen !== false;
+    if (box._thoughtDetails.classList.contains('hidden')) {
+      box._thoughtDetails.classList.remove('hidden');
+      anyDomChanged = true;
+    }
+    const wantOpen = effective.thoughtOpen !== false;
+    if (box._thoughtDetails.open !== wantOpen) {
+      box._thoughtDetails.open = wantOpen;
+      anyDomChanged = true;
+    }
     if (box._lastThoughtText !== effective.thought) {
       box._lastThoughtText = effective.thought;
       box._thoughtPre.textContent = effective.thought;
       thoughtChanged = true;
+      anyDomChanged = true;
     }
   } else if (!box._thoughtDetails.classList.contains('hidden')) {
     box._lastThoughtText = '';
     box._thoughtDetails.classList.add('hidden');
     if (box._thoughtPre.textContent) box._thoughtPre.textContent = '';
+    anyDomChanged = true;
   }
 
   if (effective.replyText) {
-    box._bodyWrap.classList.remove('hidden');
+    if (box._bodyWrap.classList.contains('hidden')) {
+      box._bodyWrap.classList.remove('hidden');
+      anyDomChanged = true;
+    }
     box._placeholderEl.classList.add('hidden');
     box._cursorEl.classList.remove('hidden');
     if (box._lastReplyText !== effective.replyText) {
       box._lastReplyText = effective.replyText;
+      anyDomChanged = true;
       if (typeof window.renderSafeMarkdownInto === 'function') {
         window.renderSafeMarkdownInto(box._bodyMd, effective.replyText, { streaming: true });
       } else if (typeof window.renderSafeMarkdown === 'function') {
@@ -17158,35 +17679,74 @@ function renderLiveConversationTurn(draft) {
       }
     }
   } else if (effective.action === 'create_plan' || effective.action === 'add_tasks') {
-    box._bodyWrap.classList.remove('hidden');
+    if (box._bodyWrap.classList.contains('hidden')) {
+      box._bodyWrap.classList.remove('hidden');
+      anyDomChanged = true;
+    }
     if (box._lastReplyText !== '') {
       box._lastReplyText = '';
+      anyDomChanged = true;
+      delete box._bodyMd._mdLastRaw;
+      delete box._bodyMd._mdLastStreaming;
       if (box._bodyMd.childNodes.length) box._bodyMd.replaceChildren();
     }
     box._placeholderEl.classList.remove('hidden');
     box._cursorEl.classList.remove('hidden');
   } else {
-    box._bodyWrap.classList.add('hidden');
+    if (!box._bodyWrap.classList.contains('hidden')) {
+      box._bodyWrap.classList.add('hidden');
+      anyDomChanged = true;
+    }
     if (box._lastReplyText !== '') {
       box._lastReplyText = '';
+      anyDomChanged = true;
+      delete box._bodyMd._mdLastRaw;
+      delete box._bodyMd._mdLastStreaming;
       if (box._bodyMd.childNodes.length) box._bodyMd.replaceChildren();
     }
   }
 
-  box.classList.remove('hidden');
+  if (box.classList.contains('hidden')) {
+    box.classList.remove('hidden');
+    anyDomChanged = true;
+  }
+
+  if (!anyDomChanged) return;
 
   if (thoughtChanged && box._thoughtPre) {
     box._thoughtPre.scrollTop = box._thoughtPre.scrollHeight;
   }
   if (wasNearBottom && scroller) {
-    requestAnimationFrame(() => {
-      if (currentView === 'workspace' && active === draft.id) {
+    if (!followAlreadyArmed) {
+      cancelLiveTurnScrollFollow();
+      const scheduledConvId = draft.id;
+      const scheduledSeq = liveTurnScrollSeq;
+      const scheduledRestoreSeq = workspaceScrollRestoreSeq;
+      const scheduledMinTop = scroller.scrollTop;
+      liveTurnFollowConvId = scheduledConvId;
+      liveTurnFollowMinTop = scheduledMinTop;
+      liveTurnScrollRaf = requestAnimationFrame(() => {
+        liveTurnScrollRaf = null;
+        liveTurnFollowConvId = null;
+        liveTurnFollowMinTop = -1;
+        if (scheduledSeq !== liveTurnScrollSeq) return;
+        if (currentView !== 'workspace' || active !== scheduledConvId) return;
+        if (pendingScrollRestoreConvId || workspaceScrollRestoreSeq !== scheduledRestoreSeq) return;
+        const latestPage = turnPageByConv.get(scheduledConvId);
+        if (latestPage && latestPage.mode !== 'tail') return;
+        if (isViewingHistoricalRun(currentDraft())) return;
+        if (scroller.scrollTop < scheduledMinTop - 2) return;
         scroller.scrollTop = scroller.scrollHeight;
         scheduleChatAnchorActiveSync();
-      }
-    });
+      });
+    }
+  } else if (!wasNearBottom) {
+    cancelLiveTurnScrollFollow();
   }
-  if (currentView === 'workspace' && draft && active === draft.id) {
+
+  const nextAnchorLiveSig = `${nextStage}\0${(effective.replyText || '').slice(0, 240)}`;
+  if (currentView === 'workspace' && draft && active === draft.id && box._lastAnchorLiveSig !== nextAnchorLiveSig) {
+    box._lastAnchorLiveSig = nextAnchorLiveSig;
     renderChatAnchors(draft);
   }
 }
