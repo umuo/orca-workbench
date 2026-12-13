@@ -8,6 +8,7 @@ Orca 把项目会话、本地编码 Agent、Git 工作树和交付记录放在�
 | 让反重力开发、Codex 验收 | [从需求到交付](guides/workflows.md) |
 | 查找待审批任务、设置项目记忆或定时运行 | [项目工具与自动化](guides/project-tools.md) |
 | 定位实现、运行测试或制作安装包 | [代码结构](development/architecture.md) · [开发指南](development/contributing.md) |
+| 了解多智能体协作的设计方向和验收场景 | [U7 协作工作台设计与验收](development/collaboration-ux.md) |
 
 ## 设计档案
 
