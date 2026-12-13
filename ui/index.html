@@ -107,11 +107,12 @@
           <span class="nav-label">团队</span>
         </button>
       </div>
-      <button id="sidebar-usage-pill" class="side-link-btn sidebar-usage-pill" data-view="analytics" title="查看用量与成本统计">
+      <button id="sidebar-usage-pill" class="side-link-btn sidebar-usage-pill" data-view="analytics" title="查看本地用量与账号额度">
         <span class="sidebar-usage-top">
           <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 13.5h11"/><rect x="3.5" y="7.8" width="2.2" height="5.7" rx="0.5"/><rect x="6.9" y="4.5" width="2.2" height="9" rx="0.5"/><rect x="10.3" y="2.6" width="2.2" height="10.9" rx="0.5"/></svg>
           <span id="sidebar-usage-label" class="sidebar-usage-text">今日 $0.00 · 0 tok</span>
         </span>
+        <span id="sidebar-quota-hint" class="sidebar-quota-hint">账号额度 · 手动查看</span>
         <span id="sidebar-usage-bar" class="sidebar-usage-bar hidden"><i id="sidebar-usage-fill"></i></span>
       </button>
       <button id="open-settings" class="sidebar-settings-btn nav-row">
@@ -876,8 +877,8 @@
       <div class="view-container">
         <div class="view-header">
           <div>
-            <h2>用量与成本统计</h2>
-            <p class="subtitle">聚合多日 Token 消耗、估算成本、Agent 分布与任务交付通过率。</p>
+            <h2>用量、成本与账号额度</h2>
+            <p class="subtitle">上方为本机 CLI 登录态的只读账号额度（手动按需查询）；下方为本地记录的 Token 与估算费用统计。</p>
           </div>
           <div class="analytics-toolbar">
             <div class="auto-subtabs" role="group" aria-label="统计范围">
@@ -889,8 +890,31 @@
               <button type="button" class="text-btn analytics-range-btn active" data-days="14">14 天</button>
               <button type="button" class="text-btn analytics-range-btn" data-days="30">30 天</button>
             </div>
-            <button id="analytics-refresh-btn" type="button" class="btn-secondary small">↻ 刷新</button>
+            <button id="analytics-refresh-btn" type="button" class="btn-secondary small analytics-refresh-btn" title="仅刷新本地 Token 与估算费用统计，不触发账号额度查询">
+              <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><path d="M13.2 8a5.2 5.2 0 1 1-1.4-3.55"/><path d="M13.2 3.2v3.3H9.9"/></svg>
+              <span>刷新本地统计</span>
+            </button>
           </div>
+        </div>
+
+        <!-- Independent Read-Only Account Quota Section (Manual Query Only) -->
+        <section id="analytics-quota-section" class="analytics-quota-section" aria-label="账号额度">
+          <div class="quota-section-head">
+            <div class="quota-section-title-group">
+              <h3>
+                <svg class="ico" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.6"/><path d="M8 4.8V8l2.2 1.6"/></svg>
+                <span>账号额度（当前 CLI 登录态 · 手动只读查询）</span>
+              </h3>
+              <p id="analytics-quota-disclaimer" class="quota-disclaimer">仅反映当前本机 CLI 登录态的只读快照，不进行后台轮询或自动重试；主进程缓存 5 分钟，额度不保证不触发平台限流。</p>
+            </div>
+          </div>
+          <div id="analytics-quota-cards" class="quota-cards-grid" aria-live="polite"></div>
+          <div id="analytics-quota-unsupported" class="quota-unsupported-strip"></div>
+        </section>
+
+        <div class="analytics-local-divider">
+          <h3>本地 Token 与估算费用分析</h3>
+          <span>基于本机执行记录估算，非云端账号真实余额</span>
         </div>
 
         <div class="analytics-budget-bar">

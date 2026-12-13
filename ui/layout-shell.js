@@ -18,6 +18,93 @@
     return `$${n.toFixed(2)}`;
   }
 
+  function formatCompactResetEta(resetAt, resetText) {
+    if (resetAt) {
+      const ms = Date.parse(resetAt);
+      if (Number.isFinite(ms)) {
+        const diffMin = Math.ceil((ms - Date.now()) / 60000);
+        if (diffMin <= 0) return '将重置';
+        if (diffMin < 60) return `${diffMin}m后重置`;
+        const h = Math.floor(diffMin / 60);
+        if (h < 24) return `${h}h后重置`;
+        const d = Math.floor(h / 24);
+        return `${d}d后重置`;
+      }
+    }
+    return resetText ? `${resetText}重置` : '';
+  }
+
+  function summarizeSidebarQuotaHint(snapshot) {
+    const list = Array.isArray(snapshot?.checkedProviders) ? snapshot.checkedProviders : [];
+    const active = list.filter(p => p && p.status !== 'idle');
+    if (!active.length) {
+      return { text: '账号额度 · 手动查看', level: 'idle', titleNote: '账号额度尚未查询（点击进入用量页按需手动查询）' };
+    }
+
+    const severityRank = p => {
+      if (p.advisoryLevel === 'exhausted') return 5;
+      if (p.status === 'forbidden' || p.status === 'rate_limited') return 4;
+      if (p.advisoryLevel === 'warning') return 3;
+      if (p.status === 'ok') return 2;
+      if (p.status === 'stale') return 1;
+      return 0;
+    };
+    const sorted = [...active].sort((a, b) => {
+      const diff = severityRank(b) - severityRank(a);
+      if (diff !== 0) return diff;
+      return String(b.lastCheckedAt || '').localeCompare(String(a.lastCheckedAt || ''));
+    });
+
+    const top = sorted[0];
+    const name = top.shortName || top.providerName || top.providerId;
+    const windows = Array.isArray(top.windows) ? top.windows : [];
+    if (windows.length) {
+      const tightest = [...windows].sort((a, b) => {
+        const ar = a.remainingPercent != null ? Number(a.remainingPercent) : 101;
+        const br = b.remainingPercent != null ? Number(b.remainingPercent) : 101;
+        return ar - br;
+      })[0];
+      const remTxt = tightest.remainingPercent != null
+        ? `${Number.isInteger(tightest.remainingPercent) ? tightest.remainingPercent : tightest.remainingPercent.toFixed(0)}%`
+        : (tightest.remainingCount != null ? `余${tightest.remainingCount}` : '未知');
+      const eta = formatCompactResetEta(tightest.resetAt, tightest.resetText);
+      const staleTag = top.isStale ? '·过期' : '';
+      if (tightest.advisoryLevel === 'exhausted') {
+        return {
+          text: `${name} 额度耗尽${eta ? ` · ${eta}` : ''}`,
+          level: 'exhausted',
+          titleNote: `${top.providerName}：${tightest.label} 已耗尽（点击进入用量页查看详情）`,
+        };
+      }
+      if (tightest.advisoryLevel === 'warning') {
+        return {
+          text: `${name} 余 ${remTxt}（≥80%）${eta ? ` · ${eta}` : ''}${staleTag}`,
+          level: 'warning',
+          titleNote: `${top.providerName}：${tightest.label} 剩余 ${remTxt}（已达 80% 提醒线）`,
+        };
+      }
+      return {
+        text: `${name} 余 ${remTxt}${eta ? ` · ${eta}` : ''}${staleTag}`,
+        level: top.isStale ? 'stale' : 'ok',
+        titleNote: `${top.providerName}：${tightest.label} 剩余 ${remTxt}${top.isStale ? '（缓存已过期）' : ''}`,
+      };
+    }
+
+    if (top.status === 'forbidden') {
+      return { text: `${name} 禁止访问 (403)`, level: 'exhausted', titleNote: `${top.providerName} 返回 403 访问拒绝，点击查看` };
+    }
+    if (top.status === 'rate_limited') {
+      return { text: `${name} 限流退避 (429)`, level: 'exhausted', titleNote: `${top.providerName} 限流退避中，点击查看` };
+    }
+    if (top.status === 'unauthenticated') {
+      return { text: `${name} 未登录 · 查看`, level: 'warning', titleNote: `${top.providerName} 当前未登录` };
+    }
+    if (top.status === 'unknown_schema') {
+      return { text: `${name} 额度结构未知`, level: 'warning', titleNote: `${top.providerName} 返回未知额度结构` };
+    }
+    return { text: `${name} 查询异常 · 查看`, level: 'stale', titleNote: `${top.providerName} 上次查询未获取额度` };
+  }
+
   function createLayoutShell({
     el,
     desktop,
@@ -332,6 +419,22 @@
       showSaveStatus?.(`执行模式：${label}`, { duration: 1600 });
     }
 
+    let lastLocalUsageTitle = '查看本地用量与账号额度';
+
+    function renderSidebarQuotaHint(snapshot) {
+      const pill = el('sidebar-usage-pill');
+      const hintEl = el('sidebar-quota-hint');
+      if (!pill || !hintEl) return;
+      const summary = summarizeSidebarQuotaHint(snapshot);
+      hintEl.textContent = summary.text;
+      hintEl.classList.toggle('is-warn', summary.level === 'warning');
+      hintEl.classList.toggle('is-exhausted', summary.level === 'exhausted');
+      hintEl.classList.toggle('is-ok', summary.level === 'ok');
+      pill.classList.toggle('has-quota-warn', summary.level === 'warning');
+      pill.classList.toggle('has-quota-exhausted', summary.level === 'exhausted');
+      pill.title = `${lastLocalUsageTitle}\n${summary.titleNote}`;
+    }
+
     async function refreshSidebarUsagePill() {
       const pill = el('sidebar-usage-pill');
       const labelEl = el('sidebar-usage-label');
@@ -355,17 +458,29 @@
           const pct = Math.min(100, Math.round((today / warn) * 100));
           fill.style.width = `${pct}%`;
           pill.classList.toggle('is-over', Boolean(b.exceeded));
-          pill.title = `今日已用 ${formatUsdShort(today)} / 每日预算 ${formatUsdShort(warn)}（点击查看统计）`;
+          lastLocalUsageTitle = `本地今日估算 ${formatUsdShort(today)} / 每日预算 ${formatUsdShort(warn)}（非云端余额）`;
         } else {
           bar?.classList.add('hidden');
           pill.classList.remove('is-over');
-          pill.title = '查看用量与成本统计';
+          lastLocalUsageTitle = '查看本地用量统计与手动账号额度';
         }
+        pill.title = lastLocalUsageTitle;
       } catch {}
+      // Read-only cached account quota snapshot (ZERO CLI spawn!).
+      if (typeof desktop?.getAccountQuotas === 'function') {
+        try {
+          const snap = await desktop.getAccountQuotas();
+          renderSidebarQuotaHint(snap);
+        } catch {}
+      }
     }
 
     function wireEvents() {
       initInspectorResizer();
+
+      root.addEventListener('orca:quota-updated', e => {
+        if (e?.detail) renderSidebarQuotaHint(e.detail);
+      });
 
       el('toggle-thread-filter-btn')?.addEventListener('click', () => {
         const row = el('sidebar-filter-row');

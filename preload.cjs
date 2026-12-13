@@ -209,8 +209,10 @@ contextBridge.exposeInMainWorld('desktop', {
     return () => ipcRenderer.removeListener('automation:updated', listener);
   },
 
-  // Usage Analytics & Secret-Redacted Markdown Export (Phase 3)
+  // Usage Analytics, Read-Only Account Quota & Secret-Redacted Markdown Export
   getUsageAnalytics: opts => ipcRenderer.invoke('analytics:summary', opts),
+  getAccountQuotas: () => ipcRenderer.invoke('quota:status'),
+  queryAccountQuota: providerId => ipcRenderer.invoke('quota:query', { providerId }),
   exportConversationMarkdown: opts => ipcRenderer.invoke('export:conversation_markdown', opts),
 
   // Embedded Project Terminal & Scripts (P0)

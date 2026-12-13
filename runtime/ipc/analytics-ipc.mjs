@@ -1,4 +1,5 @@
 import { buildAnalyticsReport } from '../analytics.mjs';
+import { createAccountQuotaService } from '../account-quota.mjs';
 import {
   exportConversationToFile,
   renderConversationMarkdown,
@@ -11,7 +12,12 @@ export function registerAnalyticsIpc({
   getActiveProjectRoot,
   dialog,
   getMainWindow,
+  quotaService = null,
 }) {
+  const accountQuota = quotaService || createAccountQuotaService({
+    getActiveProjectRoot,
+  });
+
   handle('analytics:summary', (opts = {}) => {
     const safe = opts && typeof opts === 'object' ? opts : {};
     const days = Number(safe.days) || 14;
@@ -28,6 +34,16 @@ export function registerAnalyticsIpc({
       days,
       projectRoot,
     });
+  });
+
+  // Read-only cached account quota snapshot (ZERO CLI spawn / ZERO polling).
+  handle('quota:status', () => accountQuota.getSnapshot());
+
+  // Manual, allowlisted, single-flight, cache/cooldown-guarded provider quota query.
+  handle('quota:query', async (opts = {}) => {
+    const safe = opts && typeof opts === 'object' ? opts : {};
+    const providerId = typeof safe.providerId === 'string' ? safe.providerId.trim() : '';
+    return accountQuota.queryProvider(providerId);
   });
 
   handle('export:conversation_markdown', async (opts = {}) => {
