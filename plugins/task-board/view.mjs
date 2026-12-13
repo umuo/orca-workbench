@@ -1,6 +1,8 @@
 import {
+  ATTENTION_CATEGORIES,
   BOARD_COLUMNS,
   KIND_FILTER_OPTIONS,
+  applyLiveControlEventToSnapshot,
   applyLiveToolEventToSnapshot,
   buildBoardViewModel,
   formatActorText,
@@ -8,6 +10,23 @@ import {
   formatRelativeTime,
   parseSqliteUtc,
 } from './board-model.mjs';
+import {
+  buildCollaborationTimeline,
+  buildDrawerBriefSummary,
+  deriveMergeFact,
+  eventMatchesDrawerScope,
+  filterAndDedupEvents,
+  formatEventClock,
+  getSameRunDelivery,
+  redactPublicText,
+  resolveSameRunPendingApproval,
+  resolveSameRunPendingDelivery,
+} from './drawer-activity.mjs';
+
+const DRAWER_EVENT_PAGE_LIMIT = 200;
+const DRAWER_INITIAL_MAX_PAGES = 4;
+const DRAWER_LOAD_MORE_MAX_PAGES = 2;
+const DRAWER_NEAR_BOTTOM_PX = 28;
 
 const PREFS_STORAGE_KEY = 'orca.task-board.prefs.v1';
 const DONE_FOLD_LIMIT = 15;
@@ -157,16 +176,30 @@ function savePrefs(prefs) {
 
 function computeCardTimeBadge(cardModel, nowMs) {
   if (cardModel.column === 'running') {
+    if (cardModel.isTickingRunning === false) {
+      const waitLabel = cardModel.isAnsweredWaitingSlot
+        ? '等执行槽位'
+        : (cardModel.pauseState === 'resume_waiting_slot' ? '排队继续' : '等待空位');
+      return {
+        text: waitLabel,
+        tone: 'waiting',
+        pulse: false,
+        title: cardModel.actionText || waitLabel,
+      };
+    }
     const start = cardModel.startedAtMs ?? cardModel.createdAtMs ?? nowMs;
     const elapsed = Math.max(0, nowMs - start);
     const dur = formatDurationMs(elapsed) || '00:00';
     const lastUpd = cardModel.updatedAtMs ?? start;
     const stale = (nowMs - lastUpd) >= STALE_RUNNING_MS;
+    const isPauseReq = cardModel.pauseState === 'pause_requested';
     return {
       text: stale ? `${dur} · 长时间未更新` : dur,
       tone: stale ? 'stale' : 'running',
       pulse: true,
-      title: stale ? '任务超过 5 分钟无工具或状态更新，可点「详情」排查或停止' : `已运行 ${dur}`,
+      title: stale
+        ? '任务超过 5 分钟无工具或状态更新，可点「详情」排查或停止'
+        : (isPauseReq ? `已运行 ${dur}，已请求在安全点暂停` : `已运行 ${dur}`),
     };
   }
   if (cardModel.column === 'attention') {
@@ -175,7 +208,7 @@ function computeCardTimeBadge(cardModel, nowMs) {
     const dur = since && (nowMs - since) >= 60000 ? formatDurationMs(nowMs - since) : '';
     return {
       text: dur ? `已等 ${dur}` : (rel ? `触发于 ${rel}` : ''),
-      tone: 'attention',
+      tone: cardModel.isFailure ? 'danger' : 'attention',
       pulse: false,
       title: since ? new Date(since).toLocaleString() : '',
     };
@@ -216,6 +249,7 @@ export async function mount(container, hostApi) {
   let showLiveChats = Boolean(saved.showLiveChats);
   let showAllDone = false;
   let columnFilter = 'all'; // 'all' | 'todo' | 'running' | 'attention' | 'done'
+  let attentionFilter = 'all'; // 'all' | 'question' | 'approval' | 'failed' | 'paused' | 'acceptance'
   let query = '';
   let agentFilter = 'all';
   let kindFilter = 'all';
@@ -225,35 +259,73 @@ export async function mount(container, hostApi) {
   let activeConversations = [];
   let hostContext = hostApi.getContext ? hostApi.getContext() : {};
   let autopilotEnabled = Boolean(hostContext?.autopilotMode);
-  let bulkApproveConfirmPending = false;
-  let bulkApproveBusy = false;
+  let reviewCursorCardKey = null;
+  let reviewReturnCardKey = null;
+  let drawerOpenedFromReview = false;
+  let reviewContextSig = '';
   let refreshTimer = null;
   let searchTimer = null;
   let tickTimer = null;
   let toastTimer = null;
+  let liveRenderRaf = null;
+  let toolPatchRaf = null;
   let refreshInFlight = false;
+  let inFlightContextKey = '';
   let pendingRefresh = false;
   let refreshSeq = 0;
   let destroyed = false;
 
   // Drawer & modal state
   let openDetailCardKey = null;
+  let openDetailRunId = null;
+  let openDetailTaskId = null;
+  let openDetailWorkId = null;
+  let openDetailIsWorkCard = false;
+  let openDetailRoundNo = 1;
+  let openDetailRetryCount = 0;
   let drawerTab = 'overview'; // 'overview' | 'logs' | 'evidence'
   let drawerSeq = 0;
-  let drawerDetailData = { run: null, task: null, events: [], handoffs: [], loading: false, error: '' };
+  let drawerDetailData = {
+    cardKey: null,
+    runId: null,
+    taskId: null,
+    run: null,
+    task: null,
+    events: [],
+    handoffs: [],
+    cursor: 0,
+    hasMore: false,
+    loadingMore: false,
+    pagesLoaded: 0,
+    loading: false,
+    error: '',
+    eventsError: '',
+    hasUnloadedLive: false,
+  };
   let drawerActionBusy = false;
   let drawerActionMsg = '';
   let drawerActionIsError = false;
   let drawerReworkOpen = false;
-  let drawerReworkText = '';
-  let drawerGuidanceText = '';
-  let drawerMergeConfirmPending = false;
+  let drawerMergeConfirmTarget = null;
+  let drawerReturnFocusEl = null;
+  let drawerFollowBottom = true;
+  let drawerUnreadCount = 0;
+  let lastRenderedDrawerCardKey = null;
+  let lastRenderedDrawerTab = null;
+  let drawerSilentRefreshTimer = null;
+  let drawerLiveRenderTimer = null;
+  const drawerReworkDrafts = new Map();
+  const drawerGuidanceDrafts = new Map();
+  const drawerExpandedKeys = new Set();
   let modalOpen = false;
   let modalAgents = [];
   let modalRoles = [];
   let modalBusy = false;
 
   const cardNodesByKey = new Map();
+  const listRowNodesByKey = new Map();
+  const attentionPillNodes = new Map();
+  const pendingToolPatchIds = new Set();
   const expandedWorkIds = new Set();
   const columnNodes = new Map();
   const swimlaneNodesByConvId = new Map();
@@ -399,6 +471,9 @@ export async function mount(container, hostApi) {
     kBtn._numEl = kNum;
     kBtn.onclick = () => {
       columnFilter = columnFilter === item.id ? 'all' : item.id;
+      if (columnFilter !== 'all' && columnFilter !== 'attention') {
+        attentionFilter = 'all';
+      }
       renderBoard();
     };
     kpiRow.append(kBtn);
@@ -467,6 +542,31 @@ export async function mount(container, hostApi) {
   filterRow.append(searchWrap, agentSelect, kindSelect, btnHideDone, btnLiveChats);
   toolbar.append(kpiRow, filterRow);
 
+  // Compact top "需要我处理的事" attention summary & category filter bar
+  const attentionBar = document.createElement('div');
+  attentionBar.className = 'tb-attention-bar hidden';
+  attentionBar.setAttribute('role', 'region');
+  attentionBar.setAttribute('aria-label', '需要我处理的事');
+  const attentionBarTitle = document.createElement('span');
+  attentionBarTitle.className = 'tb-attention-bar-title';
+  attentionBarTitle.textContent = '需要我处理';
+  const attentionBarPills = document.createElement('div');
+  attentionBarPills.className = 'tb-attention-pills';
+  const attentionQuietEl = document.createElement('span');
+  attentionQuietEl.className = 'tb-attention-quiet hidden';
+  attentionQuietEl.textContent = '当前范围暂无待我处理事项';
+  const attentionClearBtn = makeButton({
+    cls: 'tb-attn-clear hidden',
+    text: '清除待处理筛选',
+    action: 'clear-attention-filter',
+  });
+  attentionClearBtn.onclick = () => {
+    if (attentionFilter === 'all') return;
+    attentionFilter = 'all';
+    renderBoard();
+  };
+  attentionBar.append(attentionBarTitle, attentionBarPills, attentionQuietEl, attentionClearBtn);
+
   // Live direct conversations strip
   const liveChatsStrip = document.createElement('div');
   liveChatsStrip.className = 'tb-live-chats hidden';
@@ -493,15 +593,15 @@ export async function mount(container, hostApi) {
     colLabel.textContent = colDef.label;
     const colHeadRight = document.createElement('div');
     colHeadRight.className = 'tb-column-head-right';
-    let bulkBtn = null;
+    let reviewBtn = null;
     if (colDef.id === 'attention') {
-      bulkBtn = makeButton({
-        cls: 'tb-col-bulk-btn hidden',
-        text: '全部放行',
-        action: 'bulk-approve-attention',
-        title: '一键放行等我处理列中的非红线审批与待验收交付',
+      reviewBtn = makeButton({
+        cls: 'tb-col-review-btn hidden',
+        text: '逐项查看',
+        action: 'review-attention-next',
+        title: '按当前列表逐项打开待处理详情（仅查看，不自动审批或执行）',
       });
-      colHeadRight.append(bulkBtn);
+      colHeadRight.append(reviewBtn);
     }
     const colCount = document.createElement('span');
     colCount.className = 'tb-column-count';
@@ -523,7 +623,7 @@ export async function mount(container, hostApi) {
     colEl.append(colHead, listEl, colFoot);
     listEl.append(emptyEl);
     columnsGrid.append(colEl);
-    columnNodes.set(colDef.id, { colEl, colCount, listEl, emptyEl, colFoot, bulkBtn });
+    columnNodes.set(colDef.id, { colEl, colCount, listEl, emptyEl, colFoot, reviewBtn });
   }
 
   const swimlanesWrap = document.createElement('div');
@@ -531,6 +631,20 @@ export async function mount(container, hostApi) {
 
   const listViewWrap = document.createElement('div');
   listViewWrap.className = 'tb-list-wrap hidden';
+  const listTableEl = document.createElement('div');
+  listTableEl.className = 'tb-list-table';
+  const listHeadEl = document.createElement('div');
+  listHeadEl.className = 'tb-list-head';
+  for (const colTitle of ['状态', '任务目标与证据', '项目 / 会话', '执行者', '时间', '操作']) {
+    const cell = document.createElement('div');
+    cell.className = 'tb-list-th';
+    cell.textContent = colTitle;
+    listHeadEl.append(cell);
+  }
+  const listRowsWrap = document.createElement('div');
+  listRowsWrap.className = 'tb-list-rows';
+  listTableEl.append(listHeadEl, listRowsWrap);
+  listViewWrap.append(listTableEl);
 
   const boardEmptyEl = document.createElement('div');
   boardEmptyEl.className = 'tb-board-empty hidden';
@@ -557,15 +671,21 @@ export async function mount(container, hostApi) {
   drawerHead.className = 'tb-drawer-head';
   const drawerHeadTop = document.createElement('div');
   drawerHeadTop.className = 'tb-drawer-head-top';
+  const drawerBadgeRow = document.createElement('div');
+  drawerBadgeRow.className = 'tb-drawer-badge-row';
   const drawerBadge = document.createElement('span');
   drawerBadge.className = 'tb-badge';
+  const drawerHistPill = document.createElement('span');
+  drawerHistPill.className = 'tb-drawer-hist-pill hidden';
+  drawerHistPill.textContent = '历史只读';
+  drawerBadgeRow.append(drawerBadge, drawerHistPill);
   const drawerHeadRight = document.createElement('div');
   drawerHeadRight.className = 'tb-drawer-head-actions';
   const drawerJumpBtn = makeButton({ cls: 'tb-ghost-btn tb-sm-btn', text: '定位原会话 →' });
   const drawerCloseBtn = makeButton({ cls: 'tb-ghost-btn tb-icon-only', icon: 'close', title: '关闭详情 (Esc)' });
   drawerCloseBtn.setAttribute('aria-label', '关闭详情');
   drawerHeadRight.append(drawerJumpBtn, drawerCloseBtn);
-  drawerHeadTop.append(drawerBadge, drawerHeadRight);
+  drawerHeadTop.append(drawerBadgeRow, drawerHeadRight);
 
   const drawerTitle = document.createElement('h3');
   drawerTitle.className = 'tb-drawer-title';
@@ -580,14 +700,26 @@ export async function mount(container, hostApi) {
   drawerTabs.className = 'tb-drawer-tabs';
   drawerTabs.setAttribute('role', 'tablist');
   const tabOverviewBtn = makeButton({ cls: 'tb-drawer-tab active', text: '概览与子任务', dataset: { tab: 'overview' } });
-  const tabLogsBtn = makeButton({ cls: 'tb-drawer-tab', text: '实时日志', dataset: { tab: 'logs' } });
+  const tabLogsBtn = makeButton({ cls: 'tb-drawer-tab', text: '协作动态', dataset: { tab: 'logs' } });
   const tabEvidenceBtn = makeButton({ cls: 'tb-drawer-tab', text: '交付与证据', dataset: { tab: 'evidence' } });
+  for (const tb of [tabOverviewBtn, tabLogsBtn, tabEvidenceBtn]) {
+    tb.setAttribute('role', 'tab');
+  }
   drawerTabs.append(tabOverviewBtn, tabLogsBtn, tabEvidenceBtn);
 
   const drawerBody = document.createElement('div');
   drawerBody.className = 'tb-drawer-body';
 
-  drawerEl.append(drawerHead, drawerActionsBar, drawerTabs, drawerBody);
+  const drawerScrollFoot = document.createElement('div');
+  drawerScrollFoot.className = 'tb-drawer-scroll-foot hidden';
+  const drawerJumpBottomBtn = makeButton({
+    cls: 'tb-drawer-jump-bottom',
+    text: '回到底部',
+    action: 'drawer-jump-bottom',
+  });
+  drawerScrollFoot.append(drawerJumpBottomBtn);
+
+  drawerEl.append(drawerHead, drawerActionsBar, drawerTabs, drawerBody, drawerScrollFoot);
 
   workspaceSplit.append(body, drawerEl);
 
@@ -661,7 +793,7 @@ export async function mount(container, hostApi) {
   modalCard.append(modalHead, modalBody, modalFoot);
   modalBackdrop.append(modalCard);
 
-  root.append(toastEl, header, toolbar, liveChatsStrip, workspaceSplit, modalBackdrop);
+  root.append(toastEl, header, toolbar, attentionBar, liveChatsStrip, workspaceSplit, modalBackdrop);
   container.replaceChildren(root);
 
   function showToast(msg, isError = false) {
@@ -756,7 +888,9 @@ export async function mount(container, hostApi) {
       bar.append(fill);
       const lbl = document.createElement('span');
       lbl.className = 'tb-progress-text';
-      lbl.textContent = `${prog.succeeded}/${prog.total} 子任务`;
+      lbl.textContent = prog.cancelled > 0
+        ? `${prog.succeeded}/${prog.total} 完成 · ${prog.cancelled} 取消`
+        : `${prog.succeeded}/${prog.total} 子任务`;
       wrap.append(bar, lbl);
       parts.push(wrap);
     }
@@ -769,6 +903,8 @@ export async function mount(container, hostApi) {
       sp.textContent = text;
       chips.append(sp);
     };
+    if (prog?.waitingInput > 0) addChip(`${prog.waitingInput} 待答复`, 'warn');
+    if (prog?.paused > 0) addChip(`${prog.paused} 已暂停`, 'warn');
     if (ev?.hasDiff) addChip('Diff', 'neutral');
     if (ev?.hasTest) {
       addChip(ev.testOk === true ? '测试 ✓' : (ev.testOk === false ? '测试 ✗' : '已测试'), ev.testOk === true ? 'success' : (ev.testOk === false ? 'danger' : 'neutral'));
@@ -937,6 +1073,23 @@ export async function mount(container, hostApi) {
 
   function triggerCardPrimaryNavigation(cardModel) {
     if (!cardModel) return;
+    if ((cardModel.isPendingQuestion || cardModel.isPaused) && (cardModel.targetSubtaskId || cardModel.taskId)) {
+      const targetTaskId = cardModel.targetSubtaskId || cardModel.taskId;
+      if (typeof hostApi.navigateToSubtaskThread === 'function') {
+        void hostApi.navigateToSubtaskThread({
+          conversationId: cardModel.conversationId,
+          runId: cardModel.runId,
+          taskId: targetTaskId,
+        });
+        return;
+      }
+      void hostApi.navigateToTask({
+        conversationId: cardModel.conversationId,
+        runId: cardModel.runId,
+        taskId: targetTaskId,
+      });
+      return;
+    }
     if (cardModel.openHandoff && typeof hostApi.navigateToDelivery === 'function') {
       void hostApi.navigateToDelivery({
         conversationId: cardModel.conversationId,
@@ -951,6 +1104,8 @@ export async function mount(container, hostApi) {
         runId: cardModel.runId,
         taskId: cardModel.taskId,
         approvalId: cardModel.pendingApprovalId,
+        strictIdOnly: Boolean(cardModel.pendingApprovalId),
+        neutralFocus: true,
       });
     } else if ((cardModel.isHumanAcceptance || (cardModel.isWorkCard && cardModel.latestDeliveryId)) && typeof hostApi.navigateToDelivery === 'function') {
       void hostApi.navigateToDelivery({
@@ -986,6 +1141,7 @@ export async function mount(container, hostApi) {
 
   function buildCardQuickActionDefs(cardModel) {
     const defs = [{ action: 'open-detail', label: '详情', icon: 'detail', tone: 'neutral', title: '展开右侧详情与快捷操作' }];
+    if (cardModel.isLatestRun === false) return defs;
     const isBusy = actionBusyCards.has(cardModel.cardKey);
     const isDuo = cardModel.workflowMode === 'duo' || cardModel.workflowMode === 'agy_codex_accept';
     if (cardModel.column === 'todo' && !cardModel.isWorkCard && cardModel.state === 'READY' && typeof hostApi.dispatchTask === 'function') {
@@ -1030,7 +1186,16 @@ export async function mount(container, hostApi) {
       }
     }
     if (cardModel.column === 'attention') {
-      if (cardModel.isFailure && !isDuo && ['FAILED', 'INTERRUPTED'].includes(cardModel.state) && typeof hostApi.retryTask === 'function') {
+      if (cardModel.isPaused && !cardModel.isWorkCard && typeof hostApi.cancelTask === 'function') {
+        defs.push({
+          action: 'quick-stop',
+          label: isBusy ? '停止中…' : '停止',
+          icon: 'stop',
+          tone: 'danger',
+          disabled: isBusy,
+          run: () => runQuickControl(cardModel.cardKey, () => hostApi.cancelTask(cardModel.taskId), '已发送停止指令'),
+        });
+      } else if (cardModel.isFailure && !isDuo && ['FAILED', 'INTERRUPTED'].includes(cardModel.state) && typeof hostApi.retryTask === 'function') {
         defs.push({
           action: 'quick-retry',
           label: isBusy ? '重试中…' : '重试',
@@ -1146,34 +1311,22 @@ export async function mount(container, hostApi) {
       timeEl.className = 'tb-card-time hidden';
       topRow.append(topLeft, timeEl);
 
+      const headLine = document.createElement('div');
+      headLine.className = 'tb-card-head-line';
       const obj = document.createElement('div');
       obj.className = 'tb-card-objective';
+      const actorVal = document.createElement('span');
+      actorVal.className = 'tb-card-actor';
+      headLine.append(obj, actorVal);
+
+      const actionLine = document.createElement('div');
+      actionLine.className = 'tb-card-action-line';
+      const actionVal = document.createElement('span');
+      actionVal.className = 'tb-action-val';
+      actionLine.append(actionVal);
 
       const signals = document.createElement('div');
       signals.className = 'tb-card-signals hidden';
-
-      const meta = document.createElement('div');
-      meta.className = 'tb-card-meta';
-
-      const actorLine = document.createElement('div');
-      actorLine.className = 'tb-card-line';
-      const actorLbl = document.createElement('span');
-      actorLbl.className = 'tb-meta-lbl';
-      actorLbl.textContent = '执行者';
-      const actorVal = document.createElement('span');
-      actorVal.className = 'tb-meta-val';
-      actorLine.append(actorLbl, actorVal);
-
-      const actionLine = document.createElement('div');
-      actionLine.className = 'tb-card-line';
-      const actionLbl = document.createElement('span');
-      actionLbl.className = 'tb-meta-lbl';
-      actionLbl.textContent = '当前动作';
-      const actionVal = document.createElement('span');
-      actionVal.className = 'tb-meta-val tb-action-val';
-      actionLine.append(actionLbl, actionVal);
-
-      meta.append(actorLine, actionLine);
 
       const waitingList = document.createElement('div');
       waitingList.className = 'tb-waiting-list hidden';
@@ -1216,17 +1369,15 @@ export async function mount(container, hostApi) {
       footRight.append(ctaBtn, jumpHint);
       foot.append(quickActionsWrap, footRight);
 
-      card.append(topRow, obj, signals, meta, waitingList, roundsSection, foot);
+      card.append(topRow, headLine, actionLine, signals, waitingList, roundsSection, foot);
       card._badgeEl = badge;
       card._projEl = projTag;
       card._convEl = convTag;
       card._timeEl = timeEl;
       card._objEl = obj;
       card._signalsEl = signals;
-      card._actorLabelEl = actorLbl;
       card._actorEl = actorVal;
       card._actionLineEl = actionLine;
-      card._actionLabelEl = actionLbl;
       card._actionEl = actionVal;
       card._waitingListEl = waitingList;
       card._roundsSection = roundsSection;
@@ -1264,13 +1415,16 @@ export async function mount(container, hostApi) {
     card.dataset.historicalRun = cardModel.isLatestRun ? 'false' : 'true';
     card.dataset.column = cardModel.column;
     card.dataset.state = cardModel.state || '';
+    card.dataset.attentionCategory = cardModel.attentionCategory || '';
+    card.dataset.pauseState = cardModel.pauseState || 'none';
+    card.dataset.cancelled = cardModel.isCancelled ? 'true' : 'false';
     card.dataset.approval = cardModel.isHumanApproval ? 'human' : (cardModel.isAgentReview ? 'agent-review' : '');
     card.dataset.acceptance = cardModel.isHumanAcceptance ? 'pending' : (cardModel.acceptanceStatus || '');
 
     const isSelected = openDetailCardKey === cacheKey;
     setClassIfChanged(
       card,
-      `tb-card tone-${cardModel.badgeTone || 'neutral'}${cardModel.isHumanApproval ? ' is-human-approval' : ''}${cardModel.isHumanAcceptance ? ' is-human-acceptance' : ''}${cardModel.isFailure ? ' is-failure' : ''}${isSelected ? ' is-selected' : ''}`,
+      `tb-card tone-${cardModel.badgeTone || 'neutral'}${cardModel.isHumanApproval ? ' is-human-approval' : ''}${cardModel.isHumanAcceptance ? ' is-human-acceptance' : ''}${cardModel.isPendingQuestion ? ' is-question' : ''}${cardModel.isPaused ? ' is-paused' : ''}${cardModel.isFailure ? ' is-failure' : ''}${cardModel.isCancelled ? ' is-cancelled' : ''}${cardModel.isLatestRun === false ? ' is-historical' : ''}${isSelected ? ' is-selected' : ''}`,
     );
     if (movedColumn && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
       card.classList.remove('tb-card-moved');
@@ -1294,15 +1448,16 @@ export async function mount(container, hostApi) {
     syncSignalsRow(card._signalsEl, cardModel);
 
     const isWf = cardModel.workflowMode === 'duo' || cardModel.workflowMode === 'agy_codex_accept';
-    setTextIfChanged(card._actorLabelEl, isWf ? '当前责任方' : '执行者');
-    setTextIfChanged(card._actorEl, cardModel.actorText);
+    const rawActorText = String(cardModel.actorText || '').trim();
+    const actorText = rawActorText ? (isWf ? `当前责任方 · ${rawActorText}` : rawActorText) : '';
+    card._actorEl.classList.toggle('hidden', !actorText);
+    setTextIfChanged(card._actorEl, actorText);
+    if (card._actorEl.title !== actorText) card._actorEl.title = actorText;
 
     const actionText = String(cardModel.actionText || '').trim();
-    const isRunningCol = cardModel.column === 'running';
     if (card._actionLineEl) card._actionLineEl.classList.toggle('hidden', !actionText);
-    card._actionLabelEl.classList.toggle('hidden', isRunningCol);
-    setTextIfChanged(card._actionLabelEl, isWf ? '下一步' : '当前动作');
     setTextIfChanged(card._actionEl, actionText);
+    if (card._actionEl.title !== actionText) card._actionEl.title = actionText;
 
     syncWaitingList(card._waitingListEl, cardModel.waitingItems);
     syncRoundsSection(card, cardModel);
@@ -1314,13 +1469,19 @@ export async function mount(container, hostApi) {
       setTextIfChanged(card._ctaBtn, showAttentionCta ? cardModel.primaryActionLabel : '');
     }
 
-    const jumpText = cardModel.isHumanApproval
-      ? (cardModel.isLatestRun ? '进入审批 →' : '进入该轮审批 →')
-      : cardModel.isHumanAcceptance
-        ? '进入验收 →'
-        : (cardModel.isWorkCard && cardModel.latestDeliveryId)
-          ? '查看交付摘要 →'
-          : (cardModel.isLatestRun ? '定位原任务 →' : '查看该轮任务 →');
+    const jumpText = cardModel.isPendingQuestion
+      ? '前往答复 →'
+      : cardModel.isPaused
+        ? '去继续 →'
+        : cardModel.isHumanApproval
+          ? (cardModel.isLatestRun ? '进入审批 →' : '进入该轮审批 →')
+          : cardModel.isHumanAcceptance
+            ? '进入验收 →'
+            : cardModel.isCancelled
+              ? '查看记录 →'
+              : (cardModel.isWorkCard && cardModel.latestDeliveryId)
+                ? '查看交付摘要 →'
+                : (cardModel.isLatestRun ? '定位原任务 →' : '查看该轮任务 →');
     card._jumpEl.classList.toggle('hidden', showAttentionCta);
     setTextIfChanged(card._jumpEl, jumpText);
     return card;
@@ -1384,104 +1545,192 @@ export async function mount(container, hostApi) {
     return laneEl;
   }
 
-  function renderListView(model) {
-    const cards = model.flatCards || [];
-    if (!cards.length) {
-      listViewWrap.replaceChildren();
-      return;
-    }
-    const table = document.createElement('div');
-    table.className = 'tb-list-table';
-    const thead = document.createElement('div');
-    thead.className = 'tb-list-head';
-    for (const colTitle of ['状态', '任务目标与证据', '项目 / 会话', '执行者', '时间', '操作']) {
-      const cell = document.createElement('div');
-      cell.className = 'tb-list-th';
-      cell.textContent = colTitle;
-      thead.append(cell);
-    }
-    table.append(thead);
+  const COL_LABEL_BY_ID = Object.fromEntries(BOARD_COLUMNS.map(c => [c.id, c.label]));
 
-    const colLabelById = Object.fromEntries(BOARD_COLUMNS.map(c => [c.id, c.label]));
-    const nowMs = Date.now();
-    for (const cardModel of cards) {
-      const row = document.createElement('div');
-      row.className = `tb-list-row${openDetailCardKey === cardModel.cardKey ? ' is-selected' : ''}`;
-      row.dataset.cardKey = cardModel.cardKey;
-      row.dataset.taskId = cardModel.taskId || '';
-      row.dataset.column = cardModel.column;
+  function getOrCreateListRowNode(cardModel, nowMs) {
+    const cacheKey = cardModel.cardKey || cardModel.taskId;
+    let row = listRowNodesByKey.get(cacheKey);
+    if (!row) {
+      row = document.createElement('div');
+      row.className = 'tb-list-row';
+      row.setAttribute('role', 'row');
+      row.tabIndex = 0;
 
       const cStatus = document.createElement('div');
       cStatus.className = 'tb-list-cell';
       const badge = document.createElement('span');
-      badge.className = `tb-badge ${cardModel.badgeTone || 'neutral'}`;
-      badge.textContent = cardModel.badgeText || colLabelById[cardModel.column] || '';
+      badge.className = 'tb-badge';
       cStatus.append(badge);
 
       const cObj = document.createElement('div');
       cObj.className = 'tb-list-cell tb-list-obj-col';
       const objTitle = document.createElement('div');
       objTitle.className = 'tb-list-obj';
-      objTitle.textContent = cardModel.objectiveText;
-      cObj.append(objTitle);
-      if (cardModel.actionText) {
-        const sub = document.createElement('div');
-        sub.className = 'tb-list-sub';
-        sub.textContent = cardModel.actionText;
-        cObj.append(sub);
-      }
-      if (cardModel.subtaskProgress || cardModel.evidenceSignals || cardModel.branch) {
-        const sigBox = document.createElement('div');
-        sigBox.className = 'tb-card-signals';
-        syncSignalsRow(sigBox, cardModel);
-        if (!sigBox.classList.contains('hidden')) cObj.append(sigBox);
-      }
+      const sub = document.createElement('div');
+      sub.className = 'tb-list-sub hidden';
+      const sigBox = document.createElement('div');
+      sigBox.className = 'tb-card-signals hidden';
+      cObj.append(objTitle, sub, sigBox);
 
       const cConv = document.createElement('div');
       cConv.className = 'tb-list-cell';
-      if (cardModel.projectName && scope === 'all') {
-        const pr = document.createElement('span');
-        pr.className = 'tb-card-proj';
-        pr.textContent = cardModel.projectName;
-        cConv.append(pr);
-      }
+      const pr = document.createElement('span');
+      pr.className = 'tb-card-proj hidden';
       const convSpan = document.createElement('span');
       convSpan.className = 'tb-list-conv';
-      convSpan.textContent = cardModel.conversationTitle;
-      cConv.append(convSpan);
+      cConv.append(pr, convSpan);
 
       const cActor = document.createElement('div');
       cActor.className = 'tb-list-cell tb-list-actor';
-      cActor.textContent = cardModel.actorText;
 
       const cTime = document.createElement('div');
       cTime.className = 'tb-list-cell tb-list-time';
-      const tInfo = computeCardTimeBadge(cardModel, nowMs);
-      cTime.textContent = tInfo.text || '—';
 
       const cAct = document.createElement('div');
       cAct.className = 'tb-list-cell tb-list-actions';
       const quickBox = document.createElement('div');
       quickBox.className = 'tb-card-quick-actions';
-      syncCardQuickActions(quickBox, cardModel);
-      const jumpBtn = makeButton({
-        cls: cardModel.column === 'attention' && cardModel.primaryActionLabel ? 'tb-card-cta-btn' : 'tb-quick-btn',
-        text: cardModel.primaryActionLabel || '定位',
-      });
+      const jumpBtn = makeButton({ cls: 'tb-quick-btn', text: '定位', action: 'list-primary-cta' });
       jumpBtn.onclick = e => {
         e.stopPropagation();
-        triggerCardPrimaryNavigation(cardModel);
+        triggerCardPrimaryNavigation(row._cardModel);
       };
       cAct.append(quickBox, jumpBtn);
 
       row.append(cStatus, cObj, cConv, cActor, cTime, cAct);
+      row._badgeEl = badge;
+      row._objEl = objTitle;
+      row._subEl = sub;
+      row._sigEl = sigBox;
+      row._projEl = pr;
+      row._convEl = convSpan;
+      row._actorEl = cActor;
+      row._timeEl = cTime;
+      row._quickBox = quickBox;
+      row._jumpBtn = jumpBtn;
+
       row.onclick = e => {
         if (e.target.closest('button')) return;
-        openDetailDrawer(cardModel);
+        openDetailDrawer(row._cardModel);
       };
-      table.append(row);
+      row.onkeydown = e => {
+        if (e.target !== row) return;
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          openDetailDrawer(row._cardModel);
+        }
+      };
+      listRowNodesByKey.set(cacheKey, row);
     }
-    listViewWrap.replaceChildren(table);
+
+    row._cardModel = cardModel;
+    row.dataset.cardKey = cacheKey;
+    row.dataset.taskId = cardModel.taskId || '';
+    row.dataset.column = cardModel.column;
+    row.dataset.attentionCategory = cardModel.attentionCategory || '';
+    row.dataset.cancelled = cardModel.isCancelled ? 'true' : 'false';
+    setClassIfChanged(
+      row,
+      `tb-list-row${openDetailCardKey === cacheKey ? ' is-selected' : ''}${cardModel.isCancelled ? ' is-cancelled' : ''}`,
+    );
+
+    setClassIfChanged(row._badgeEl, `tb-badge ${cardModel.badgeTone || 'neutral'}`);
+    setTextIfChanged(row._badgeEl, cardModel.badgeText || COL_LABEL_BY_ID[cardModel.column] || '');
+    setTextIfChanged(row._objEl, cardModel.objectiveText);
+
+    const actionText = String(cardModel.actionText || '').trim();
+    row._subEl.classList.toggle('hidden', !actionText);
+    setTextIfChanged(row._subEl, actionText);
+    syncSignalsRow(row._sigEl, cardModel);
+
+    const showProj = scope === 'all' && Boolean(cardModel.projectName);
+    row._projEl.classList.toggle('hidden', !showProj);
+    setTextIfChanged(row._projEl, showProj ? cardModel.projectName : '');
+    setTextIfChanged(row._convEl, cardModel.conversationTitle);
+    setTextIfChanged(row._actorEl, cardModel.actorText);
+
+    const tInfo = computeCardTimeBadge(cardModel, nowMs);
+    setTextIfChanged(row._timeEl, tInfo.text || '—');
+
+    syncCardQuickActions(row._quickBox, cardModel);
+    const isAttnCta = Boolean(cardModel.column === 'attention' && cardModel.primaryActionLabel);
+    setClassIfChanged(row._jumpBtn, isAttnCta ? 'tb-card-cta-btn' : 'tb-quick-btn');
+    const jumpSpan = row._jumpBtn.querySelector('span');
+    setTextIfChanged(jumpSpan || row._jumpBtn, cardModel.primaryActionLabel || '定位');
+    return row;
+  }
+
+  function renderListView(model) {
+    const cards = model.flatCards || [];
+    const liveKeys = new Set(cards.map(c => c.cardKey || c.taskId));
+    for (const [k, node] of listRowNodesByKey.entries()) {
+      if (!liveKeys.has(k)) {
+        node.remove();
+        listRowNodesByKey.delete(k);
+      }
+    }
+    if (!cards.length) {
+      reconcileChildren(listRowsWrap, []);
+      return;
+    }
+    const nowMs = Date.now();
+    const desiredRows = cards.map(c => getOrCreateListRowNode(c, nowMs));
+    reconcileChildren(listRowsWrap, desiredRows);
+  }
+
+  function renderAttentionBar(model) {
+    const breakdown = model.summary?.attentionBreakdown || {};
+    const totalAttn = model.summary?.attention || 0;
+    attentionBar.classList.remove('hidden');
+
+    const visibleCats = ATTENTION_CATEGORIES.filter(cat => (breakdown[cat.id] || 0) > 0 || attentionFilter === cat.id);
+    const isQuiet = totalAttn === 0 && attentionFilter === 'all';
+    attentionBar.classList.toggle('is-quiet', isQuiet);
+    attentionBarTitle.classList.toggle('hidden', isQuiet);
+    attentionQuietEl.classList.toggle('hidden', !isQuiet);
+    attentionBarPills.classList.toggle('hidden', isQuiet);
+    attentionClearBtn.classList.toggle('hidden', attentionFilter === 'all');
+
+    if (!isQuiet) {
+      setTextIfChanged(attentionBarTitle, totalAttn > 0 ? `需要我处理 (${totalAttn})` : '需要我处理');
+    }
+
+    if (isQuiet) {
+      reconcileChildren(attentionBarPills, []);
+      return;
+    }
+
+    const desiredPills = visibleCats.map(cat => {
+      let pill = attentionPillNodes.get(cat.id);
+      if (!pill) {
+        pill = document.createElement('button');
+        pill.type = 'button';
+        pill.dataset.attentionFilter = cat.id;
+        const lbl = document.createElement('span');
+        lbl.className = 'tb-attn-pill-lbl';
+        const cnt = document.createElement('span');
+        cnt.className = 'tb-attn-pill-num';
+        pill.append(lbl, cnt);
+        pill._lblEl = lbl;
+        pill._numEl = cnt;
+        pill.onclick = () => {
+          attentionFilter = attentionFilter === cat.id ? 'all' : cat.id;
+          if (attentionFilter !== 'all' && columnFilter !== 'all' && columnFilter !== 'attention') {
+            columnFilter = 'all';
+          }
+          renderBoard();
+        };
+        attentionPillNodes.set(cat.id, pill);
+      }
+      const n = breakdown[cat.id] || 0;
+      const isActive = attentionFilter === cat.id;
+      setClassIfChanged(pill, `tb-attn-pill tone-${cat.tone || 'warn'}${isActive ? ' active' : ''}`);
+      pill.setAttribute('aria-pressed', String(isActive));
+      setTextIfChanged(pill._lblEl, cat.label);
+      setTextIfChanged(pill._numEl, String(n));
+      return pill;
+    });
+    reconcileChildren(attentionBarPills, desiredPills);
   }
 
   function renderLiveChatsStrip() {
@@ -1558,28 +1807,26 @@ export async function mount(container, hostApi) {
     }
   }
 
-  function ensureRunningTickLoop(hasRunningCards) {
+  function ensureRunningTickLoop(hasTickingRunning) {
     const visible = root.isConnected && root.offsetParent !== null;
-    if (visible && hasRunningCards && !tickTimer) {
+    if (visible && hasTickingRunning && !tickTimer) {
       tickTimer = setInterval(() => {
         if (destroyed || root.offsetParent === null) return;
         const nowMs = Date.now();
         for (const card of cardNodesByKey.values()) {
-          if (card.isConnected && card.dataset.column === 'running') {
+          if (card.isConnected && card.dataset.column === 'running' && card._cardModel?.isTickingRunning !== false) {
             updateCardTimeNode(card, nowMs);
           }
         }
-        if (viewMode === 'list' && lastViewModel) {
-          for (const row of listViewWrap.querySelectorAll('.tb-list-row[data-column="running"]')) {
-            const cardModel = lastViewModel.flatCards.find(c => c.cardKey === row.dataset.cardKey);
-            const tCell = row.querySelector('.tb-list-time');
-            if (cardModel && tCell) {
-              setTextIfChanged(tCell, computeCardTimeBadge(cardModel, nowMs).text || '—');
+        if (viewMode === 'list') {
+          for (const row of listRowNodesByKey.values()) {
+            if (row.isConnected && row._cardModel?.column === 'running' && row._cardModel?.isTickingRunning !== false && row._timeEl) {
+              setTextIfChanged(row._timeEl, computeCardTimeBadge(row._cardModel, nowMs).text || '—');
             }
           }
         }
       }, 1000);
-    } else if ((!visible || !hasRunningCards) && tickTimer) {
+    } else if ((!visible || !hasTickingRunning) && tickTimer) {
       clearInterval(tickTimer);
       tickTimer = null;
     }
@@ -1587,11 +1834,36 @@ export async function mount(container, hostApi) {
 
   function syncDrawerWithLatestModel(model) {
     if (!openDetailCardKey) return;
-    const updatedCard = (model.scopedCards || model.flatCards || []).find(c => c.cardKey === openDetailCardKey)
-      || findLatestCardModel(openDetailCardKey);
-    if (updatedCard) {
-      renderDetailDrawer(updatedCard);
+    const pool = model?.scopedCards || model?.flatCards || [];
+    const updatedCard = pool.find(c => c.cardKey === openDetailCardKey) || null;
+    if (!updatedCard) {
+      closeDetailDrawer({ restoreFocus: false });
+      return;
     }
+    const nextRunId = updatedCard.runId || null;
+    const nextTaskId = updatedCard.isWorkCard ? null : (updatedCard.taskId || null);
+    const nextRoundNo = Number(updatedCard.latestRoundNo || 1);
+    const nextRetryCount = Number(updatedCard.retryCount || 0);
+
+    if (nextRunId !== openDetailRunId || nextTaskId !== openDetailTaskId) {
+      openDetailRunId = nextRunId;
+      openDetailTaskId = nextTaskId;
+      openDetailWorkId = updatedCard.workId || null;
+      openDetailIsWorkCard = Boolean(updatedCard.isWorkCard);
+      openDetailRoundNo = nextRoundNo;
+      openDetailRetryCount = nextRetryCount;
+      void loadDrawerDetails(updatedCard, { reset: true });
+      return;
+    }
+
+    if (nextRoundNo !== openDetailRoundNo || nextRetryCount !== openDetailRetryCount) {
+      openDetailRoundNo = nextRoundNo;
+      openDetailRetryCount = nextRetryCount;
+      void loadDrawerDetails(updatedCard, { reset: false, silent: true });
+      return;
+    }
+
+    renderDetailDrawer(updatedCard);
   }
 
   function buildFuzzyMatcher() {
@@ -1619,85 +1891,59 @@ export async function mount(container, hostApi) {
       : '无人值守（免审批托管）：仅负责发起任务等待完成，点击开启';
   }
 
-  function collectAttentionBulkActionables(attentionCards = []) {
-    const actionables = [];
-    let redlineSkippedCount = 0;
-    for (const card of attentionCards) {
-      const ap = card?.pendingApproval;
-      if (ap && ap.actionDigest) {
-        if (ap.hardRedline) {
-          redlineSkippedCount += 1;
-          continue;
-        }
-        if (typeof hostApi.resolveApproval === 'function') {
-          actionables.push({ type: 'approval', ap, card });
-        }
-        continue;
-      }
-      const del = card?.latestDelivery;
-      if (!ap && del?.id && del.acceptanceStatus === 'pending' && typeof hostApi.acceptDelivery === 'function') {
-        actionables.push({ type: 'delivery', delivery: del, card });
-      }
-    }
-    return {
-      actionables,
-      redlineSkippedCount,
-      hasGitMerge: actionables.some(item => item.type === 'approval' && item.ap.kind === 'git_merge'),
-    };
+  function getReviewContextSig() {
+    return JSON.stringify({
+      scopeKey: getContextKey(hostContext, scope),
+      viewMode,
+      query: String(query || '').trim(),
+      agentFilter,
+      kindFilter,
+      columnFilter,
+      attentionFilter,
+      hideDone,
+    });
   }
 
-  async function runBulkApproveAttention() {
-    if (bulkApproveBusy || !lastViewModel) return;
-    const attentionCards = lastViewModel.columns?.attention || [];
-    const { actionables, redlineSkippedCount, hasGitMerge } = collectAttentionBulkActionables(attentionCards);
-    if (!actionables.length) {
-      if (redlineSkippedCount > 0) {
-        showToast(`当前仅剩 ${redlineSkippedCount} 项硬红线审批，需人工核对后单独处理`, true);
-      }
-      return;
+  function collectReviewableAttentionCards(attentionCards = []) {
+    return (Array.isArray(attentionCards) ? attentionCards : []).filter(
+      card => card && card.column === 'attention' && card.isLatestRun !== false && Boolean(card.cardKey || card.taskId),
+    );
+  }
+
+  function openNextReviewableAttentionCard() {
+    if (!lastViewModel || viewMode !== 'board') return;
+    const attentionColHidden = columnFilter !== 'all' && columnFilter !== 'attention';
+    const attentionCards = attentionColHidden ? [] : (lastViewModel.columns?.attention || []);
+    const reviewables = collectReviewableAttentionCards(attentionCards);
+    const currentSig = getReviewContextSig();
+    if (reviewContextSig !== currentSig) {
+      reviewCursorCardKey = null;
+      reviewContextSig = currentSig;
     }
-    if (hasGitMerge && !bulkApproveConfirmPending) {
-      bulkApproveConfirmPending = true;
+    if (!reviewables.length) {
+      reviewCursorCardKey = null;
+      reviewReturnCardKey = null;
       renderBoard();
       return;
     }
-    bulkApproveConfirmPending = false;
-    bulkApproveBusy = true;
-    renderBoard();
-
-    let okCount = 0;
-    let failCount = 0;
-    try {
-      for (const item of actionables) {
-        try {
-          if (item.type === 'approval') {
-            await hostApi.resolveApproval({
-              approvalId: item.ap.id,
-              decision: 'approved',
-              actionDigest: item.ap.actionDigest,
-            });
-            okCount += 1;
-          } else if (item.type === 'delivery') {
-            await hostApi.acceptDelivery({
-              deliveryId: item.delivery.id,
-              comment: '任务看板批量验收通过',
-            });
-            okCount += 1;
-          }
-        } catch {
-          failCount += 1;
-        }
-      }
-    } finally {
-      bulkApproveBusy = false;
-      await refreshSnapshot();
+    const prevIdx = reviewCursorCardKey
+      ? reviewables.findIndex(c => (c.cardKey || c.taskId) === reviewCursorCardKey)
+      : -1;
+    const nextIdx = prevIdx >= 0 ? (prevIdx + 1) % reviewables.length : 0;
+    const targetCard = reviewables[nextIdx];
+    const targetKey = targetCard.cardKey || targetCard.taskId;
+    reviewCursorCardKey = targetKey;
+    reviewContextSig = currentSig;
+    const cardEl = cardNodesByKey.get(targetKey);
+    if (cardEl && cardEl.isConnected) {
+      try { cardEl.scrollIntoView({ block: 'nearest' }); } catch {}
     }
+    openDetailDrawer(targetCard, { fromReview: true });
+    renderBoard();
+  }
 
-    const parts = [];
-    if (okCount > 0) parts.push(`已批量放行 ${okCount} 项`);
-    if (redlineSkippedCount > 0) parts.push(`跳过 ${redlineSkippedCount} 项硬红线审批`);
-    if (failCount > 0) parts.push(`${failCount} 项未成功`);
-    showToast(parts.join('，') || '未执行任何放行操作', failCount > 0 && okCount === 0);
+  function closeDrawerAndRestorePosition() {
+    closeDetailDrawer({ restoreFocus: true });
   }
 
   function syncScopeButtons() {
@@ -1706,8 +1952,66 @@ export async function mount(container, hostApi) {
     btnScopeConv.classList.toggle('active', scope === 'conversation');
   }
 
+  function captureFocusAndScroll() {
+    const scrollSnapshot = {
+      body: body.scrollTop,
+      swimlanes: swimlanesWrap.scrollTop,
+      list: listViewWrap.scrollTop,
+      cols: new Map(),
+    };
+    for (const [id, slot] of columnNodes.entries()) {
+      scrollSnapshot.cols.set(id, slot.listEl.scrollTop);
+    }
+
+    let focusSnapshot = null;
+    const ae = document.activeElement;
+    if (ae && root.contains(ae) && !drawerEl.contains(ae) && !modalBackdrop.contains(ae)) {
+      if (ae.classList.contains('tb-card') && ae.dataset.cardKey) {
+        focusSnapshot = { kind: 'card', key: ae.dataset.cardKey };
+      } else if (ae.classList.contains('tb-list-row') && ae.dataset.cardKey) {
+        focusSnapshot = { kind: 'list-row', key: ae.dataset.cardKey };
+      } else if (ae.dataset.attentionFilter) {
+        focusSnapshot = { kind: 'attn-pill', id: ae.dataset.attentionFilter };
+      } else if (ae.closest('.tb-card') && ae.dataset.action) {
+        focusSnapshot = { kind: 'card-btn', key: ae.closest('.tb-card').dataset.cardKey, action: ae.dataset.action };
+      }
+    }
+    return { scrollSnapshot, focusSnapshot };
+  }
+
+  function restoreFocusAndScroll(savedState) {
+    if (!savedState) return;
+    const { scrollSnapshot, focusSnapshot } = savedState;
+    if (scrollSnapshot) {
+      if (body.scrollTop !== scrollSnapshot.body) body.scrollTop = scrollSnapshot.body;
+      if (swimlanesWrap.scrollTop !== scrollSnapshot.swimlanes) swimlanesWrap.scrollTop = scrollSnapshot.swimlanes;
+      if (listViewWrap.scrollTop !== scrollSnapshot.list) listViewWrap.scrollTop = scrollSnapshot.list;
+      for (const [id, top] of scrollSnapshot.cols.entries()) {
+        const slot = columnNodes.get(id);
+        if (slot && slot.listEl.scrollTop !== top) slot.listEl.scrollTop = top;
+      }
+    }
+    if (focusSnapshot && (!root.contains(document.activeElement) || document.activeElement === document.body)) {
+      let target = null;
+      if (focusSnapshot.kind === 'card') {
+        target = cardNodesByKey.get(focusSnapshot.key);
+      } else if (focusSnapshot.kind === 'list-row') {
+        target = listRowNodesByKey.get(focusSnapshot.key);
+      } else if (focusSnapshot.kind === 'attn-pill') {
+        target = attentionPillNodes.get(focusSnapshot.id);
+      } else if (focusSnapshot.kind === 'card-btn') {
+        const c = cardNodesByKey.get(focusSnapshot.key);
+        target = c?.querySelector(`button[data-action="${focusSnapshot.action}"]`) || c;
+      }
+      if (target && target.isConnected && typeof target.focus === 'function') {
+        try { target.focus({ preventScroll: true }); } catch {}
+      }
+    }
+  }
+
   function renderBoard() {
     if (destroyed) return;
+    const savedUiState = captureFocusAndScroll();
     hostContext = hostApi.getContext ? hostApi.getContext() : hostContext;
     if (typeof hostContext?.autopilotMode === 'boolean') {
       autopilotEnabled = hostContext.autopilotMode;
@@ -1734,6 +2038,7 @@ export async function mount(container, hostApi) {
       kindFilter,
       hideDone,
       columnFilter,
+      attentionFilter,
       fuzzyMatch: buildFuzzyMatcher(),
     });
     lastViewModel = model;
@@ -1767,6 +2072,7 @@ export async function mount(container, hostApi) {
     }
 
     syncAgentFilterOptions(model.filterOptions.agents);
+    renderAttentionBar(model);
     renderLiveChatsStrip();
 
     // Remove card nodes no longer present in the scoped model
@@ -1778,7 +2084,22 @@ export async function mount(container, hostApi) {
       }
     }
 
-    const isFiltered = Boolean(query.trim() || agentFilter !== 'all' || kindFilter !== 'all' || columnFilter !== 'all' || hideDone);
+    const isFiltered = Boolean(
+      query.trim()
+      || agentFilter !== 'all'
+      || kindFilter !== 'all'
+      || columnFilter !== 'all'
+      || attentionFilter !== 'all'
+      || hideDone,
+    );
+
+    const currentReviewSig = getReviewContextSig();
+    if (reviewContextSig !== currentReviewSig) {
+      reviewCursorCardKey = null;
+      reviewReturnCardKey = null;
+      drawerOpenedFromReview = false;
+      reviewContextSig = currentReviewSig;
+    }
 
     if (viewMode === 'list') {
       columnsGrid.classList.add('hidden');
@@ -1842,24 +2163,32 @@ export async function mount(container, hostApi) {
         const allCards = isBoardEmpty ? [] : (model.columns[colDef.id] || []);
         setTextIfChanged(colSlot.colCount, String(allCards.length));
 
-        if (colDef.id === 'attention' && colSlot.bulkBtn) {
-          const { actionables, redlineSkippedCount, hasGitMerge } = collectAttentionBulkActionables(allCards);
-          if (!actionables.length) {
-            bulkApproveConfirmPending = false;
-            colSlot.bulkBtn.classList.add('hidden');
-            colSlot.bulkBtn.classList.remove('is-confirm');
+        if (colDef.id === 'attention' && colSlot.reviewBtn) {
+          const reviewables = collectReviewableAttentionCards(allCards);
+          if (!reviewables.length) {
+            reviewCursorCardKey = null;
+            colSlot.reviewBtn.classList.add('hidden');
+            delete colSlot.reviewBtn.dataset.reviewCount;
+            delete colSlot.reviewBtn.dataset.reviewCursor;
           } else {
-            colSlot.bulkBtn.classList.remove('hidden');
-            colSlot.bulkBtn.disabled = bulkApproveBusy;
-            const confirming = hasGitMerge && bulkApproveConfirmPending;
-            colSlot.bulkBtn.classList.toggle('is-confirm', confirming);
-            setTextIfChanged(colSlot.bulkBtn, bulkApproveBusy ? '放行中…' : (confirming ? '确认全部放行？' : '全部放行'));
-            colSlot.bulkBtn.title = confirming
-              ? '再次点击确认执行批量放行（含本地合并，不执行 git push）'
-              : (redlineSkippedCount > 0
-                ? `一键放行 ${actionables.length} 项（将保留 ${redlineSkippedCount} 项硬红线审批单独确认）`
-                : `一键放行 ${actionables.length} 项审批与交付验收`);
-            colSlot.bulkBtn.onclick = () => void runBulkApproveAttention();
+            const curIdx = reviewCursorCardKey
+              ? reviewables.findIndex(c => (c.cardKey || c.taskId) === reviewCursorCardKey)
+              : -1;
+            if (curIdx < 0 && reviewCursorCardKey) {
+              // Previously reviewed card was removed by live refresh — clear cursor safely without jumping or stealing focus
+              reviewCursorCardKey = null;
+            }
+            colSlot.reviewBtn.classList.remove('hidden');
+            colSlot.reviewBtn.dataset.reviewCount = String(reviewables.length);
+            colSlot.reviewBtn.dataset.reviewCursor = reviewCursorCardKey || '';
+            const btnLabel = curIdx >= 0
+              ? `逐项查看 (${curIdx + 1}/${reviewables.length})`
+              : `逐项查看 (${reviewables.length})`;
+            setTextIfChanged(colSlot.reviewBtn, btnLabel);
+            colSlot.reviewBtn.title = curIdx >= 0
+              ? `当前第 ${curIdx + 1}/${reviewables.length} 项，点击查看下一条待处理详情`
+              : `按当前顺序逐项查看 ${reviewables.length} 条待处理详情（不自动执行）`;
+            colSlot.reviewBtn.onclick = () => openNextReviewableAttentionCard();
           }
         }
 
@@ -1901,8 +2230,9 @@ export async function mount(container, hostApi) {
       }
     }
 
-    ensureRunningTickLoop(model.summary.running > 0);
+    ensureRunningTickLoop((model.summary.tickingRunning ?? model.summary.running) > 0);
     if (openDetailCardKey) syncDrawerWithLatestModel(model);
+    restoreFocusAndScroll(savedUiState);
   }
 
   function updateEmptyState(trulyEmpty, isFiltered) {
@@ -1912,14 +2242,37 @@ export async function mount(container, hostApi) {
       emptyCtaCreate.classList.remove('hidden');
       emptyCtaClear.classList.add('hidden');
     } else if (isFiltered) {
-      emptyTitle.textContent = '没有符合筛选条件的任务';
-      emptyDesc.textContent = '可调整搜索词、执行者或类型筛选，或点击清除所有筛选条件。';
+      const catMeta = ATTENTION_CATEGORIES.find(c => c.id === attentionFilter);
+      emptyTitle.textContent = catMeta ? `当前没有「${catMeta.label}」任务` : '没有符合筛选条件的任务';
+      emptyDesc.textContent = catMeta
+        ? '点击清除筛选条件即可返回全部任务视图。'
+        : '可调整搜索词、执行者、待处理分类或类型筛选，或点击清除所有筛选条件。';
       emptyCtaCreate.classList.add('hidden');
       emptyCtaClear.classList.remove('hidden');
     }
   }
 
   // ===== Right-Side Detail Drawer =====
+  function createEmptyDrawerData(cardModel = null) {
+    return {
+      cardKey: cardModel?.cardKey || null,
+      runId: cardModel?.runId || null,
+      taskId: cardModel && !cardModel.isWorkCard ? (cardModel.taskId || null) : null,
+      run: null,
+      task: null,
+      events: [],
+      handoffs: [],
+      cursor: 0,
+      hasMore: false,
+      loadingMore: false,
+      pagesLoaded: 0,
+      loading: false,
+      error: '',
+      eventsError: '',
+      hasUnloadedLive: false,
+    };
+  }
+
   function findLatestCardModel(cardKey) {
     if (!cardKey) return null;
     const pool = lastViewModel?.scopedCards || lastViewModel?.flatCards;
@@ -1930,173 +2283,715 @@ export async function mount(container, hostApi) {
     return cardNodesByKey.get(cardKey)?._cardModel || null;
   }
 
-  async function loadDrawerDetails(cardModel) {
-    if (!cardModel) return;
-    const seq = ++drawerSeq;
-    drawerDetailData = { ...drawerDetailData, loading: true, error: '' };
-    renderDetailDrawer(cardModel);
-    try {
-      const [runRes, taskRes, eventsRes, handoffsRes] = await Promise.all([
-        cardModel.runId && typeof hostApi.getRunDetail === 'function' ? hostApi.getRunDetail(cardModel.runId).catch(() => null) : null,
-        cardModel.taskId && typeof hostApi.getTaskStatus === 'function' ? hostApi.getTaskStatus(cardModel.taskId).catch(() => null) : null,
-        cardModel.runId && typeof hostApi.replayRunEvents === 'function' ? hostApi.replayRunEvents(cardModel.runId, 0, 120).catch(() => null) : null,
-        cardModel.workId && typeof hostApi.listWorkHandoffs === 'function' ? hostApi.listWorkHandoffs(cardModel.workId).catch(() => []) : [],
-      ]);
-      if (destroyed || seq !== drawerSeq) return;
-      drawerDetailData = {
-        run: runRes,
-        task: taskRes,
-        events: Array.isArray(eventsRes?.events) ? eventsRes.events : [],
-        handoffs: Array.isArray(handoffsRes) ? handoffsRes : [],
-        loading: false,
-        error: '',
-      };
-      renderDetailDrawer(findLatestCardModel(cardModel.cardKey) || cardModel);
-    } catch (err) {
-      if (destroyed || seq !== drawerSeq) return;
-      drawerDetailData = { ...drawerDetailData, loading: false, error: cleanIpcErr(err, '加载详情失败') };
-      renderDetailDrawer(findLatestCardModel(cardModel.cardKey) || cardModel);
+  function updateDrawerJumpBottomButton() {
+    if (!openDetailCardKey || drawerTab !== 'logs') {
+      drawerScrollFoot.classList.add('hidden');
+      return;
+    }
+    const scrollable = drawerBody.scrollHeight - drawerBody.clientHeight > 40;
+    const shouldShow = !drawerFollowBottom && (drawerUnreadCount > 0 || scrollable);
+    drawerScrollFoot.classList.toggle('hidden', !shouldShow);
+    if (shouldShow) {
+      const label = drawerUnreadCount > 0
+        ? `回到底部（+${drawerUnreadCount} 条新动态）`
+        : '回到底部';
+      setTextIfChanged(drawerJumpBottomBtn, label);
     }
   }
 
-  function openDetailDrawer(cardModel) {
+  async function fetchDrawerEventPages({ runId, taskId, isWorkCard, startCursor = 0, maxPages = DRAWER_INITIAL_MAX_PAGES, seq }) {
+    if (!runId || typeof hostApi.replayRunEvents !== 'function') {
+      return { events: [], cursor: startCursor, hasMore: false, pagesLoaded: 0, error: '' };
+    }
+    const collected = [];
+    let cursor = Number(startCursor) || 0;
+    let hasMore = false;
+    let pagesLoaded = 0;
+    const replayOpts = (!isWorkCard && taskId) ? { taskId } : null;
+
+    for (let p = 0; p < maxPages; p += 1) {
+      if (destroyed || seq !== drawerSeq) {
+        return { aborted: true, events: [], cursor, hasMore: false, pagesLoaded, error: '' };
+      }
+      let res;
+      try {
+        res = replayOpts
+          ? await hostApi.replayRunEvents(runId, cursor, DRAWER_EVENT_PAGE_LIMIT, replayOpts)
+          : await hostApi.replayRunEvents(runId, cursor, DRAWER_EVENT_PAGE_LIMIT);
+      } catch (err) {
+        return {
+          events: collected,
+          cursor,
+          hasMore: false,
+          pagesLoaded,
+          error: cleanIpcErr(err, '协作动态加载失败'),
+        };
+      }
+      if (destroyed || seq !== drawerSeq) {
+        return { aborted: true, events: [], cursor, hasMore: false, pagesLoaded, error: '' };
+      }
+      pagesLoaded += 1;
+      const pageEvents = Array.isArray(res?.events) ? res.events : [];
+      if (pageEvents.length > 0) collected.push(...pageEvents);
+      const lastSeq = pageEvents.reduce((acc, ev) => {
+        const s = Number(ev?.seq);
+        return Number.isFinite(s) && s > acc ? s : acc;
+      }, cursor);
+      const resCursor = Number(res?.cursor);
+      const nextCursor = Number.isFinite(resCursor) && resCursor > cursor ? resCursor : lastSeq;
+      const pageHasMore = typeof res?.hasMore === 'boolean'
+        ? res.hasMore
+        : (pageEvents.length >= DRAWER_EVENT_PAGE_LIMIT);
+
+      if (!pageHasMore || pageEvents.length === 0 || nextCursor <= cursor) {
+        cursor = nextCursor;
+        hasMore = false;
+        break;
+      }
+      cursor = nextCursor;
+      hasMore = true;
+    }
+
+    return { events: collected, cursor, hasMore, pagesLoaded, error: '' };
+  }
+
+  async function loadDrawerDetails(cardModel, { reset = true, silent = false } = {}) {
     if (!cardModel) return;
+    const seq = ++drawerSeq;
+    const targetKey = cardModel.cardKey;
+    const targetRunId = cardModel.runId || null;
+    const targetTaskId = cardModel.isWorkCard ? null : (cardModel.taskId || null);
+    const isWorkCard = Boolean(cardModel.isWorkCard);
+
+    if (reset) {
+      drawerDetailData = { ...createEmptyDrawerData(cardModel), loading: true };
+      drawerActionsBar.replaceChildren();
+      drawerActionsBar.classList.add('hidden');
+      renderDetailDrawer(cardModel);
+    } else if (!silent) {
+      drawerDetailData = { ...drawerDetailData, loading: true, error: '', eventsError: '' };
+      renderDetailDrawer(cardModel);
+    }
+
+    const startCursor = reset ? 0 : (drawerDetailData.cardKey === targetKey ? drawerDetailData.cursor : 0);
+    const maxPages = reset ? DRAWER_INITIAL_MAX_PAGES : DRAWER_LOAD_MORE_MAX_PAGES;
+    let loadErr = '';
+
+    try {
+      const [runRes, taskRes, eventsOut, handoffsRes] = await Promise.all([
+        targetRunId && typeof hostApi.getRunDetail === 'function'
+          ? hostApi.getRunDetail(targetRunId).catch(err => { loadErr = cleanIpcErr(err, '加载运行详情失败'); return null; })
+          : null,
+        cardModel.taskId && typeof hostApi.getTaskStatus === 'function'
+          ? hostApi.getTaskStatus(cardModel.taskId).catch(() => null)
+          : null,
+        fetchDrawerEventPages({ runId: targetRunId, taskId: targetTaskId, isWorkCard, startCursor, maxPages, seq }),
+        cardModel.workId && typeof hostApi.listWorkHandoffs === 'function'
+          ? hostApi.listWorkHandoffs(cardModel.workId).catch(() => [])
+          : [],
+      ]);
+
+      if (
+        destroyed
+        || seq !== drawerSeq
+        || eventsOut?.aborted
+        || openDetailCardKey !== targetKey
+        || openDetailRunId !== targetRunId
+      ) {
+        return;
+      }
+
+      const scopeFilter = { runId: targetRunId, taskId: targetTaskId, isWorkCard };
+      const prevEvents = (!reset && drawerDetailData.cardKey === targetKey) ? drawerDetailData.events : [];
+      const mergedEvents = filterAndDedupEvents(prevEvents, eventsOut?.events || [], scopeFilter);
+      const nextCursor = Math.max(startCursor, Number(eventsOut?.cursor) || 0);
+
+      drawerDetailData = {
+        cardKey: targetKey,
+        runId: targetRunId,
+        taskId: targetTaskId,
+        run: runRes || (!reset ? drawerDetailData.run : null),
+        task: taskRes || (!reset ? drawerDetailData.task : null),
+        events: mergedEvents,
+        handoffs: Array.isArray(handoffsRes) ? handoffsRes : (!reset ? drawerDetailData.handoffs : []),
+        cursor: nextCursor,
+        hasMore: Boolean(eventsOut?.hasMore),
+        loadingMore: false,
+        pagesLoaded: (reset ? 0 : drawerDetailData.pagesLoaded) + (eventsOut?.pagesLoaded || 0),
+        loading: false,
+        error: loadErr,
+        eventsError: eventsOut?.error || '',
+        hasUnloadedLive: false,
+      };
+      renderDetailDrawer(findLatestCardModel(targetKey) || cardModel);
+    } catch (err) {
+      if (destroyed || seq !== drawerSeq || openDetailCardKey !== targetKey || openDetailRunId !== targetRunId) return;
+      drawerDetailData = {
+        ...drawerDetailData,
+        loading: false,
+        loadingMore: false,
+        error: cleanIpcErr(err, '加载详情失败'),
+      };
+      renderDetailDrawer(findLatestCardModel(targetKey) || cardModel);
+    }
+  }
+
+  async function loadMoreDrawerEvents() {
+    if (!openDetailCardKey || drawerDetailData.loading || drawerDetailData.loadingMore || !drawerDetailData.hasMore) return;
+    const cardModel = findLatestCardModel(openDetailCardKey);
+    if (!cardModel) return;
+    const seq = drawerSeq;
+    const targetKey = cardModel.cardKey;
+    const targetRunId = cardModel.runId || null;
+    const targetTaskId = cardModel.isWorkCard ? null : (cardModel.taskId || null);
+    const isWorkCard = Boolean(cardModel.isWorkCard);
+
+    drawerDetailData = { ...drawerDetailData, loadingMore: true, eventsError: '' };
+    renderDetailDrawer(cardModel);
+
+    const out = await fetchDrawerEventPages({
+      runId: targetRunId,
+      taskId: targetTaskId,
+      isWorkCard,
+      startCursor: drawerDetailData.cursor,
+      maxPages: DRAWER_LOAD_MORE_MAX_PAGES,
+      seq,
+    });
+    if (destroyed || seq !== drawerSeq || out?.aborted || openDetailCardKey !== targetKey || openDetailRunId !== targetRunId) {
+      return;
+    }
+    const merged = filterAndDedupEvents(drawerDetailData.events, out.events || [], {
+      runId: targetRunId,
+      taskId: targetTaskId,
+      isWorkCard,
+    });
+    drawerDetailData = {
+      ...drawerDetailData,
+      events: merged,
+      cursor: Math.max(drawerDetailData.cursor, Number(out.cursor) || 0),
+      hasMore: Boolean(out.hasMore),
+      loadingMore: false,
+      pagesLoaded: drawerDetailData.pagesLoaded + (out.pagesLoaded || 0),
+      eventsError: out.error || '',
+      hasUnloadedLive: Boolean(out.hasMore && drawerDetailData.hasUnloadedLive),
+    };
+    renderDetailDrawer(findLatestCardModel(targetKey) || cardModel, { preserveScroll: true });
+  }
+
+  function scheduleDrawerSilentRefresh() {
+    if (destroyed || !openDetailCardKey || drawerSilentRefreshTimer) return;
+    drawerSilentRefreshTimer = setTimeout(() => {
+      drawerSilentRefreshTimer = null;
+      if (destroyed || !openDetailCardKey || drawerDetailData.loading) return;
+      const cm = findLatestCardModel(openDetailCardKey);
+      if (cm) void loadDrawerDetails(cm, { reset: false, silent: true });
+    }, 180);
+  }
+
+  function scheduleDrawerLiveRender() {
+    if (destroyed || !openDetailCardKey || drawerLiveRenderTimer) return;
+    drawerLiveRenderTimer = setTimeout(() => {
+      drawerLiveRenderTimer = null;
+      if (destroyed || !openDetailCardKey) return;
+      const cm = findLatestCardModel(openDetailCardKey);
+      if (cm) renderDetailDrawer(cm);
+    }, 60);
+  }
+
+  function handleDrawerLiveEvent(evt) {
+    if (destroyed || !openDetailCardKey || !evt) return;
+    const scopeFilter = {
+      runId: openDetailRunId,
+      taskId: openDetailTaskId,
+      isWorkCard: openDetailIsWorkCard,
+    };
+    if (!eventMatchesDrawerScope(evt, scopeFilter)) return;
+
+    const isLifecycle = [
+      'task.updated',
+      'task.question_requested',
+      'task.question_answered',
+      'task.question_resolved',
+      'task.control_followup_queued',
+      'task.control_followup_delivered',
+      'task.control_followup_failed',
+      'task.control_pause_requested',
+      'task.control_paused',
+      'task.control_resumed',
+      'approval.requested',
+      'approval.resolved',
+      'delivery.updated',
+      'handoff.updated',
+      'workflow.updated',
+      'test.finished',
+    ].includes(evt.type);
+
+    if (!drawerDetailData.loading) {
+      if (drawerDetailData.hasMore) {
+        drawerDetailData = { ...drawerDetailData, hasUnloadedLive: true };
+        if (drawerTab === 'logs') scheduleDrawerLiveRender();
+      } else {
+        const beforeLen = drawerDetailData.events.length;
+        const merged = filterAndDedupEvents(drawerDetailData.events, [evt], scopeFilter);
+        if (merged.length > beforeLen) {
+          const evSeq = Number(evt.seq);
+          const nextCursor = Number.isFinite(evSeq) && evSeq > drawerDetailData.cursor ? evSeq : drawerDetailData.cursor;
+          drawerDetailData = {
+            ...drawerDetailData,
+            events: merged,
+            cursor: nextCursor,
+          };
+          if (drawerTab === 'logs' && !drawerFollowBottom) {
+            drawerUnreadCount += 1;
+          }
+          if (evt.type === 'message.delta') {
+            scheduleDrawerLiveRender();
+          } else {
+            const cm = findLatestCardModel(openDetailCardKey);
+            if (cm) renderDetailDrawer(cm);
+          }
+        }
+      }
+    }
+
+    if (isLifecycle) {
+      scheduleDrawerSilentRefresh();
+    }
+  }
+
+  function openDetailDrawer(cardModel, { fromReview = false } = {}) {
+    if (!cardModel) return;
+    const isSameCard = openDetailCardKey === cardModel.cardKey && openDetailRunId === (cardModel.runId || null);
+
+    // Strictly isolate review-entry return target vs normal detail-entry return target
+    if (fromReview) {
+      reviewReturnCardKey = cardModel.cardKey || cardModel.taskId || null;
+      drawerOpenedFromReview = true;
+      drawerReturnFocusEl = cardNodesByKey.get(reviewReturnCardKey) || listRowNodesByKey.get(reviewReturnCardKey) || null;
+    } else {
+      reviewReturnCardKey = null;
+      drawerOpenedFromReview = false;
+      const activeEl = document.activeElement;
+      if (activeEl && root.contains(activeEl) && !drawerEl.contains(activeEl)) {
+        drawerReturnFocusEl = activeEl;
+      } else {
+        drawerReturnFocusEl = cardNodesByKey.get(cardModel.cardKey) || listRowNodesByKey.get(cardModel.cardKey) || null;
+      }
+    }
+
     openDetailCardKey = cardModel.cardKey;
-    drawerActionMsg = '';
-    drawerActionIsError = false;
-    drawerReworkOpen = false;
-    drawerMergeConfirmPending = false;
+    openDetailRunId = cardModel.runId || null;
+    openDetailTaskId = cardModel.isWorkCard ? null : (cardModel.taskId || null);
+    openDetailWorkId = cardModel.workId || null;
+    openDetailIsWorkCard = Boolean(cardModel.isWorkCard);
+    openDetailRoundNo = Number(cardModel.latestRoundNo || 1);
+    openDetailRetryCount = Number(cardModel.retryCount || 0);
+
+    if (!isSameCard) {
+      clearTimeout(drawerSilentRefreshTimer);
+      drawerSilentRefreshTimer = null;
+      clearTimeout(drawerLiveRenderTimer);
+      drawerLiveRenderTimer = null;
+      drawerActionMsg = '';
+      drawerActionIsError = false;
+      drawerReworkOpen = false;
+      drawerMergeConfirmTarget = null;
+      drawerFollowBottom = true;
+      drawerUnreadCount = 0;
+      drawerExpandedKeys.clear();
+      drawerDetailData = { ...createEmptyDrawerData(cardModel), loading: true };
+      drawerActionsBar.replaceChildren();
+      drawerActionsBar.classList.add('hidden');
+    }
+
     drawerEl.classList.remove('hidden');
     for (const node of cardNodesByKey.values()) {
       node.classList.toggle('is-selected', node.dataset.cardKey === openDetailCardKey);
     }
+    for (const row of listRowNodesByKey.values()) {
+      row.classList.toggle('is-selected', row.dataset.cardKey === openDetailCardKey);
+    }
     renderDetailDrawer(cardModel);
-    void loadDrawerDetails(cardModel);
+    void loadDrawerDetails(cardModel, { reset: !isSameCard, silent: isSameCard });
   }
 
-  function closeDetailDrawer() {
+  function closeDetailDrawer({ restoreFocus = true } = {}) {
     if (!openDetailCardKey) return;
+    const prevCardKey = openDetailCardKey;
+    const wasFromReview = drawerOpenedFromReview;
+    const prevReviewKey = reviewReturnCardKey;
+    const prevFocusEl = drawerReturnFocusEl;
     openDetailCardKey = null;
+    openDetailRunId = null;
+    openDetailTaskId = null;
+    openDetailWorkId = null;
+    openDetailIsWorkCard = false;
+    openDetailRoundNo = 1;
+    openDetailRetryCount = 0;
+    reviewReturnCardKey = null;
+    drawerOpenedFromReview = false;
+    drawerReturnFocusEl = null;
     drawerSeq += 1;
+    clearTimeout(drawerSilentRefreshTimer);
+    drawerSilentRefreshTimer = null;
+    clearTimeout(drawerLiveRenderTimer);
+    drawerLiveRenderTimer = null;
+    drawerDetailData = createEmptyDrawerData(null);
+    drawerActionMsg = '';
+    drawerActionIsError = false;
+    drawerReworkOpen = false;
+    drawerMergeConfirmTarget = null;
+    drawerUnreadCount = 0;
+    drawerExpandedKeys.clear();
+    lastRenderedDrawerCardKey = null;
+    lastRenderedDrawerTab = null;
+
+    drawerActionsBar.replaceChildren();
+    drawerActionsBar.classList.add('hidden');
+    drawerBody.replaceChildren();
+    drawerScrollFoot.classList.add('hidden');
     drawerEl.classList.add('hidden');
     for (const node of cardNodesByKey.values()) node.classList.remove('is-selected');
+    for (const row of listRowNodesByKey.values()) row.classList.remove('is-selected');
+
+    if (restoreFocus && !destroyed) {
+      if (wasFromReview && prevReviewKey) {
+        const reviewNode = cardNodesByKey.get(prevReviewKey) || listRowNodesByKey.get(prevReviewKey);
+        if (reviewNode && reviewNode.isConnected) {
+          try { reviewNode.scrollIntoView({ block: 'nearest' }); } catch {}
+          try { reviewNode.focus({ preventScroll: true }); } catch {}
+          return;
+        }
+        const fallbackBtn = columnNodes.get('attention')?.reviewBtn;
+        if (fallbackBtn && !fallbackBtn.classList.contains('hidden')) {
+          try { fallbackBtn.focus({ preventScroll: true }); } catch {}
+        }
+        return;
+      }
+
+      let target = null;
+      if (prevFocusEl && prevFocusEl.isConnected && root.contains(prevFocusEl) && typeof prevFocusEl.focus === 'function') {
+        target = prevFocusEl;
+      } else if (prevCardKey) {
+        const cardNode = cardNodesByKey.get(prevCardKey) || listRowNodesByKey.get(prevCardKey);
+        target = cardNode?.querySelector('[data-action="open-detail"]') || cardNode || null;
+      }
+      if (target && typeof target.focus === 'function') {
+        if (target.tabIndex < 0 && !/^(BUTTON|A|INPUT|SELECT|TEXTAREA)$/.test(target.tagName)) {
+          const fallbackBtn = target.querySelector?.('[data-action="open-detail"], button');
+          if (fallbackBtn) target = fallbackBtn;
+        }
+        const scrollAnchor = target.closest?.('.tb-card, .tb-list-row') || target;
+        if (scrollAnchor && scrollAnchor.isConnected) {
+          try { scrollAnchor.scrollIntoView({ block: 'nearest' }); } catch {}
+        }
+        try { target.focus({ preventScroll: true }); } catch {}
+      }
+    }
   }
 
-  async function performDrawerAction(cardModel, fn, okMsg) {
-    if (drawerActionBusy) return;
+  async function performDrawerAction(cardModel, fn, okMsg, { clearDraft = null } = {}) {
+    if (drawerActionBusy || !cardModel) return;
+    const actionCardKey = cardModel.cardKey;
+    const actionRunId = cardModel.runId || null;
+    if (openDetailCardKey !== actionCardKey || openDetailRunId !== actionRunId) return;
+
     drawerActionBusy = true;
     drawerActionMsg = '';
     drawerActionIsError = false;
     renderDetailDrawer(cardModel);
     try {
       await fn();
+      if (destroyed || openDetailCardKey !== actionCardKey || openDetailRunId !== actionRunId) return;
       drawerActionMsg = okMsg || '操作成功';
       drawerActionIsError = false;
       drawerReworkOpen = false;
-      drawerReworkText = '';
-      drawerGuidanceText = '';
-      drawerMergeConfirmPending = false;
+      drawerMergeConfirmTarget = null;
+      if (clearDraft === 'rework') drawerReworkDrafts.delete(actionCardKey);
+      if (clearDraft === 'guidance') drawerGuidanceDrafts.delete(actionCardKey);
       await refreshSnapshot();
-      const updated = findLatestCardModel(cardModel.cardKey) || cardModel;
-      await loadDrawerDetails(updated);
+      if (destroyed || openDetailCardKey !== actionCardKey || openDetailRunId !== actionRunId) return;
+      const updated = findLatestCardModel(actionCardKey) || cardModel;
+      await loadDrawerDetails(updated, { reset: false, silent: true });
     } catch (err) {
+      if (destroyed || openDetailCardKey !== actionCardKey || openDetailRunId !== actionRunId) return;
       drawerActionMsg = cleanIpcErr(err);
       drawerActionIsError = true;
     } finally {
       drawerActionBusy = false;
-      if (!destroyed && openDetailCardKey) {
-        renderDetailDrawer(findLatestCardModel(cardModel.cardKey) || cardModel);
+      if (!destroyed && openDetailCardKey === actionCardKey && openDetailRunId === actionRunId) {
+        renderDetailDrawer(findLatestCardModel(actionCardKey) || cardModel);
       }
     }
   }
 
-  function buildDrawerActionsBar(cardModel) {
+  function makeMergeConfirmKey(cardModel, approvalCheck) {
+    const ap = approvalCheck?.approval;
+    if (!cardModel || !ap || !approvalCheck?.isMergeLike) return null;
+    return {
+      cardKey: cardModel.cardKey || null,
+      runId: cardModel.runId || null,
+      cardTaskId: cardModel.isWorkCard ? null : (cardModel.taskId || null),
+      approvalTaskId: (typeof ap.taskId === 'string' && ap.taskId.trim()) ? ap.taskId.trim() : null,
+      approvalId: ap.id || null,
+      actionDigest: approvalCheck.actionDigest || ap.actionDigest || null,
+      targetBranch: approvalCheck.targetBranch || '',
+    };
+  }
+
+  function isMergeConfirmTargetValid(cardModel, approvalCheck) {
+    if (!drawerMergeConfirmTarget || !approvalCheck?.canApprove || !approvalCheck?.isMergeLike || !approvalCheck.approval) return false;
+    const cur = makeMergeConfirmKey(cardModel, approvalCheck);
+    return Boolean(
+      cur
+      && cur.cardKey === drawerMergeConfirmTarget.cardKey
+      && cur.runId === drawerMergeConfirmTarget.runId
+      && cur.cardTaskId === drawerMergeConfirmTarget.cardTaskId
+      && cur.approvalTaskId === drawerMergeConfirmTarget.approvalTaskId
+      && cur.approvalId === drawerMergeConfirmTarget.approvalId
+      && cur.actionDigest === drawerMergeConfirmTarget.actionDigest
+      && cur.targetBranch === drawerMergeConfirmTarget.targetBranch
+    );
+  }
+
+  function buildDrawerActionsBar(cardModel, brief) {
     const run = drawerDetailData.run;
     const task = drawerDetailData.task;
-    const ap = cardModel.pendingApproval
-      || run?.approvals?.find(a => a.decision === 'pending' && (!cardModel.taskId || !a.taskId || a.taskId === cardModel.taskId))
-      || (cardModel.isWorkCard ? run?.approvals?.find(a => a.decision === 'pending') : null)
-      || null;
-    const delivery = run?.delivery || cardModel.latestDelivery || null;
+    const cardKey = cardModel.cardKey;
+
+    // Never expose mutation buttons before target details are verified loaded
+    if (drawerDetailData.loading && !run && !task) {
+      drawerMergeConfirmTarget = null;
+      drawerActionsBar.classList.add('hidden');
+      drawerActionsBar.replaceChildren();
+      return;
+    }
+
+    // Historical runs are strictly read-only
+    if (brief.isHistorical) {
+      drawerMergeConfirmTarget = null;
+      const roBanner = document.createElement('div');
+      roBanner.className = 'tb-drawer-readonly-bar';
+      roBanner.dataset.readonly = 'historical';
+      roBanner.textContent = `历史轮次只读：${brief.historicalReason || '不支持在此修改历史记录'}`;
+      drawerActionsBar.classList.remove('hidden');
+      drawerActionsBar.replaceChildren(roBanner);
+      return;
+    }
+
+    const approvalCheck = brief.approvalCheck || resolveSameRunPendingApproval(cardModel, run, { snapshot: lastSnapshot });
+    const deliveryCheck = brief.deliveryCheck || resolveSameRunPendingDelivery(cardModel, run, { snapshot: lastSnapshot });
     const isDuo = cardModel.workflowMode === 'duo' || cardModel.workflowMode === 'agy_codex_accept';
     const wf = run?.workflowSession || null;
 
+    if (!isMergeConfirmTargetValid(cardModel, approvalCheck)) {
+      drawerMergeConfirmTarget = null;
+    }
+
     const nodes = [];
-    if (ap && ap.actionDigest && typeof hostApi.resolveApproval === 'function') {
+    const blockedApprovalStatuses = new Set([
+      'hard_redline',
+      'ambiguous',
+      'expired',
+      'missing_digest',
+      'missing_target',
+      'missing_evidence',
+      'failed_test',
+      'mismatch',
+      'run_mismatch',
+    ]);
+
+    if (approvalCheck.canApprove && approvalCheck.approval && typeof hostApi.resolveApproval === 'function') {
+      const ap = approvalCheck.approval;
+      const isMergeLike = approvalCheck.isMergeLike === true;
+      const apBranch = approvalCheck.sourceBranch || '';
+      const apTargetBranch = approvalCheck.targetBranch || '';
+      const apDigest = approvalCheck.actionDigest;
+      const opSummary = approvalCheck.operationSummary || '';
       const apCard = document.createElement('div');
       apCard.className = 'tb-drawer-action-card is-warn';
+      apCard.dataset.approvalId = ap.id || '';
+      apCard.dataset.mergeLike = isMergeLike ? 'true' : 'false';
       const title = document.createElement('div');
       title.className = 'tb-da-title';
-      title.textContent = ap.kind === 'git_merge'
-        ? `待审批合并：${ap.branch ? `${ap.branch} → ` : ''}${ap.targetBranch || 'main'}`
-        : `待人工审批：${ap.title || '敏感操作'}`;
+      title.textContent = isMergeLike
+        ? `待审批合并：${apBranch ? `${apBranch} → ` : ''}${apTargetBranch}`
+        : `待人工审批：${redactPublicText(ap.title || '敏感操作')}`;
       apCard.append(title);
-      if (ap.description) {
+      if (opSummary) {
         const desc = document.createElement('div');
         desc.className = 'tb-da-desc';
-        desc.textContent = ap.description;
+        desc.dataset.approvalSummary = 'true';
+        desc.textContent = opSummary;
         apCard.append(desc);
       }
       const btnRow = document.createElement('div');
       btnRow.className = 'tb-da-btns';
-      if (ap.kind === 'git_merge' && drawerMergeConfirmPending) {
-        const confirmBtn = makeButton({ cls: 'tb-primary-btn tb-sm-btn', text: `确认合并到 ${ap.targetBranch || 'main'}`, icon: 'check' });
+      const mergeConfirmActive = isMergeLike && isMergeConfirmTargetValid(cardModel, approvalCheck);
+      if (mergeConfirmActive) {
+        const bound = { ...drawerMergeConfirmTarget };
+        const confirmBtn = makeButton({ cls: 'tb-primary-btn tb-sm-btn', text: `确认合并到 ${apTargetBranch}`, icon: 'check', action: 'drawer-confirm-merge' });
         confirmBtn.disabled = drawerActionBusy;
-        confirmBtn.onclick = () => performDrawerAction(cardModel, () => hostApi.resolveApproval({ approvalId: ap.id, decision: 'approved', actionDigest: ap.actionDigest }), '已批准合并分支');
+        confirmBtn.onclick = () => {
+          const latestCard = findLatestCardModel(cardKey) || cardModel;
+          const liveRun = drawerDetailData.run;
+          const liveCheck = resolveSameRunPendingApproval(latestCard, liveRun, { snapshot: lastSnapshot });
+          const liveTaskId = (typeof liveCheck.approval?.taskId === 'string' && liveCheck.approval.taskId.trim()) ? liveCheck.approval.taskId.trim() : null;
+          if (
+            !isMergeConfirmTargetValid(latestCard, liveCheck)
+            || bound.approvalId !== liveCheck.approval?.id
+            || bound.actionDigest !== liveCheck.actionDigest
+            || bound.approvalTaskId !== liveTaskId
+            || bound.targetBranch !== liveCheck.targetBranch
+          ) {
+            drawerMergeConfirmTarget = null;
+            drawerActionMsg = '审批目标或摘要已变更，原确认已失效，请重新核对';
+            drawerActionIsError = true;
+            renderDetailDrawer(latestCard);
+            return;
+          }
+          void performDrawerAction(
+            cardModel,
+            () => hostApi.resolveApproval({ approvalId: bound.approvalId, decision: 'approved', actionDigest: bound.actionDigest }),
+            '已批准合并分支'
+          );
+        };
         const cancelConfirm = makeButton({ cls: 'tb-ghost-btn tb-sm-btn', text: '取消确认' });
         cancelConfirm.disabled = drawerActionBusy;
-        cancelConfirm.onclick = () => { drawerMergeConfirmPending = false; renderDetailDrawer(cardModel); };
+        cancelConfirm.onclick = () => { drawerMergeConfirmTarget = null; renderDetailDrawer(cardModel); };
         btnRow.append(confirmBtn, cancelConfirm);
       } else {
-        const approveBtn = makeButton({ cls: 'tb-primary-btn tb-sm-btn', text: ap.kind === 'git_merge' ? '批准合并' : '批准' });
+        const approveBtn = makeButton({ cls: 'tb-primary-btn tb-sm-btn', text: isMergeLike ? '批准合并' : '批准', action: 'drawer-approve' });
         approveBtn.disabled = drawerActionBusy;
         approveBtn.onclick = () => {
-          if (ap.kind === 'git_merge') {
-            drawerMergeConfirmPending = true;
+          if (isMergeLike) {
+            drawerMergeConfirmTarget = makeMergeConfirmKey(cardModel, approvalCheck);
             renderDetailDrawer(cardModel);
             return;
           }
-          void performDrawerAction(cardModel, () => hostApi.resolveApproval({ approvalId: ap.id, decision: 'approved', actionDigest: ap.actionDigest }), '已批准操作');
+          if (!opSummary) {
+            drawerActionMsg = '缺少可核验的实际操作摘要，禁止盲批';
+            drawerActionIsError = true;
+            renderDetailDrawer(cardModel);
+            return;
+          }
+          void performDrawerAction(cardModel, () => hostApi.resolveApproval({ approvalId: ap.id, decision: 'approved', actionDigest: apDigest }), '已批准操作');
         };
-        const rejectBtn = makeButton({ cls: 'tb-danger-btn tb-sm-btn', text: '拒绝' });
+        const rejectBtn = makeButton({ cls: 'tb-danger-btn tb-sm-btn', text: '拒绝', action: 'drawer-reject' });
         rejectBtn.disabled = drawerActionBusy;
-        rejectBtn.onclick = () => performDrawerAction(cardModel, () => hostApi.resolveApproval({ approvalId: ap.id, decision: 'rejected', actionDigest: ap.actionDigest }), '已拒绝该审批');
+        rejectBtn.onclick = () => performDrawerAction(cardModel, () => hostApi.resolveApproval({ approvalId: ap.id, decision: 'rejected', actionDigest: apDigest }), '已拒绝该审批');
         btnRow.append(approveBtn, rejectBtn);
       }
       apCard.append(btnRow);
       nodes.push(apCard);
+    } else if (blockedApprovalStatuses.has(approvalCheck.status)) {
+      const ap = approvalCheck.approval;
+      const isMergeLike = approvalCheck.isMergeLike === true;
+      const apCard = document.createElement('div');
+      apCard.className = 'tb-drawer-action-card is-blocked';
+      apCard.dataset.approvalBlocked = approvalCheck.status;
+      const title = document.createElement('div');
+      title.className = 'tb-da-title';
+      title.textContent = approvalCheck.status === 'hard_redline'
+        ? `硬红线保护：${redactPublicText(ap?.title || '敏感操作')}（需原会话核对）`
+        : (approvalCheck.status === 'ambiguous'
+          ? `存在 ${approvalCheck.candidates?.length || 2} 条并发待审批项（不可直接放行）`
+          : (approvalCheck.status === 'expired'
+            ? '审批已过期（不可直接批准）'
+            : (isMergeLike
+              ? `合并审批受限${approvalCheck.targetBranch ? `：${approvalCheck.sourceBranch ? `${approvalCheck.sourceBranch} → ` : ''}${approvalCheck.targetBranch}` : '（目标分支未明确）'}`
+              : `待审批项受限：${redactPublicText(ap?.title || '敏感操作')}`)));
+      apCard.append(title);
+      if (approvalCheck.operationSummary) {
+        const desc = document.createElement('div');
+        desc.className = 'tb-da-desc';
+        desc.dataset.approvalSummary = 'true';
+        desc.textContent = approvalCheck.operationSummary;
+        apCard.append(desc);
+      }
+      const evWarn = document.createElement('div');
+      evWarn.className = 'tb-da-evidence-warn';
+      evWarn.textContent = approvalCheck.reason || '当前审批条件未满足，禁止直接批准';
+      apCard.append(evWarn);
+      const btnRow = document.createElement('div');
+      btnRow.className = 'tb-da-btns';
+      if (approvalCheck.status === 'hard_redline' || approvalCheck.status === 'mismatch' || approvalCheck.status === 'ambiguous') {
+        const navBtn = makeButton({ cls: 'tb-ghost-btn tb-sm-btn', text: '定位原会话核对 →', action: 'drawer-goto-session' });
+        navBtn.onclick = () => triggerCardPrimaryNavigation(cardModel);
+        btnRow.append(navBtn);
+      }
+      if (
+        ap
+        && approvalCheck.actionDigest
+        && ['missing_evidence', 'failed_test', 'missing_target'].includes(approvalCheck.status)
+        && typeof hostApi.resolveApproval === 'function'
+      ) {
+        const rejectBtn = makeButton({ cls: 'tb-danger-btn tb-sm-btn', text: '拒绝', action: 'drawer-reject' });
+        rejectBtn.disabled = drawerActionBusy;
+        rejectBtn.onclick = () => performDrawerAction(cardModel, () => hostApi.resolveApproval({ approvalId: ap.id, decision: 'rejected', actionDigest: approvalCheck.actionDigest }), '已拒绝该审批');
+        btnRow.append(rejectBtn);
+      }
+      if (btnRow.childNodes.length) apCard.append(btnRow);
+      nodes.push(apCard);
     }
 
-    if (delivery && delivery.acceptanceStatus === 'pending' && typeof hostApi.acceptDelivery === 'function') {
+    if (deliveryCheck.delivery && deliveryCheck.delivery.acceptanceStatus === 'pending') {
+      const delivery = deliveryCheck.delivery;
       const delCard = document.createElement('div');
-      delCard.className = 'tb-drawer-action-card is-warn';
+      delCard.className = `tb-drawer-action-card ${deliveryCheck.canAccept ? 'is-warn' : 'is-blocked'}`;
+      if (!deliveryCheck.canAccept) delCard.dataset.acceptanceBlocked = deliveryCheck.status;
       const title = document.createElement('div');
       title.className = 'tb-da-title';
       title.textContent = `第 ${delivery.roundNo || cardModel.latestRoundNo} 轮交付待验收`;
+      delCard.append(title);
+
+      if (!deliveryCheck.canAccept) {
+        const evWarn = document.createElement('div');
+        evWarn.className = 'tb-da-evidence-warn';
+        evWarn.textContent = deliveryCheck.reason || '缺少同轮可核验的证据，禁止直接验收通过';
+        delCard.append(evWarn);
+      } else if (brief.missingEvidenceNotes.length > 0) {
+        const evWarn = document.createElement('div');
+        evWarn.className = 'tb-da-evidence-warn';
+        evWarn.textContent = `证据提示：${brief.missingEvidenceNotes.slice(0, 2).join('；')}`;
+        delCard.append(evWarn);
+      }
+
       const btnRow = document.createElement('div');
       btnRow.className = 'tb-da-btns';
-      const accBtn = makeButton({ cls: 'tb-primary-btn tb-sm-btn', text: '验收通过' });
-      accBtn.disabled = drawerActionBusy;
-      accBtn.onclick = () => performDrawerAction(cardModel, () => hostApi.acceptDelivery({ deliveryId: delivery.id }), '已确认验收通过');
-      const reworkToggle = makeButton({ cls: 'tb-ghost-btn tb-sm-btn', text: drawerReworkOpen ? '收起反馈' : '退回修改' });
-      reworkToggle.disabled = drawerActionBusy;
-      reworkToggle.onclick = () => { drawerReworkOpen = !drawerReworkOpen; renderDetailDrawer(cardModel); };
-      btnRow.append(accBtn, reworkToggle);
-      delCard.append(title, btnRow);
+      if (deliveryCheck.canAccept && typeof hostApi.acceptDelivery === 'function') {
+        const accBtn = makeButton({ cls: 'tb-primary-btn tb-sm-btn', text: '验收通过', action: 'drawer-accept-delivery' });
+        accBtn.disabled = drawerActionBusy;
+        accBtn.onclick = () => performDrawerAction(cardModel, () => hostApi.acceptDelivery({ deliveryId: delivery.id }), '已确认验收通过');
+        btnRow.append(accBtn);
+      }
+      if (typeof hostApi.requestDeliveryChanges === 'function') {
+        const reworkToggle = makeButton({ cls: 'tb-ghost-btn tb-sm-btn', text: drawerReworkOpen ? '收起反馈' : '退回修改' });
+        reworkToggle.disabled = drawerActionBusy;
+        reworkToggle.onclick = () => { drawerReworkOpen = !drawerReworkOpen; renderDetailDrawer(cardModel); };
+        btnRow.append(reworkToggle);
+      }
+      if (btnRow.childNodes.length) delCard.append(btnRow);
 
-      if (drawerReworkOpen) {
+      if (drawerReworkOpen && typeof hostApi.requestDeliveryChanges === 'function') {
         const ta = document.createElement('textarea');
         ta.className = 'tb-da-textarea';
+        ta.dataset.drawerField = 'rework';
         ta.rows = 2;
-        ta.placeholder = '输入具体缺陷或修改要求，将自动触发下一轮修复…';
-        ta.value = drawerReworkText;
-        ta.oninput = () => { drawerReworkText = ta.value; };
+        ta.placeholder = '输入具体缺陷或修改要求，将触发下一轮修复…';
+        ta.value = drawerReworkDrafts.get(cardKey) || '';
+        ta.oninput = () => { drawerReworkDrafts.set(cardKey, ta.value); };
         const submitRework = makeButton({ cls: 'tb-warn-btn tb-sm-btn', text: '提交修改要求并返工' });
         submitRework.disabled = drawerActionBusy;
         submitRework.onclick = () => {
-          const fb = drawerReworkText.trim();
+          const fb = (drawerReworkDrafts.get(cardKey) || '').trim();
           if (!fb) { drawerActionMsg = '请先填写修改说明'; drawerActionIsError = true; renderDetailDrawer(cardModel); return; }
-          void performDrawerAction(cardModel, () => hostApi.requestDeliveryChanges({ deliveryId: delivery.id, feedback: fb, autoDispatch: true }), '已提交返工并触发新一轮修改');
+          void performDrawerAction(
+            cardModel,
+            () => hostApi.requestDeliveryChanges({ deliveryId: delivery.id, feedback: fb, autoDispatch: true }),
+            '已提交返工并触发新一轮修改',
+            { clearDraft: 'rework' }
+          );
         };
         delCard.append(ta, submitRework);
       }
@@ -2161,15 +3056,21 @@ export async function mount(container, hostApi) {
       const gIn = document.createElement('input');
       gIn.type = 'text';
       gIn.className = 'tb-da-input';
+      gIn.dataset.drawerField = 'guidance';
       gIn.placeholder = '给协作流程补充人工指导意见…';
-      gIn.value = drawerGuidanceText;
-      gIn.oninput = () => { drawerGuidanceText = gIn.value; };
+      gIn.value = drawerGuidanceDrafts.get(cardKey) || '';
+      gIn.oninput = () => { drawerGuidanceDrafts.set(cardKey, gIn.value); };
       const gSend = makeButton({ cls: 'tb-ghost-btn tb-sm-btn', text: '发送引导' });
       gSend.disabled = drawerActionBusy;
       gSend.onclick = () => {
-        const txt = drawerGuidanceText.trim();
+        const txt = (drawerGuidanceDrafts.get(cardKey) || '').trim();
         if (!txt) return;
-        void performDrawerAction(cardModel, () => hostApi.addWorkflowGuidance({ workId: cardModel.workId, content: txt }), '已投递引导意见');
+        void performDrawerAction(
+          cardModel,
+          () => hostApi.addWorkflowGuidance({ workId: cardModel.workId, content: txt }),
+          '已投递引导意见',
+          { clearDraft: 'guidance' }
+        );
       };
       gRow.append(gIn, gSend);
       nodes.push(gRow);
@@ -2186,29 +3087,162 @@ export async function mount(container, hostApi) {
     drawerActionsBar.replaceChildren(...nodes);
   }
 
-  function formatEventSummary(evt) {
-    const payload = evt?.payload || {};
-    switch (evt?.type) {
-      case 'task.created': return '创建任务';
-      case 'task.updated': return `状态更新为 ${payload.state || payload.acceptanceState || ''}${payload.waitingReason ? `（${payload.waitingReason}）` : ''}`;
-      case 'tool.started': return `调用工具：${payload.toolName || '未知工具'}`;
-      case 'tool.finished': return `工具完成：${payload.toolName || ''}`;
-      case 'approval.requested': return `请求审批：${payload.title || ''}`;
-      case 'approval.resolved': return `审批结果：${payload.decision || ''}（${payload.title || ''}）`;
-      case 'artifact.created': return `产出产物：${payload.kind || ''}`;
-      case 'usage.updated': return `用量更新：${payload.totalTokens ? `${payload.totalTokens} tokens` : ''}`;
-      case 'delivery.updated': return `交付状态：${payload.status || ''}`;
-      case 'workflow.updated': return `协作阶段：${payload.workflowSession?.nextStep || payload.workflowSession?.phase || ''}`;
-      default: return evt?.type || '事件';
+  function renderTimelineEntry(item, cardModel) {
+    if (item.kind === 'attempt_divider') {
+      const div = document.createElement('div');
+      div.className = 'tb-tl-divider';
+      const pill = document.createElement('span');
+      pill.className = 'tb-tl-divider-label';
+      pill.textContent = item.title;
+      div.append(pill);
+      if (item.detail) {
+        const sub = document.createElement('span');
+        sub.className = 'tb-tl-divider-detail';
+        sub.textContent = item.detail;
+        div.append(sub);
+      }
+      return div;
     }
+
+    const row = document.createElement('div');
+    row.className = `tb-timeline-row is-kind-${item.kind} tone-${item.tone || 'neutral'}`;
+    row.dataset.timelineKind = item.kind;
+    if (item.receiptStatus) row.dataset.receiptStatus = item.receiptStatus;
+
+    const top = document.createElement('div');
+    top.className = 'tb-tl-top';
+    const badge = document.createElement('span');
+    badge.className = `tb-tl-badge tone-${item.tone || 'neutral'}`;
+    badge.textContent = item.badge || '动态';
+
+    const title = document.createElement('span');
+    title.className = 'tb-timeline-msg tb-tl-title';
+    title.textContent = item.title || '';
+
+    const ts = document.createElement('span');
+    ts.className = 'tb-timeline-ts';
+    ts.textContent = formatEventClock(item.timestamp) || formatRelativeTime(item.timestamp);
+
+    top.append(badge, title, ts);
+    row.append(top);
+
+    if (item.kind === 'tool_group') {
+      const expanded = drawerExpandedKeys.has(item.key);
+      const toggleBtn = document.createElement('button');
+      toggleBtn.type = 'button';
+      toggleBtn.className = 'tb-tl-disclosure';
+      toggleBtn.dataset.toggleKey = item.key;
+      toggleBtn.setAttribute('aria-expanded', String(expanded));
+      toggleBtn.textContent = expanded
+        ? `收起工具明细（${item.detail || item.tools.length}）`
+        : `展开工具明细：${item.detail || `${item.tools.length} 项`}`;
+      toggleBtn.onclick = () => {
+        if (drawerExpandedKeys.has(item.key)) drawerExpandedKeys.delete(item.key);
+        else drawerExpandedKeys.add(item.key);
+        renderDetailDrawer(findLatestCardModel(cardModel.cardKey) || cardModel);
+      };
+      row.append(toggleBtn);
+
+      if (expanded) {
+        const list = document.createElement('div');
+        list.className = 'tb-tl-tool-list';
+        for (const t of item.tools) {
+          const tRow = document.createElement('div');
+          tRow.className = `tb-tl-tool-item is-${t.status || 'done'}`;
+          const tName = document.createElement('span');
+          tName.className = 'tb-tl-tool-name';
+          tName.textContent = t.name;
+          const tState = document.createElement('span');
+          tState.className = 'tb-tl-tool-status';
+          tState.textContent = t.status === 'running' ? '执行中' : (t.status === 'failed' ? '异常' : '完成');
+          tRow.append(tName, tState);
+          if (t.summary || t.error) {
+            const tSub = document.createElement('div');
+            tSub.className = 'tb-tl-tool-sub';
+            tSub.textContent = t.error || t.summary;
+            tRow.append(tSub);
+          }
+          list.append(tRow);
+        }
+        row.append(list);
+      }
+      return row;
+    }
+
+    if (item.kind === 'reply_summary') {
+      const expanded = drawerExpandedKeys.has(item.key);
+      if (item.detail && !expanded) {
+        const preview = document.createElement('div');
+        preview.className = 'tb-tl-detail';
+        preview.textContent = item.detail;
+        row.append(preview);
+      }
+      const toggleBtn = document.createElement('button');
+      toggleBtn.type = 'button';
+      toggleBtn.className = 'tb-tl-disclosure';
+      toggleBtn.dataset.toggleKey = item.key;
+      toggleBtn.setAttribute('aria-expanded', String(expanded));
+      toggleBtn.textContent = expanded ? '收起完整输出' : '展开脱敏输出';
+      toggleBtn.onclick = () => {
+        if (drawerExpandedKeys.has(item.key)) drawerExpandedKeys.delete(item.key);
+        else drawerExpandedKeys.add(item.key);
+        renderDetailDrawer(findLatestCardModel(cardModel.cardKey) || cardModel);
+      };
+      row.append(toggleBtn);
+      if (expanded) {
+        const pre = document.createElement('pre');
+        pre.className = 'tb-drawer-pre tb-tl-pre';
+        pre.textContent = item.fullText + (item.truncatedText ? '\n…（超长内容已截断）' : '');
+        row.append(pre);
+      }
+      return row;
+    }
+
+    if (item.detail) {
+      const detailEl = document.createElement('div');
+      detailEl.className = 'tb-tl-detail';
+      detailEl.textContent = item.detail;
+      row.append(detailEl);
+    }
+
+    return row;
   }
 
-  function renderDetailDrawer(cardModel) {
+  function renderDetailDrawer(cardModel, { preserveScroll = false } = {}) {
     if (!openDetailCardKey || !cardModel) return;
+
+    // Capture focus & scroll before DOM update so same-target refreshes stay rock-steady
+    const prevScrollTop = drawerBody.scrollTop;
+    const isSameRenderedView = lastRenderedDrawerCardKey === cardModel.cardKey && lastRenderedDrawerTab === drawerTab;
+    let activeFieldInfo = null;
+    const activeEl = document.activeElement;
+    if (activeEl && drawerActionsBar.contains(activeEl) && activeEl.dataset?.drawerField) {
+      activeFieldInfo = {
+        field: activeEl.dataset.drawerField,
+        start: typeof activeEl.selectionStart === 'number' ? activeEl.selectionStart : null,
+        end: typeof activeEl.selectionEnd === 'number' ? activeEl.selectionEnd : null,
+      };
+    }
+
+    const run = drawerDetailData.run;
+    const task = drawerDetailData.task;
+    const handoffs = drawerDetailData.handoffs || cardModel.handoffs || [];
+    const brief = buildDrawerBriefSummary({
+      cardModel,
+      run,
+      task,
+      handoffs,
+      snapshot: lastSnapshot,
+    });
+
+    drawerEl.dataset.cardKey = cardModel.cardKey || '';
+    drawerEl.dataset.runId = cardModel.runId || '';
+    drawerEl.dataset.historical = brief.isHistorical ? 'true' : 'false';
 
     drawerBadge.className = `tb-badge ${cardModel.badgeTone || 'neutral'}`;
     drawerBadge.textContent = cardModel.badgeText || (BOARD_COLUMNS.find(c => c.id === cardModel.column)?.label || '任务');
-    drawerTitle.textContent = cardModel.objectiveText;
+    drawerHistPill.classList.toggle('hidden', !brief.isHistorical);
+    drawerTitle.textContent = redactPublicText(cardModel.objectiveText || '');
 
     const metaParts = [];
     if (cardModel.projectName) metaParts.push(cardModel.projectName);
@@ -2216,36 +3250,97 @@ export async function mount(container, hostApi) {
     if (cardModel.branch) metaParts.push(`分支 ${cardModel.branch}`);
     const timeInfo = computeCardTimeBadge(cardModel, Date.now());
     if (timeInfo.text) metaParts.push(timeInfo.text);
-    drawerMeta.textContent = metaParts.join(' · ');
+    drawerMeta.textContent = redactPublicText(metaParts.join(' · '));
 
     drawerJumpBtn.onclick = () => triggerCardPrimaryNavigation(cardModel);
-    buildDrawerActionsBar(cardModel);
+    buildDrawerActionsBar(cardModel, brief);
 
     for (const tabBtn of [tabOverviewBtn, tabLogsBtn, tabEvidenceBtn]) {
       const isAct = tabBtn.dataset.tab === drawerTab;
       tabBtn.classList.toggle('active', isAct);
       tabBtn.setAttribute('aria-selected', String(isAct));
+      tabBtn.tabIndex = isAct ? 0 : -1;
     }
 
     const contentNodes = [];
-    if (drawerDetailData.loading && !drawerDetailData.run && !drawerDetailData.task) {
+    if (drawerDetailData.loading && !run && !task) {
       const ld = document.createElement('div');
-      ld.className = 'tb-drawer-empty';
-      ld.textContent = '正在加载详细数据…';
+      ld.className = 'tb-drawer-empty tb-drawer-loading';
+      ld.textContent = '正在加载详细数据与协作动态…';
       contentNodes.push(ld);
     } else if (drawerDetailData.error) {
-      const er = document.createElement('div');
-      er.className = 'tb-drawer-action-msg is-error';
-      er.textContent = drawerDetailData.error;
-      contentNodes.push(er);
+      const erBox = document.createElement('div');
+      erBox.className = 'tb-drawer-error-box';
+      const erTxt = document.createElement('div');
+      erTxt.className = 'tb-drawer-action-msg is-error';
+      erTxt.textContent = drawerDetailData.error;
+      const retryBtn = makeButton({ cls: 'tb-ghost-btn tb-sm-btn', text: '重试加载', icon: 'refresh', action: 'retry-drawer-load' });
+      retryBtn.onclick = () => void loadDrawerDetails(cardModel, { reset: true });
+      erBox.append(erTxt, retryBtn);
+      contentNodes.push(erBox);
     }
 
-    const run = drawerDetailData.run;
-    const task = drawerDetailData.task;
-
     if (drawerTab === 'overview') {
+      // 3-question structured brief: 谁在等什么 / 执行到哪一轮 / 凭什么交付
+      const briefCard = document.createElement('section');
+      briefCard.className = 'tb-drawer-brief';
+      briefCard.setAttribute('aria-label', '任务协作速览');
+
+      const addBriefRow = (label, primary, secondary, tone = 'neutral') => {
+        const row = document.createElement('div');
+        row.className = 'tb-brief-row';
+        const lbl = document.createElement('span');
+        lbl.className = 'tb-brief-lbl';
+        lbl.textContent = label;
+        const val = document.createElement('div');
+        val.className = 'tb-brief-val';
+        const head = document.createElement('div');
+        head.className = `tb-brief-primary tone-${tone}`;
+        head.textContent = primary;
+        val.append(head);
+        if (secondary) {
+          const sub = document.createElement('div');
+          sub.className = 'tb-brief-sub';
+          sub.textContent = secondary;
+          val.append(sub);
+        }
+        row.append(lbl, val);
+        briefCard.append(row);
+      };
+
+      addBriefRow('谁在等什么', brief.waitingWho, brief.waitingDetail, brief.waitingTone);
+      addBriefRow('执行到哪一轮', `${brief.roundLabel} · ${brief.phaseLabel}`, brief.attemptLabel, 'neutral');
+
+      const evRow = document.createElement('div');
+      evRow.className = 'tb-brief-row';
+      const evLbl = document.createElement('span');
+      evLbl.className = 'tb-brief-lbl';
+      evLbl.textContent = '凭什么交付';
+      const evVal = document.createElement('div');
+      evVal.className = 'tb-brief-val';
+      const chipWrap = document.createElement('div');
+      chipWrap.className = 'tb-ev-chips';
+      for (const item of brief.deliveryBasisItems) {
+        const chip = document.createElement('span');
+        chip.className = `tb-ev-chip tone-${item.tone || 'neutral'}`;
+        chip.textContent = item.label;
+        chipWrap.append(chip);
+      }
+      evVal.append(chipWrap);
+      if (brief.missingEvidenceNotes.length > 0 && (getSameRunDelivery(cardModel, run) || brief.approvalCheck?.approval)) {
+        const warnNote = document.createElement('div');
+        warnNote.className = 'tb-brief-sub is-warn';
+        warnNote.textContent = brief.missingEvidenceNotes[0];
+        evVal.append(warnNote);
+      }
+      evRow.append(evLbl, evVal);
+      briefCard.append(evRow);
+
+      contentNodes.push(briefCard);
+
       const addSection = (titleText, bodyText, isMono = false) => {
-        if (!bodyText) return;
+        const safeBody = redactPublicText(String(bodyText || '')).trim();
+        if (!safeBody) return;
         const sec = document.createElement('section');
         sec.className = 'tb-drawer-sec';
         const h = document.createElement('h4');
@@ -2253,7 +3348,7 @@ export async function mount(container, hostApi) {
         h.textContent = titleText;
         const p = document.createElement(isMono ? 'pre' : 'div');
         p.className = isMono ? 'tb-drawer-pre' : 'tb-drawer-text';
-        p.textContent = bodyText;
+        p.textContent = safeBody;
         sec.append(h, p);
         contentNodes.push(sec);
       };
@@ -2303,7 +3398,7 @@ export async function mount(container, hostApi) {
           top.append(keyEl, stBadge);
           const objEl = document.createElement('div');
           objEl.className = 'tb-subtask-obj';
-          objEl.textContent = st.objective || '';
+          objEl.textContent = redactPublicText(st.objective || '');
           item.append(top, objEl);
           list.append(item);
         }
@@ -2314,60 +3409,135 @@ export async function mount(container, hostApi) {
       const resultText = task?.result || cardModel.roundTasks?.find(t => t.taskId === cardModel.taskId)?.result;
       addSection('执行结果摘要', resultText || '', true);
     } else if (drawerTab === 'logs') {
+      const timelineItems = buildCollaborationTimeline(drawerDetailData.events || [], {
+        cardModel,
+        run,
+        task,
+        handoffs,
+        isWorkCard: Boolean(cardModel.isWorkCard),
+        projectRoot: hostContext.projectRoot || lastSnapshot?.projectRoot || '',
+      });
+
       const refreshLogsRow = document.createElement('div');
       refreshLogsRow.className = 'tb-drawer-logs-head';
-      const rBtn = makeButton({ cls: 'tb-ghost-btn tb-sm-btn', text: '刷新日志与事件', icon: 'refresh' });
-      rBtn.onclick = () => void loadDrawerDetails(cardModel);
-      refreshLogsRow.append(rBtn);
+      const metaSpan = document.createElement('span');
+      metaSpan.className = 'tb-drawer-logs-meta';
+      const rawCount = (drawerDetailData.events || []).length;
+      if (drawerDetailData.loading && !rawCount) {
+        metaSpan.textContent = '正在加载协作动态…';
+      } else if (drawerDetailData.hasMore) {
+        metaSpan.textContent = `已加载前 ${rawCount} 条原始事件（仍有更晚记录）`;
+      } else {
+        metaSpan.textContent = `共 ${timelineItems.length} 条动态（原始事件 ${rawCount} 条）`;
+      }
+      const rBtn = makeButton({ cls: 'tb-ghost-btn tb-sm-btn', text: '刷新动态', icon: 'refresh', action: 'refresh-drawer-logs' });
+      rBtn.disabled = drawerDetailData.loading || drawerDetailData.loadingMore;
+      rBtn.onclick = () => void loadDrawerDetails(cardModel, { reset: true });
+      refreshLogsRow.append(metaSpan, rBtn);
       contentNodes.push(refreshLogsRow);
 
-      const activityText = task?.activity || task?.result || '';
-      if (activityText) {
-        const sec = document.createElement('section');
-        sec.className = 'tb-drawer-sec';
-        const h = document.createElement('h4');
-        h.className = 'tb-drawer-sec-title';
-        h.textContent = '实时输出流';
-        const pre = document.createElement('pre');
-        pre.className = 'tb-drawer-pre';
-        pre.textContent = activityText;
-        sec.append(h, pre);
-        contentNodes.push(sec);
+      if (drawerDetailData.eventsError) {
+        const errBox = document.createElement('div');
+        errBox.className = 'tb-drawer-error-box';
+        const errTxt = document.createElement('div');
+        errTxt.className = 'tb-drawer-action-msg is-error';
+        errTxt.textContent = drawerDetailData.eventsError;
+        const retryEvBtn = makeButton({ cls: 'tb-ghost-btn tb-sm-btn', text: '重试加载动态', icon: 'refresh', action: 'retry-drawer-load' });
+        retryEvBtn.onclick = () => void loadDrawerDetails(cardModel, { reset: true });
+        errBox.append(errTxt, retryEvBtn);
+        contentNodes.push(errBox);
       }
 
-      const events = drawerDetailData.events || [];
       const evSec = document.createElement('section');
       evSec.className = 'tb-drawer-sec';
       const evH = document.createElement('h4');
       evH.className = 'tb-drawer-sec-title';
-      evH.textContent = `运行事件时间线 (${events.length})`;
-      if (!events.length) {
+      evH.textContent = cardModel.isWorkCard ? '协作时间线（本轮聚合）' : '协作时间线（当前任务隔离）';
+
+      if (drawerDetailData.loading && !timelineItems.length) {
+        const loadingBox = document.createElement('div');
+        loadingBox.className = 'tb-drawer-empty';
+        loadingBox.textContent = '正在按任务范围加载协作动态…';
+        evSec.append(evH, loadingBox);
+      } else if (!timelineItems.length && !drawerDetailData.eventsError) {
         const empty = document.createElement('div');
         empty.className = 'tb-drawer-empty';
-        empty.textContent = '暂无结构化运行事件记录';
+        empty.textContent = '暂无该任务的结构化协作动态记录';
         evSec.append(evH, empty);
-      } else {
+      } else if (timelineItems.length) {
         const tl = document.createElement('div');
         tl.className = 'tb-timeline';
-        for (const evt of [...events].reverse().slice(0, 60)) {
-          const row = document.createElement('div');
-          row.className = 'tb-timeline-row';
-          const ts = document.createElement('span');
-          ts.className = 'tb-timeline-ts';
-          ts.textContent = formatRelativeTime(evt.timestamp) || String(evt.timestamp || '').slice(11, 19);
-          const msg = document.createElement('span');
-          msg.className = 'tb-timeline-msg';
-          msg.textContent = formatEventSummary(evt);
-          row.append(ts, msg);
-          tl.append(row);
+        for (const item of timelineItems) {
+          tl.append(renderTimelineEntry(item, cardModel));
         }
         evSec.append(evH, tl);
       }
+
+      if (drawerDetailData.hasMore) {
+        const truncBox = document.createElement('div');
+        truncBox.className = 'tb-drawer-trunc-banner';
+        truncBox.dataset.truncated = 'true';
+        const truncTxt = document.createElement('div');
+        truncTxt.className = 'tb-drawer-trunc-text';
+        truncTxt.textContent = drawerDetailData.hasUnloadedLive
+          ? `已加载前 ${rawCount} 条事件，后续还有历史记录与新到达动态（当前非最新末尾）`
+          : `已加载前 ${rawCount} 条事件，存在更晚记录未展示（当前非最新末尾）`;
+        const loadMoreBtn = makeButton({
+          cls: 'tb-ghost-btn tb-sm-btn',
+          text: drawerDetailData.loadingMore ? '加载中…' : '继续加载后续动态',
+          action: 'load-more-events',
+        });
+        loadMoreBtn.disabled = drawerDetailData.loadingMore;
+        loadMoreBtn.onclick = () => void loadMoreDrawerEvents();
+        truncBox.append(truncTxt, loadMoreBtn);
+        evSec.append(truncBox);
+      }
+
       contentNodes.push(evSec);
+
+      const hasReplyItem = timelineItems.some(i => i.kind === 'reply_summary');
+      const fallbackText = redactPublicText(String(task?.activity || task?.result || '')).trim();
+      if (!hasReplyItem && fallbackText) {
+        const sec = document.createElement('section');
+        sec.className = 'tb-drawer-sec';
+        const h = document.createElement('h4');
+        h.className = 'tb-drawer-sec-title';
+        h.textContent = '最近结果摘要（已脱敏）';
+        const pre = document.createElement('pre');
+        pre.className = 'tb-drawer-pre';
+        pre.textContent = fallbackText.slice(0, 4000);
+        sec.append(h, pre);
+        contentNodes.push(sec);
+      }
     } else {
-      const delivery = run?.delivery || cardModel.latestDelivery || null;
+      const delivery = getSameRunDelivery(cardModel, run);
       const ev = delivery?.evidence || null;
-      const handoffs = drawerDetailData.handoffs || cardModel.handoffs || [];
+      const mergeFact = deriveMergeFact({ cardModel, run, delivery });
+
+      const mergeSec = document.createElement('section');
+      mergeSec.className = 'tb-drawer-sec';
+      const mergeH = document.createElement('h4');
+      mergeH.className = 'tb-drawer-sec-title';
+      mergeH.textContent = '分支合并事实核验';
+      const mergeCard = document.createElement('div');
+      mergeCard.className = `tb-evidence-merge-card tone-${mergeFact.tone}`;
+      mergeCard.dataset.merged = mergeFact.merged ? 'true' : 'false';
+      const mergeLbl = document.createElement('div');
+      mergeLbl.className = 'tb-evidence-merge-label';
+      mergeLbl.textContent = mergeFact.label;
+      const mergeSub = document.createElement('div');
+      mergeSub.className = 'tb-evidence-merge-detail';
+      mergeSub.textContent = redactPublicText(mergeFact.detail);
+      mergeCard.append(mergeLbl, mergeSub);
+      mergeSec.append(mergeH, mergeCard);
+      contentNodes.push(mergeSec);
+
+      if (brief.missingEvidenceNotes.length > 0 && (delivery || brief.approvalCheck?.approval)) {
+        const warnSec = document.createElement('div');
+        warnSec.className = 'tb-drawer-missing-ev';
+        warnSec.textContent = `同轮证据缺口提醒：${brief.missingEvidenceNotes.join('；')}`;
+        contentNodes.push(warnSec);
+      }
 
       if (delivery) {
         const sec = document.createElement('section');
@@ -2377,7 +3547,7 @@ export async function mount(container, hostApi) {
         h.textContent = `交付摘要（第 ${delivery.roundNo || 1} 轮 · ${delivery.acceptanceStatus || 'pending'}）`;
         const txt = document.createElement('div');
         txt.className = 'tb-drawer-text';
-        txt.textContent = delivery.summary || delivery.acceptanceFeedback || delivery.title || '交付已生成';
+        txt.textContent = redactPublicText(delivery.summary || delivery.acceptanceFeedback || delivery.title || '交付已生成');
         sec.append(h, txt);
         contentNodes.push(sec);
       }
@@ -2390,7 +3560,7 @@ export async function mount(container, hostApi) {
         h.textContent = `代码 Diff 证据${ev.diff.branch ? ` (${ev.diff.branch})` : ''}`;
         const pre = document.createElement('pre');
         pre.className = 'tb-drawer-pre';
-        pre.textContent = String(ev.diff.content || ev.diff.summary || '已记录 Diff 产物').slice(0, 3500);
+        pre.textContent = redactPublicText(String(ev.diff.content || ev.diff.summary || '已记录 Diff 产物')).slice(0, 3500);
         sec.append(h, pre);
         contentNodes.push(sec);
       }
@@ -2400,10 +3570,10 @@ export async function mount(container, hostApi) {
         sec.className = 'tb-drawer-sec';
         const h = document.createElement('h4');
         h.className = 'tb-drawer-sec-title';
-        h.textContent = `测试报告：${ev.test.command || ''}（${ev.test.ok ? '通过' : '失败'}）`;
+        h.textContent = `测试报告：${redactPublicText(ev.test.command || '')}（${ev.test.ok ? '通过' : '失败'}）`;
         const pre = document.createElement('pre');
         pre.className = 'tb-drawer-pre';
-        pre.textContent = String(ev.test.output || '无测试输出').slice(-2500);
+        pre.textContent = redactPublicText(String(ev.test.output || '无测试输出')).slice(-2500);
         sec.append(h, pre);
         contentNodes.push(sec);
       }
@@ -2432,13 +3602,13 @@ export async function mount(container, hostApi) {
           if (hf.verdictSummary || hf.verdictFeedback || hf.blockingReason) {
             const p = document.createElement('div');
             p.className = 'tb-drawer-text';
-            p.textContent = hf.blockingReason || hf.verdictFeedback || hf.verdictSummary;
+            p.textContent = redactPublicText(hf.blockingReason || hf.verdictFeedback || hf.verdictSummary);
             item.append(p);
           }
           if (Array.isArray(hf.failingCases) && hf.failingCases.length) {
             const failList = document.createElement('pre');
             failList.className = 'tb-drawer-pre';
-            failList.textContent = `失败项：\n${hf.failingCases.map(f => `- ${typeof f === 'string' ? f : (f.name || f.title || JSON.stringify(f))}`).join('\n')}`;
+            failList.textContent = redactPublicText(`失败项：\n${hf.failingCases.map(f => `- ${typeof f === 'string' ? f : (f.name || f.title || JSON.stringify(f))}`).join('\n')}`);
             item.append(failList);
           }
           list.append(item);
@@ -2447,15 +3617,51 @@ export async function mount(container, hostApi) {
         contentNodes.push(sec);
       }
 
-      if (contentNodes.length === 0 || (contentNodes.length === 1 && drawerDetailData.loading)) {
+      if (!delivery && !ev?.diff && !ev?.test && handoffs.length === 0 && !drawerDetailData.loading) {
         const empty = document.createElement('div');
         empty.className = 'tb-drawer-empty';
-        empty.textContent = '当前任务暂无关联的 Diff、测试或验收产物';
+        empty.textContent = '当前任务暂无关联的同轮 Diff、测试或验收产物';
         contentNodes.push(empty);
       }
     }
 
     drawerBody.replaceChildren(...contentNodes);
+    lastRenderedDrawerCardKey = cardModel.cardKey;
+    lastRenderedDrawerTab = drawerTab;
+
+    // Preserve scroll position on same-target refresh; follow bottom only when user is at bottom and not truncated
+    if (preserveScroll) {
+      drawerBody.scrollTop = prevScrollTop;
+      const dist = drawerBody.scrollHeight - drawerBody.scrollTop - drawerBody.clientHeight;
+      drawerFollowBottom = dist <= DRAWER_NEAR_BOTTOM_PX;
+    } else if (isSameRenderedView) {
+      if (drawerTab === 'logs' && drawerFollowBottom && !drawerDetailData.hasMore) {
+        drawerBody.scrollTop = drawerBody.scrollHeight;
+      } else {
+        drawerBody.scrollTop = prevScrollTop;
+      }
+    } else if (drawerTab === 'logs' && !drawerDetailData.hasMore && !drawerDetailData.loading) {
+      drawerFollowBottom = true;
+      drawerUnreadCount = 0;
+      drawerBody.scrollTop = drawerBody.scrollHeight;
+    } else {
+      drawerBody.scrollTop = 0;
+    }
+
+    updateDrawerJumpBottomButton();
+
+    // Restore focus and caret inside rework/guidance draft input after same-target refresh
+    if (activeFieldInfo) {
+      const nextInput = drawerActionsBar.querySelector(`[data-drawer-field="${activeFieldInfo.field}"]`);
+      if (nextInput && typeof nextInput.focus === 'function') {
+        try {
+          nextInput.focus({ preventScroll: true });
+          if (activeFieldInfo.start !== null && typeof nextInput.setSelectionRange === 'function') {
+            nextInput.setSelectionRange(activeFieldInfo.start, activeFieldInfo.end ?? activeFieldInfo.start);
+          }
+        } catch {}
+      }
+    }
   }
 
   // ===== Quick Delegation Modal =====
@@ -2572,26 +3778,144 @@ export async function mount(container, hostApi) {
   }
 
   // ===== Snapshot & Event Loop =====
-  async function refreshSnapshot() {
+  function getContextKey(ctx, targetScope = scope) {
+    return `${targetScope}|${ctx?.projectRoot || ''}|${ctx?.activeConversationId || ''}`;
+  }
+
+  function scheduleLiveRender() {
+    if (destroyed || liveRenderRaf !== null) return;
+    liveRenderRaf = requestAnimationFrame(() => {
+      liveRenderRaf = null;
+      if (!destroyed) renderBoard();
+    });
+  }
+
+  function patchMountedCardToolText(taskId) {
+    if (!lastSnapshot) return false;
+    let taskObj = null;
+    for (const w of lastSnapshot.works || []) {
+      for (const r of w.rounds || []) {
+        const hit = (r.tasks || []).find(t => (t.taskId || t.id) === taskId);
+        if (hit) { taskObj = hit; break; }
+      }
+      if (taskObj) break;
+    }
+    if (!taskObj) {
+      taskObj = (lastSnapshot.tasks || []).find(t => (t.taskId || t.id) === taskId) || null;
+    }
+    if (!taskObj) return false;
+
+    const latestTool = String(taskObj.latestTool || '').trim();
+    const liveAction = latestTool ? `正在调用工具：${latestTool}` : '';
+    const updatedMs = parseSqliteUtc(taskObj.updated || taskObj.updatedAt) ?? Date.now();
+    let patchedAny = false;
+
+    for (const card of cardNodesByKey.values()) {
+      const m = card._cardModel;
+      if (!m) continue;
+      const matchesSingle = m.taskId === taskId;
+      const matchesWork = Boolean(
+        m.isWorkCard
+        && Array.isArray(m.rounds)
+        && m.rounds.some(r => (r.tasks || []).some(t => (t.taskId || t.id) === taskId)),
+      );
+      if (!matchesSingle && !matchesWork) continue;
+      m.updatedAtMs = updatedMs;
+      if (m.column === 'running') {
+        m.actionText = liveAction;
+        if (card._actionLineEl) card._actionLineEl.classList.toggle('hidden', !liveAction);
+        setTextIfChanged(card._actionEl, liveAction);
+        if (card._actionEl && card._actionEl.title !== liveAction) card._actionEl.title = liveAction;
+      }
+      if (card.isConnected) updateCardTimeNode(card);
+      patchedAny = true;
+    }
+
+    for (const row of listRowNodesByKey.values()) {
+      const m = row._cardModel;
+      if (!m) continue;
+      const matchesSingle = m.taskId === taskId;
+      const matchesWork = Boolean(
+        m.isWorkCard
+        && Array.isArray(m.rounds)
+        && m.rounds.some(r => (r.tasks || []).some(t => (t.taskId || t.id) === taskId)),
+      );
+      if (!matchesSingle && !matchesWork) continue;
+      m.updatedAtMs = updatedMs;
+      if (m.column === 'running') {
+        m.actionText = liveAction;
+        if (row._subEl) {
+          row._subEl.classList.toggle('hidden', !liveAction);
+          setTextIfChanged(row._subEl, liveAction);
+        }
+      }
+      if (row.isConnected && row._timeEl) {
+        setTextIfChanged(row._timeEl, computeCardTimeBadge(m, Date.now()).text || '—');
+      }
+      patchedAny = true;
+    }
+    return patchedAny;
+  }
+
+  function scheduleToolPatch(taskId) {
+    if (destroyed || !taskId) return;
+    pendingToolPatchIds.add(taskId);
+    if (toolPatchRaf !== null) return;
+    toolPatchRaf = requestAnimationFrame(() => {
+      toolPatchRaf = null;
+      if (destroyed) return;
+      const ids = [...pendingToolPatchIds];
+      pendingToolPatchIds.clear();
+      let needFullRender = false;
+      for (const tid of ids) {
+        if (!patchMountedCardToolText(tid)) needFullRender = true;
+      }
+      if (needFullRender) renderBoard();
+    });
+  }
+
+  async function refreshSnapshot(forceImmediate = false) {
     if (destroyed) return;
-    if (refreshInFlight) {
+    hostContext = hostApi.getContext ? hostApi.getContext() : hostContext;
+    const requestedScope = scope;
+    const requestedProjectRoot = hostContext?.projectRoot || '';
+    const requestedConvId = hostContext?.activeConversationId || '';
+    const ctxKey = getContextKey(hostContext, requestedScope);
+
+    if (!forceImmediate && refreshInFlight && inFlightContextKey === ctxKey) {
       pendingRefresh = true;
       return;
     }
+
     refreshInFlight = true;
-    const requestedScope = scope;
+    inFlightContextKey = ctxKey;
     const reqSeq = ++refreshSeq;
     try {
-      hostContext = hostApi.getContext ? hostApi.getContext() : hostContext;
       const snap = await hostApi.getTaskSnapshot({
         scope: requestedScope,
-        conversationId: requestedScope === 'conversation' ? hostContext.activeConversationId : null,
+        conversationId: requestedScope === 'conversation' ? requestedConvId : null,
       });
       if (destroyed) return;
-      if (scope !== requestedScope || reqSeq !== refreshSeq) {
-        pendingRefresh = true;
+      const latestCtx = hostApi.getContext ? hostApi.getContext() : hostContext;
+      const latestProjectRoot = latestCtx?.projectRoot || '';
+      const latestConvId = latestCtx?.activeConversationId || '';
+      const staleSeq = reqSeq !== refreshSeq;
+      const staleScope = scope !== requestedScope;
+      const staleProject = requestedScope === 'project' && (
+        latestProjectRoot !== requestedProjectRoot
+        || (latestProjectRoot && snap?.projectRoot && snap.projectRoot !== latestProjectRoot)
+      );
+      const staleConv = requestedScope === 'conversation' && (
+        latestConvId !== requestedConvId
+        || latestProjectRoot !== requestedProjectRoot
+      );
+      if (staleSeq || staleScope || staleProject || staleConv) {
+        if (!staleSeq && (staleScope || staleProject || staleConv)) {
+          pendingRefresh = true;
+        }
         return;
       }
+      hostContext = latestCtx;
       lastSnapshot = snap;
       if (typeof hostApi.getActiveConversations === 'function') {
         try {
@@ -2603,7 +3927,10 @@ export async function mount(container, hostApi) {
       renderBoard();
     } catch {
     } finally {
-      refreshInFlight = false;
+      if (reqSeq === refreshSeq) {
+        refreshInFlight = false;
+        inFlightContextKey = '';
+      }
       if (pendingRefresh && !destroyed) {
         pendingRefresh = false;
         scheduleRefresh();
@@ -2626,7 +3953,7 @@ export async function mount(container, hostApi) {
       scope = targetScope;
       syncScopeButtons();
       persistUserPrefs();
-      void refreshSnapshot();
+      void refreshSnapshot(true);
     };
   }
 
@@ -2676,6 +4003,7 @@ export async function mount(container, hostApi) {
     kindFilter = 'all';
     kindSelect.value = 'all';
     columnFilter = 'all';
+    attentionFilter = 'all';
     hideDone = false;
     persistUserPrefs();
     renderBoard();
@@ -2716,14 +4044,45 @@ export async function mount(container, hostApi) {
     renderLiveChatsStrip();
   };
 
-  drawerCloseBtn.onclick = closeDetailDrawer;
-  for (const tabBtn of [tabOverviewBtn, tabLogsBtn, tabEvidenceBtn]) {
+  drawerCloseBtn.onclick = closeDrawerAndRestorePosition;
+  const drawerTabBtns = [tabOverviewBtn, tabLogsBtn, tabEvidenceBtn];
+  for (const tabBtn of drawerTabBtns) {
     tabBtn.onclick = () => {
       drawerTab = tabBtn.dataset.tab || 'overview';
       const cardModel = findLatestCardModel(openDetailCardKey);
       if (cardModel) renderDetailDrawer(cardModel);
     };
   }
+  drawerTabs.addEventListener('keydown', e => {
+    const idx = drawerTabBtns.indexOf(document.activeElement);
+    if (idx < 0) return;
+    let nextIdx = -1;
+    if (e.key === 'ArrowRight') nextIdx = (idx + 1) % drawerTabBtns.length;
+    else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + drawerTabBtns.length) % drawerTabBtns.length;
+    else if (e.key === 'Home') nextIdx = 0;
+    else if (e.key === 'End') nextIdx = drawerTabBtns.length - 1;
+    if (nextIdx >= 0) {
+      e.preventDefault();
+      const targetBtn = drawerTabBtns[nextIdx];
+      drawerTab = targetBtn.dataset.tab || 'overview';
+      const cardModel = findLatestCardModel(openDetailCardKey);
+      if (cardModel) renderDetailDrawer(cardModel);
+      targetBtn.focus();
+    }
+  });
+  drawerBody.addEventListener('scroll', () => {
+    if (!openDetailCardKey || drawerTab !== 'logs') return;
+    const distFromBottom = drawerBody.scrollHeight - drawerBody.scrollTop - drawerBody.clientHeight;
+    drawerFollowBottom = distFromBottom <= DRAWER_NEAR_BOTTOM_PX;
+    if (drawerFollowBottom) drawerUnreadCount = 0;
+    updateDrawerJumpBottomButton();
+  });
+  drawerJumpBottomBtn.onclick = () => {
+    drawerFollowBottom = true;
+    drawerUnreadCount = 0;
+    drawerBody.scrollTop = drawerBody.scrollHeight;
+    updateDrawerJumpBottomButton();
+  };
 
   modalCloseBtn.onclick = closeDelegationModal;
   modalCancelBtn.onclick = closeDelegationModal;
@@ -2734,15 +4093,79 @@ export async function mount(container, hostApi) {
 
   const onKeyDown = e => {
     if (destroyed || root.offsetParent === null) return;
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Escape') {
-      if (modalOpen) { closeDelegationModal(); return; }
-      if (openDetailCardKey) { closeDetailDrawer(); return; }
+      if (modalOpen) {
+        e.preventDefault();
+        closeDelegationModal();
+        return;
+      }
+      if (openDetailCardKey) {
+        e.preventDefault();
+        closeDrawerAndRestorePosition();
+        return;
+      }
+      if (attentionFilter !== 'all') {
+        e.preventDefault();
+        attentionFilter = 'all';
+        renderBoard();
+        return;
+      }
     }
+    const ae = document.activeElement;
+    const tag = ae?.tagName;
     if (e.key === '/' && !e.metaKey && !e.ctrlKey && !e.altKey) {
-      const tag = document.activeElement?.tagName;
       if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT' && !modalOpen) {
         e.preventDefault();
         searchInput.focus();
+      }
+      return;
+    }
+    if (modalOpen || (ae && drawerEl.contains(ae)) || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+      return;
+    }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      if (ae?.classList?.contains('tb-card')) {
+        const listEl = ae.closest('.tb-column-list');
+        if (!listEl) return;
+        const cards = [...listEl.querySelectorAll('.tb-card')];
+        const idx = cards.indexOf(ae);
+        if (idx < 0) return;
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+          const next = cards[idx + (e.key === 'ArrowDown' ? 1 : -1)];
+          if (next) {
+            e.preventDefault();
+            next.focus();
+          }
+          return;
+        }
+        const colEl = ae.closest('.tb-column, .tb-lane-col');
+        const colContainer = colEl?.parentElement;
+        if (!colEl || !colContainer) return;
+        const visibleCols = [...colContainer.children].filter(
+          c => !c.classList.contains('hidden') && c.querySelector('.tb-card'),
+        );
+        const cIdx = visibleCols.indexOf(colEl);
+        if (cIdx < 0) return;
+        const nextCol = visibleCols[cIdx + (e.key === 'ArrowRight' ? 1 : -1)];
+        if (nextCol) {
+          const targetCards = [...nextCol.querySelectorAll('.tb-card')];
+          const target = targetCards[Math.min(idx, targetCards.length - 1)];
+          if (target) {
+            e.preventDefault();
+            target.focus();
+          }
+        }
+        return;
+      }
+      if (ae?.classList?.contains('tb-list-row') && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+        const rows = [...listRowsWrap.querySelectorAll('.tb-list-row')];
+        const idx = rows.indexOf(ae);
+        const next = idx >= 0 ? rows[idx + (e.key === 'ArrowDown' ? 1 : -1)] : null;
+        if (next) {
+          e.preventDefault();
+          next.focus();
+        }
       }
     }
   };
@@ -2751,13 +4174,23 @@ export async function mount(container, hostApi) {
   const unsubscribe = hostApi.subscribeTaskEvents(evt => {
     if (destroyed || !evt) return;
     if (evt.type === 'host.context_changed') {
+      const prevProjectRoot = hostContext?.projectRoot || '';
+      const prevConvId = hostContext?.activeConversationId || '';
       hostContext = evt.context || (hostApi.getContext ? hostApi.getContext() : hostContext);
       if (typeof hostContext?.autopilotMode === 'boolean') {
         autopilotEnabled = hostContext.autopilotMode;
         syncAutopilotButton();
       }
-      if (scope === 'conversation' || scope === 'project') void refreshSnapshot();
-      else scheduleRefresh();
+      const projectChanged = (hostContext?.projectRoot || '') !== prevProjectRoot;
+      const convChanged = (hostContext?.activeConversationId || '') !== prevConvId;
+      if ((scope === 'project' && projectChanged) || (scope === 'conversation' && (projectChanged || convChanged))) {
+        refreshSeq += 1;
+        void refreshSnapshot(true);
+      } else if (scope === 'conversation' || scope === 'project') {
+        void refreshSnapshot();
+      } else {
+        scheduleRefresh();
+      }
       return;
     }
     if (evt.type === 'settings.updated') {
@@ -2768,10 +4201,25 @@ export async function mount(container, hostApi) {
       return;
     }
     if ((evt.type === 'tool.started' || evt.type === 'tool.finished') && evt.taskId && lastSnapshot) {
+      handleDrawerLiveEvent(evt);
       if (applyLiveToolEventToSnapshot(lastSnapshot, evt)) {
-        renderBoard();
+        scheduleToolPatch(evt.taskId);
         return;
       }
+    }
+    if ([
+      'task.control_pause_requested',
+      'task.control_paused',
+      'task.control_resumed',
+      'task.question_requested',
+      'task.question_answered',
+    ].includes(evt.type)) {
+      handleDrawerLiveEvent(evt);
+      if (lastSnapshot && applyLiveControlEventToSnapshot(lastSnapshot, evt)) {
+        scheduleLiveRender();
+      }
+      scheduleRefresh();
+      return;
     }
     if (evt.type === 'conversation.replying' || evt.type === 'queue.updated') {
       if (typeof hostApi.getActiveConversations === 'function') {
@@ -2780,9 +4228,19 @@ export async function mount(container, hostApi) {
       }
       return;
     }
+    handleDrawerLiveEvent(evt);
     if ([
       'task.created',
       'task.updated',
+      'task.question_requested',
+      'task.question_answered',
+      'task.question_resolved',
+      'task.control_followup_queued',
+      'task.control_followup_delivered',
+      'task.control_followup_failed',
+      'task.control_pause_requested',
+      'task.control_paused',
+      'task.control_resumed',
       'approval.requested',
       'approval.resolved',
       'delivery.updated',
@@ -2798,16 +4256,23 @@ export async function mount(container, hostApi) {
     }
   });
 
-  await refreshSnapshot();
+  await refreshSnapshot(true);
 
   return {
     onShow: ctx => {
       if (ctx) hostContext = ctx;
-      void refreshSnapshot();
+      void refreshSnapshot(true);
     },
     onHide: () => {
       clearTimeout(refreshTimer);
       refreshTimer = null;
+      if (liveRenderRaf !== null) { cancelAnimationFrame(liveRenderRaf); liveRenderRaf = null; }
+      if (toolPatchRaf !== null) { cancelAnimationFrame(toolPatchRaf); toolPatchRaf = null; }
+      pendingToolPatchIds.clear();
+      clearTimeout(drawerSilentRefreshTimer);
+      drawerSilentRefreshTimer = null;
+      clearTimeout(drawerLiveRenderTimer);
+      drawerLiveRenderTimer = null;
       clearInterval(tickTimer);
       tickTimer = null;
     },
@@ -2816,14 +4281,32 @@ export async function mount(container, hostApi) {
       document.removeEventListener('keydown', onKeyDown);
       clearTimeout(refreshTimer);
       refreshTimer = null;
+      clearTimeout(drawerSilentRefreshTimer);
+      drawerSilentRefreshTimer = null;
+      clearTimeout(drawerLiveRenderTimer);
+      drawerLiveRenderTimer = null;
       clearTimeout(searchTimer);
       searchTimer = null;
       clearTimeout(toastTimer);
       toastTimer = null;
+      if (liveRenderRaf !== null) { cancelAnimationFrame(liveRenderRaf); liveRenderRaf = null; }
+      if (toolPatchRaf !== null) { cancelAnimationFrame(toolPatchRaf); toolPatchRaf = null; }
+      pendingToolPatchIds.clear();
       clearInterval(tickTimer);
       tickTimer = null;
+      for (const cardNode of cardNodesByKey.values()) {
+        if (cardNode._moveTimer) {
+          clearTimeout(cardNode._moveTimer);
+          cardNode._moveTimer = null;
+        }
+      }
       try { unsubscribe(); } catch {}
+      drawerReworkDrafts.clear();
+      drawerGuidanceDrafts.clear();
+      drawerExpandedKeys.clear();
       cardNodesByKey.clear();
+      listRowNodesByKey.clear();
+      attentionPillNodes.clear();
       expandedWorkIds.clear();
       columnNodes.clear();
       swimlaneNodesByConvId.clear();

@@ -2223,10 +2223,34 @@ function getCurrentPluginHostContext() {
 function flushPendingApprovalFocus() {
   if (!pendingApprovalFocus || pendingApprovalFocus.conversationId !== active) return;
   if (pendingApprovalFocus.runId && activeRunDetail?.runId !== pendingApprovalFocus.runId) return;
+
+  const { approvalId, taskId, strictIdOnly = false, neutralFocus = false } = pendingApprovalFocus;
+  const liveAcp = approvalId
+    ? ((activeRunDetail?.approvals || []).find(a => a && a.id === approvalId && a.decision === 'pending' && a.kind === 'acp_permission')
+      || (pendingDirectApprovalsByConv.get(active) || []).find(a => a && a.id === approvalId && (!a.decision || a.decision === 'pending')))
+    : null;
+  if (liveAcp) {
+    pendingApprovalFocus = null;
+    pinnedComposerApprovalTarget = {
+      conversationId: active,
+      runId: activeRunDetail?.runId || pendingApprovalFocus?.runId || '',
+      approvalId: liveAcp.id,
+    };
+    const draft = currentDraft();
+    if (draft) displayPlan(draft, { skipAnimation: true });
+    const bar = el('composer-approval-bar');
+    if (bar && !bar.classList.contains('hidden')) {
+      bar.scrollIntoView({ block: 'nearest' });
+      const neutralTarget = bar.querySelector('.composer-approval-title, .composer-approval-meta') || bar;
+      if (!neutralTarget.hasAttribute('tabindex')) neutralTarget.setAttribute('tabindex', '-1');
+      try { neutralTarget.focus({ preventScroll: true }); } catch {}
+    }
+    return;
+  }
+
   const wrap = el('exec-approval-rows');
   if (!wrap || wrap.classList.contains('hidden')) return;
 
-  const { approvalId, taskId, strictIdOnly = false, neutralFocus = false } = pendingApprovalFocus;
   const rows = [...wrap.querySelectorAll('.exec-approval-row')];
   if (!rows.length) return;
 
@@ -2251,7 +2275,7 @@ function flushPendingApprovalFocus() {
   setTimeout(() => targetRow.classList.remove('just-focused'), 1400);
   targetRow.scrollIntoView({ block: 'nearest' });
   if (neutralFocus) {
-    const neutralEl = targetRow.querySelector('.exec-approval-body') || targetRow;
+    const neutralEl = targetRow.querySelector('.exec-approval-title, .exec-approval-body, .exec-approval-main') || targetRow;
     if (neutralEl) {
       if (!neutralEl.hasAttribute('tabindex')) neutralEl.setAttribute('tabindex', '-1');
       try { neutralEl.focus({ preventScroll: true }); } catch {}
@@ -2352,12 +2376,32 @@ async function navigateToTask({ conversationId, runId = null, taskId } = {}) {
   return true;
 }
 
-async function navigateToApproval({ conversationId, runId = null, taskId = null, approvalId = null } = {}) {
+async function navigateToSubtaskThread({ conversationId, runId = null, taskId } = {}) {
+  if (!conversationId || !taskId) return false;
+  const targetDraft = await resolveDraftByConversationId(conversationId);
+  if (!targetDraft) return false;
+  pendingApprovalFocus = null;
+  pendingDeliveryFocus = null;
+  return Boolean(await openSubtaskFromSidebarTree(
+    targetDraft,
+    { taskId, runId: runId || targetDraft.runId || null },
+    null,
+  ));
+}
+
+async function navigateToApproval({ conversationId, runId = null, taskId = null, approvalId = null, strictIdOnly = false, neutralFocus = true } = {}) {
   if (!conversationId) return false;
   const targetDraft = await resolveDraftByConversationId(conversationId);
   if (!targetDraft) return false;
   pendingDeliveryFocus = null;
-  pendingApprovalFocus = { conversationId, runId: runId || null, taskId, approvalId };
+  pendingApprovalFocus = {
+    conversationId,
+    runId: runId || null,
+    taskId,
+    approvalId,
+    strictIdOnly: Boolean(strictIdOnly || approvalId),
+    neutralFocus: neutralFocus !== false,
+  };
   switchView('workspace');
   const currentDisplayedRunId = active === targetDraft.id ? getDisplayedRunId(targetDraft) : null;
   const needsRunSwitch = Boolean(runId && runId !== currentDisplayedRunId);
@@ -2512,10 +2556,15 @@ function createPluginViewHostApi(viewDef, viewRecord) {
       const list = await window.desktop.status([taskId]);
       return Array.isArray(list) ? (list[0] || null) : null;
     },
-    replayRunEvents: async (runId, afterSeq = 0, limit = 120) => {
+    replayRunEvents: async (runId, afterSeq = 0, limit = 120, options = null) => {
       requireCap('tasks:read');
-      if (!runId || typeof window.desktop.replayEvents !== 'function') return { events: [], cursor: afterSeq };
-      return window.desktop.replayEvents(runId, afterSeq, limit);
+      if (!runId || typeof window.desktop.replayEvents !== 'function') return { events: [], cursor: afterSeq, hasMore: false };
+      const safeOpts = options && typeof options === 'object' && typeof options.taskId === 'string' && options.taskId.trim()
+        ? { taskId: options.taskId.trim() }
+        : null;
+      return safeOpts
+        ? window.desktop.replayEvents(runId, afterSeq, limit, safeOpts)
+        : window.desktop.replayEvents(runId, afterSeq, limit);
     },
     listWorkHandoffs: async workId => {
       requireCap('tasks:read');
@@ -2610,6 +2659,7 @@ function createPluginViewHostApi(viewDef, viewRecord) {
     },
     navigateToConversation: conversationId => navigateToConversation(conversationId),
     navigateToTask: opts => navigateToTask(opts),
+    navigateToSubtaskThread: opts => navigateToSubtaskThread(opts),
     navigateToApproval: opts => navigateToApproval(opts),
     navigateToDelivery: opts => navigateToDelivery(opts),
     backToWorkspace: () => {

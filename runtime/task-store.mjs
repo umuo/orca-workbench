@@ -4151,14 +4151,24 @@ export class TaskStore {
 
     const pendingQuestionsByRunId = new Map();
     const pendingQuestionByTaskId = new Map();
+    const answeredQuestionAttemptIdsByTaskId = new Map();
     for (const qRow of this.#queryInChunks(matchedRunIds, (ph, ids) =>
-      this.db.prepare(`SELECT * FROM sa_task_questions WHERE run_id IN (${ph}) AND status='pending' ORDER BY rowid ASC`).all(...ids)
+      this.db.prepare(`SELECT * FROM sa_task_questions WHERE run_id IN (${ph}) AND status IN ('pending','answered') ORDER BY rowid ASC`).all(...ids)
     )) {
       const q = this.#formatTaskQuestionRow(qRow);
-      const list = pendingQuestionsByRunId.get(q.runId) || [];
-      list.push(q);
-      pendingQuestionsByRunId.set(q.runId, list);
-      pendingQuestionByTaskId.set(q.taskId, q);
+      if (q.status === 'pending') {
+        const list = pendingQuestionsByRunId.get(q.runId) || [];
+        list.push(q);
+        pendingQuestionsByRunId.set(q.runId, list);
+        pendingQuestionByTaskId.set(q.taskId, q);
+      } else if (q.status === 'answered' && q.taskId) {
+        let attSet = answeredQuestionAttemptIdsByTaskId.get(q.taskId);
+        if (!attSet) {
+          attSet = new Set();
+          answeredQuestionAttemptIdsByTaskId.set(q.taskId, attSet);
+        }
+        attSet.add(q.attemptId || '');
+      }
     }
 
     const attemptByTaskId = new Map();
@@ -4168,6 +4178,25 @@ export class TaskStore {
       ).all(...ids)
     )) {
       if (!attemptByTaskId.has(row.task)) attemptByTaskId.set(row.task, row);
+    }
+
+    const latestControlEventByTaskId = new Map();
+    const controlEligibleTaskIds = rawTaskRows
+      .filter(r => r.state === 'RUNNING')
+      .map(r => r.id);
+    for (const row of this.#queryInChunks(controlEligibleTaskIds, (ph, ids) =>
+      this.db.prepare(
+        `SELECT task, attempt, type, payload FROM sa_events WHERE task IN (${ph}) AND type IN ('task.control_pause_requested','task.control_paused','task.control_resumed') ORDER BY seq DESC`
+      ).all(...ids)
+    )) {
+      if (latestControlEventByTaskId.has(row.task)) continue;
+      let payload = {};
+      try { payload = JSON.parse(row.payload || '{}'); } catch {}
+      latestControlEventByTaskId.set(row.task, {
+        attemptId: row.attempt ?? null,
+        type: row.type,
+        payload,
+      });
     }
 
     const latestToolByTaskId = new Map();
@@ -4188,6 +4217,43 @@ export class TaskStore {
     for (const r of rawTaskRows) {
       const spec = this.#safeJsonParse(r.spec, {});
       const attempt = attemptByTaskId.get(r.id) || null;
+      const rawPendingQ = pendingQuestionByTaskId.get(r.id) ?? null;
+      const pendingQ = (
+        rawPendingQ
+        && r.state === 'WAITING_USER_INPUT'
+        && (!attempt?.id || !rawPendingQ.attemptId || rawPendingQ.attemptId === attempt.id)
+      )
+        ? rawPendingQ
+        : null;
+      const answeredAttSet = answeredQuestionAttemptIdsByTaskId.get(r.id);
+      const hasMatchingAnsweredQ = Boolean(
+        answeredAttSet && (
+          !attempt?.id
+          || answeredAttSet.has(attempt.id)
+          || answeredAttSet.has('')
+        ),
+      );
+      const answeredWaitingSlot = Boolean(
+        r.state === 'WAITING_USER_INPUT'
+        && !pendingQ
+        && (
+          hasMatchingAnsweredQ
+          || String(r.waiting_reason || '').includes('空位')
+          || String(r.waiting_reason || '').includes('已答复')
+        ),
+      );
+      let pauseState = 'none';
+      if (r.state === 'RUNNING') {
+        const ctrlEvt = latestControlEventByTaskId.get(r.id) || null;
+        const ctrlMatchesAttempt = Boolean(ctrlEvt && (!attempt?.id || !ctrlEvt.attemptId || ctrlEvt.attemptId === attempt.id));
+        if (attempt?.state === 'PAUSED') {
+          pauseState = (ctrlMatchesAttempt && ctrlEvt.type === 'task.control_resumed' && ctrlEvt.payload?.queuedForSlot)
+            ? 'resume_waiting_slot'
+            : 'paused';
+        } else if (ctrlMatchesAttempt && ctrlEvt.type === 'task.control_pause_requested') {
+          pauseState = 'pause_requested';
+        }
+      }
       const tObj = {
         ...spec,
         taskId: r.id,
@@ -4204,12 +4270,21 @@ export class TaskStore {
         maxRetries: r.max_retries ?? this.policy.maxRetriesPerTask,
         version: r.version ?? 1,
         waitingReason: r.waiting_reason ?? null,
-        pendingQuestion: pendingQuestionByTaskId.get(r.id) ?? null,
+        pendingQuestion: pendingQ
+          ? {
+              id: pendingQ.id,
+              question: pendingQ.question,
+              context: pendingQ.context ?? null,
+              askedAt: pendingQ.created ?? pendingQ.askedAt ?? null,
+            }
+          : null,
+        answeredWaitingSlot,
         result: r.result,
         sessionRef: attempt?.session ?? null,
         attemptId: attempt?.id ?? null,
         attemptNo: attempt?.attempt_no ?? 0,
         attemptState: attempt?.state ?? null,
+        pauseState,
         startedAt: attempt?.started ?? null,
         endedAt: attempt?.ended ?? null,
         created: r.created ?? null,
@@ -4480,6 +4555,7 @@ export class TaskStore {
         primaryTaskId: primaryTask?.taskId || null,
         tasks: runTasks.map(t => ({
           taskId: t.taskId,
+          runId: t.runId,
           planKey: t.planKey,
           kind: t.kind,
           state: t.state,
@@ -4494,6 +4570,12 @@ export class TaskStore {
           maxRetries: t.maxRetries ?? this.policy.maxRetriesPerTask,
           version: t.version ?? 1,
           waitingReason: t.waitingReason ?? null,
+          pendingQuestion: t.pendingQuestion ?? null,
+          answeredWaitingSlot: Boolean(t.answeredWaitingSlot),
+          attemptId: t.attemptId ?? null,
+          attemptNo: t.attemptNo ?? 0,
+          attemptState: t.attemptState ?? null,
+          pauseState: t.pauseState ?? 'none',
           latestTool: t.latestTool ?? null,
           startedAt: t.startedAt ?? null,
           endedAt: t.endedAt ?? null,
@@ -4570,6 +4652,12 @@ export class TaskStore {
           objective: task.objective ?? '',
           acceptance: task.acceptance ?? '',
           waitingReason: task.waitingReason ?? null,
+          pendingQuestion: task.pendingQuestion ?? null,
+          answeredWaitingSlot: Boolean(task.answeredWaitingSlot),
+          attemptId: task.attemptId ?? null,
+          attemptNo: task.attemptNo ?? 0,
+          attemptState: task.attemptState ?? null,
+          pauseState: task.pauseState ?? 'none',
           latestTool: task.latestTool ?? null,
           activeTests,
           result: task.result ? String(task.result).slice(0, 600) : null,

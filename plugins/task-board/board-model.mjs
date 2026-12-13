@@ -5,6 +5,30 @@ export const BOARD_COLUMNS = Object.freeze([
   { id: 'done', label: '已完成', emptyText: '暂无已完成任务' },
 ]);
 
+export const ATTENTION_CATEGORIES = Object.freeze([
+  { id: 'question', label: '待答复' },
+  { id: 'approval', label: '待审批' },
+  { id: 'failed', label: '失败/中断' },
+  { id: 'paused', label: '已暂停' },
+  { id: 'acceptance', label: '待验收' },
+]);
+
+export function resolveTaskPauseState(task) {
+  if (!task || task.state !== 'RUNNING') return 'none';
+  const raw = String(task.pauseState || '').trim();
+  if (raw === 'resume_waiting_slot') return 'resume_waiting_slot';
+  if (task.attemptState === 'PAUSED' || raw === 'paused') return 'paused';
+  if (raw === 'pause_requested') return 'pause_requested';
+  return 'none';
+}
+
+export function isTaskAnsweredWaitingSlot(task) {
+  if (!task || task.state !== 'WAITING_USER_INPUT') return false;
+  if (task.pendingQuestion) return false;
+  const reason = String(task.waitingReason || '');
+  return Boolean(task.answeredWaitingSlot || reason.includes('空位') || reason.includes('已答复'));
+}
+
 const TEST_TOOL_RE = /(?:run[_-]?tests?|workspace:run_tests|runWorkspaceTests|\b(?:tests?|testing|vitest|jest|pytest|mocha|ava|tap)\b|(?:cargo|go|npm|pnpm|yarn)\s+test|node\s+--test)/i;
 const TEST_OBJ_RE = /(?:跑|运行|执行|验证|补充).{0,8}测试|单元测试|回归测试|集成测试/;
 const ACTION_VERB_RE = /^(?:修复|验证|编写|实现|检查|重构|排查|分析|审查|更新|补充|优化|构建|测试|处理|设计|梳理|清理|合并)/;
@@ -115,6 +139,149 @@ export function applyLiveToolEventToSnapshot(snapshot, evt) {
   return updated;
 }
 
+const TERMINAL_TASK_STATES = new Set(['SUCCEEDED', 'FAILED', 'CANCELLED', 'INTERRUPTED']);
+
+/**
+ * Synchronously propagate live pause/resume & question control events onto cached snapshot
+ * tasks & work rounds so cards immediately reflect pause_requested / PAUSED / resumed /
+ * question states without polling, while strictly rejecting stale run/attempt/question
+ * mismatches and terminal back-feed.
+ */
+export function applyLiveControlEventToSnapshot(snapshot, evt) {
+  if (!snapshot || !evt) return false;
+  const evtTaskId = evt.taskId || evt.payload?.taskId || null;
+  if (!evtTaskId) return false;
+  const type = String(evt.type || '');
+  if (![
+    'task.control_pause_requested',
+    'task.control_paused',
+    'task.control_resumed',
+    'task.question_requested',
+    'task.question_answered',
+  ].includes(type)) {
+    return false;
+  }
+  const ts = evt.timestamp || new Date().toISOString();
+  const evtRunId = evt.runId || evt.payload?.runId || null;
+  const evtAttemptId = evt.attemptId || evt.payload?.attemptId || null;
+  const evtQuestionId = evt.payload?.questionId || evt.questionId || null;
+  let updated = false;
+
+  const patchTask = (t, fallbackRunId = null) => {
+    if (!t || t.taskId !== evtTaskId) return false;
+    if (TERMINAL_TASK_STATES.has(t.state)) return false;
+
+    const taskRunId = t.runId || fallbackRunId || null;
+    if (evtRunId && taskRunId && evtRunId !== taskRunId) return false;
+
+    const taskAttemptId = t.attemptId || null;
+    if (evtAttemptId && taskAttemptId && evtAttemptId !== taskAttemptId) return false;
+
+    if (type === 'task.control_pause_requested') {
+      if (t.state === 'RUNNING' && t.attemptState !== 'PAUSED' && t.pauseState !== 'paused') {
+        t.pauseState = 'pause_requested';
+        t.updated = ts;
+        return true;
+      }
+      return false;
+    }
+    if (type === 'task.control_paused') {
+      if (t.state === 'RUNNING') {
+        t.attemptState = 'PAUSED';
+        t.pauseState = 'paused';
+        t.waitingReason = evt.payload?.waitingReason || t.waitingReason || '已在轮次边界暂停，等待继续执行';
+        t.updated = ts;
+        return true;
+      }
+      return false;
+    }
+    if (type === 'task.control_resumed') {
+      if (t.state === 'RUNNING') {
+        if (evt.payload?.queuedForSlot === true) {
+          t.attemptState = 'PAUSED';
+          t.pauseState = 'resume_waiting_slot';
+          t.waitingReason = evt.payload?.waitingReason || '已继续，等待并发空位后沿原会话恢复';
+        } else {
+          if (t.attemptState === 'PAUSED') t.attemptState = 'RUNNING';
+          t.pauseState = 'none';
+          if (t.waitingReason && (t.waitingReason.includes('暂停') || t.waitingReason.includes('空位'))) {
+            t.waitingReason = null;
+          }
+        }
+        t.updated = ts;
+        return true;
+      }
+      return false;
+    }
+    if (type === 'task.question_requested') {
+      if (!['RUNNING', 'WAITING_AGENT', 'WAITING_USER_INPUT'].includes(t.state)) return false;
+      if (t.attemptState === 'PAUSED') return false;
+      t.state = 'WAITING_USER_INPUT';
+      t.attemptState = 'WAITING_USER_INPUT';
+      t.pauseState = 'none';
+      t.answeredWaitingSlot = false;
+      t.pendingQuestion = {
+        id: evtQuestionId || null,
+        question: evt.payload?.question || '等待你的答复',
+        context: evt.payload?.context || null,
+        askedAt: evt.payload?.askedAt || evt.payload?.created || ts,
+      };
+      t.waitingReason = evt.payload?.waitingReason || `待你答复：${t.pendingQuestion.question}`;
+      t.updated = ts;
+      return true;
+    }
+    if (type === 'task.question_answered') {
+      if (t.state !== 'WAITING_USER_INPUT') return false;
+      if (evtQuestionId && t.pendingQuestion?.id && evtQuestionId !== t.pendingQuestion.id) {
+        return false;
+      }
+      const queuedForSlot = evt.payload?.queuedForSlot;
+      if (queuedForSlot === false) {
+        t.pendingQuestion = null;
+        t.state = 'RUNNING';
+        t.attemptState = 'RUNNING';
+        t.pauseState = 'none';
+        t.answeredWaitingSlot = false;
+        t.waitingReason = null;
+        t.updated = ts;
+        return true;
+      }
+      if (queuedForSlot === true || (queuedForSlot === undefined && String(evt.payload?.waitingReason || '').includes('空位'))) {
+        t.pendingQuestion = null;
+        t.answeredWaitingSlot = true;
+        t.waitingReason = evt.payload?.waitingReason || '已答复，等待并发空位后沿原会话继续';
+        t.updated = ts;
+        return true;
+      }
+      // Missing queuedForSlot without explicit waiting-slot hint: leave for authoritative snapshot refresh
+      return false;
+    }
+    return false;
+  };
+
+  if (Array.isArray(snapshot.tasks)) {
+    for (const t of snapshot.tasks) {
+      if (patchTask(t, null)) updated = true;
+    }
+  }
+  if (Array.isArray(snapshot.works)) {
+    for (const work of snapshot.works) {
+      if (!work || !Array.isArray(work.rounds)) continue;
+      for (const round of work.rounds) {
+        if (!round || !Array.isArray(round.tasks)) continue;
+        for (const rt of round.tasks) {
+          if (patchTask(rt, round.runId || null)) {
+            round.updated = ts;
+            work.updated = ts;
+            updated = true;
+          }
+        }
+      }
+    }
+  }
+  return updated;
+}
+
 function oneLine(text, max = 140) {
   const clean = String(text || '').replace(/\s+/g, ' ').trim();
   if (!clean) return '';
@@ -192,11 +359,31 @@ function deriveFailureAction(task, isInterrupted) {
   return '执行失败，待人工排查';
 }
 
+function deriveQuestionAction(task) {
+  const qText = oneLine(task?.pendingQuestion?.question || '', 90);
+  if (qText) return `待你答复：${qText}`;
+  const reason = oneLine(task?.waitingReason || '', 90);
+  return reason || '子任务向你提问，等待答复后继续';
+}
+
 function deriveWaitingSummary(waitingItems, tasks) {
   const testItem = waitingItems.find(w => w.kind === 'test');
   if (testItem) return testItem.label;
-  const activeTask = tasks.find(t => ['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED'].includes(t.state));
-  if (activeTask) return deriveRunningAction(activeTask);
+  const activeTask = tasks.find(t => {
+    if (!['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED'].includes(t.state)) return false;
+    const ps = resolveTaskPauseState(t);
+    return ps !== 'paused' && ps !== 'resume_waiting_slot';
+  });
+  if (activeTask) {
+    if (resolveTaskPauseState(activeTask) === 'pause_requested') {
+      return '已请求暂停，当前轮次结束后生效';
+    }
+    return deriveRunningAction(activeTask);
+  }
+  const slotTask = tasks.find(t => isTaskAnsweredWaitingSlot(t));
+  if (slotTask) return oneLine(slotTask.waitingReason || '已收到答复，等待并发空位后继续', 90);
+  const resWaitTask = tasks.find(t => resolveTaskPauseState(t) === 'resume_waiting_slot');
+  if (resWaitTask) return '已请求继续，等待并发空位后继续';
   if (waitingItems[0]?.label) return waitingItems[0].label;
   return '';
 }
@@ -204,19 +391,36 @@ function deriveWaitingSummary(waitingItems, tasks) {
 function computeSubtaskProgress(tasks) {
   if (!Array.isArray(tasks) || tasks.length <= 1) return null;
   let succeeded = 0;
+  let cancelled = 0;
   let running = 0;
+  let paused = 0;
+  let waitingInput = 0;
   let failed = 0;
   let pending = 0;
   for (const t of tasks) {
     const st = t?.state || 'CREATED';
-    if (st === 'SUCCEEDED') succeeded += 1;
-    else if (st === 'CANCELLED') succeeded += 1;
-    else if (['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED'].includes(st)) running += 1;
-    else if (['FAILED', 'INTERRUPTED', 'WAITING_APPROVAL'].includes(st)) failed += 1;
-    else pending += 1;
+    if (st === 'SUCCEEDED') {
+      succeeded += 1;
+    } else if (st === 'CANCELLED') {
+      cancelled += 1;
+    } else if (st === 'RUNNING') {
+      const ps = resolveTaskPauseState(t);
+      if (ps === 'paused') paused += 1;
+      else if (ps === 'resume_waiting_slot') pending += 1;
+      else running += 1;
+    } else if (st === 'WAITING_AGENT' || st === 'CANCEL_REQUESTED') {
+      running += 1;
+    } else if (st === 'WAITING_USER_INPUT') {
+      if (isTaskAnsweredWaitingSlot(t)) pending += 1;
+      else waitingInput += 1;
+    } else if (['FAILED', 'INTERRUPTED', 'WAITING_APPROVAL'].includes(st)) {
+      failed += 1;
+    } else {
+      pending += 1;
+    }
   }
   const total = tasks.length;
-  return {
+  const out = {
     total,
     succeeded,
     running,
@@ -224,6 +428,10 @@ function computeSubtaskProgress(tasks) {
     pending,
     pct: total > 0 ? Math.round((succeeded / total) * 100) : 0,
   };
+  if (cancelled > 0) out.cancelled = cancelled;
+  if (paused > 0) out.paused = paused;
+  if (waitingInput > 0) out.waitingInput = waitingInput;
+  return out;
 }
 
 function computeEvidenceSignals(delivery, latestRound, roundTasks = []) {
@@ -372,7 +580,16 @@ export function classifyWorkCard(work) {
     waitingSinceMs,
     isHumanApproval: false,
     isHumanAcceptance: false,
+    isPendingQuestion: false,
+    isAnsweredWaitingSlot: false,
+    isPaused: false,
+    pauseState: 'none',
+    isCancelled: false,
+    isTickingRunning: false,
+    attentionCategory: null,
+    targetSubtaskId: null,
     isAgentReview: false,
+    isRework: Boolean(primaryTask?.kind === 'repair' || wf?.phase === 'reworking'),
     isFailure: false,
     pendingApproval: pendingAp,
     pendingApprovalId: pendingAp?.id || null,
@@ -404,12 +621,14 @@ export function classifyWorkCard(work) {
     };
 
     if (wf.phase === 'completed' || wf.phase === 'stopped' || currentDelivery?.acceptanceStatus === 'accepted') {
+      const isStopped = wf.phase === 'stopped';
       return {
         ...wfBase,
         column: 'done',
-        badgeText: wf.phase === 'stopped' ? '已停止' : (wfRound > 1 ? `已验收通过 · 共 ${wfRound} 轮` : '已验收通过'),
-        badgeTone: wf.phase === 'stopped' ? 'neutral' : 'success',
-        actionText: wf.phase === 'stopped'
+        isCancelled: isStopped,
+        badgeText: isStopped ? '已停止' : (wfRound > 1 ? `已验收通过 · 共 ${wfRound} 轮` : '已验收通过'),
+        badgeTone: isStopped ? 'neutral' : 'success',
+        actionText: isStopped
           ? oneLine(wf.pauseReason || '双 Agent 协作已停止', 70)
           : (currentDelivery?.acceptanceFeedback
               ? `已验收：${oneLine(currentDelivery.acceptanceFeedback, 70)}`
@@ -422,6 +641,7 @@ export function classifyWorkCard(work) {
       return {
         ...wfBase,
         column: 'attention',
+        attentionCategory: 'approval',
         priorityScore: 500,
         badgeText: isMerge
           ? `第 ${wfRound} 轮 · Git 合并审批`
@@ -437,19 +657,23 @@ export function classifyWorkCard(work) {
       };
     }
 
-    if (wf.phase === 'waiting_user_input') {
+    const duoPendingQTask = roundTasks.find(t => t.state === 'WAITING_USER_INPUT' && !isTaskAnsweredWaitingSlot(t)) || null;
+    if (wf.phase === 'waiting_user_input' || duoPendingQTask) {
       return {
         ...wfBase,
         column: 'attention',
+        attentionCategory: 'question',
         priorityScore: 450,
-        badgeText: `第 ${wfRound} 轮 · 等待你回复`,
+        badgeText: `第 ${wfRound} 轮 · 待答复`,
         badgeTone: 'warn',
         isHumanAcceptance: false,
-        attentionReason: oneLine(wf.pendingQuestion || `主导者 (${leadName}) 向你提问`, 80),
-        primaryActionLabel: '前往回复',
+        isPendingQuestion: true,
+        targetSubtaskId: duoPendingQTask?.taskId || null,
+        attentionReason: oneLine(duoPendingQTask?.pendingQuestion?.question || wf.pendingQuestion || `主导者 (${leadName}) 向你提问`, 80),
+        primaryActionLabel: '前往答复',
         openHandoff: false,
         targetRoundNo: wfRound,
-        actionText: oneLine(wf.pendingQuestion || wfNext || '等待你的回复继续协作', 110),
+        actionText: oneLine(duoPendingQTask ? deriveQuestionAction(duoPendingQTask) : (wf.pendingQuestion || wfNext || '等待你的回复继续协作'), 110),
       };
     }
 
@@ -457,6 +681,7 @@ export function classifyWorkCard(work) {
       return {
         ...wfBase,
         column: 'attention',
+        attentionCategory: 'acceptance',
         priorityScore: 320,
         badgeText: `第 ${wfRound} 轮 · 主导者通过待确认`,
         badgeTone: 'warn',
@@ -472,6 +697,7 @@ export function classifyWorkCard(work) {
       return {
         ...wfBase,
         column: 'attention',
+        attentionCategory: 'failed',
         priorityScore: 400,
         badgeText: wf.phase === 'aborted' ? `第 ${wfRound} 轮 · 已中止` : `第 ${wfRound} 轮 · 验收受阻`,
         badgeTone: 'danger',
@@ -484,33 +710,47 @@ export function classifyWorkCard(work) {
       };
     }
 
-    if (wf.paused) {
+    const duoPausedTask = roundTasks.find(t => resolveTaskPauseState(t) === 'paused') || null;
+    if (wf.paused || duoPausedTask) {
       return {
         ...wfBase,
         column: 'attention',
+        attentionCategory: 'paused',
+        isPaused: true,
+        pauseState: 'paused',
+        isTickingRunning: false,
+        targetSubtaskId: duoPausedTask?.taskId || null,
         priorityScore: 220,
         badgeText: `第 ${wfRound} 轮 · 已暂停`,
         badgeTone: 'warn',
-        attentionReason: oneLine(wf.pauseReason || '流程已暂停', 80),
-        primaryActionLabel: '查看并恢复',
+        attentionReason: oneLine(wf.pauseReason || duoPausedTask?.waitingReason || '流程已暂停', 80),
+        primaryActionLabel: duoPausedTask ? '去继续' : '查看并恢复',
         openHandoff: false,
         targetRoundNo: wfRound,
-        actionText: oneLine(wf.pauseReason || wfNext || '流程已暂停', 110),
+        actionText: oneLine(wf.pauseReason || duoPausedTask?.waitingReason || wfNext || '流程已暂停', 110),
       };
     }
 
     const isLeadReviewStage = ['lead_reviewing', 'verifying', 'handoff_ready'].includes(wf.phase);
     const isLeadPlanStage = wf.phase === 'lead_planning' || wf.phase === 'starting';
+    const isReworkingStage = wf.phase === 'reworking';
     const isVerifying = isLeadReviewStage || isLeadPlanStage;
     const priorFailedCount = Number(wf.priorFailedCount || 0);
-    const activeBadge = isLeadReviewStage
-      ? `第 ${wfRound} 轮 · 主导者 (${leadName}) 检查`
-      : (isLeadPlanStage
-          ? `第 ${wfRound} 轮 · 主导者 (${leadName}) 规划`
-          : `第 ${wfRound} 轮 · 施工方 (${builderName})`);
+    const duoPauseReqTask = roundTasks.find(t => resolveTaskPauseState(t) === 'pause_requested') || null;
+    const activeBadge = duoPauseReqTask
+      ? `第 ${wfRound} 轮 · 已请求暂停`
+      : (isLeadReviewStage
+          ? `第 ${wfRound} 轮 · 主导者 (${leadName}) 检查`
+          : (isLeadPlanStage
+              ? `第 ${wfRound} 轮 · 主导者 (${leadName}) 规划`
+              : (isReworkingStage
+                  ? `第 ${wfRound} 轮 · 返工修复 (${builderName})`
+                  : `第 ${wfRound} 轮 · 施工方 (${builderName})`)));
 
     let activeAction = '';
-    if (isVerifying) {
+    if (duoPauseReqTask) {
+      activeAction = '已请求暂停，当前轮次结束后生效';
+    } else if (isVerifying) {
       if (wfRound > 1 && priorFailedCount > 0) {
         activeAction = activeTask?.latestTool
           ? `正在复验 ${priorFailedCount} 个失败用例（${oneLine(activeTask.latestTool, 24)}）`
@@ -532,9 +772,12 @@ export function classifyWorkCard(work) {
       column: 'running',
       priorityScore: 300,
       badgeText: activeBadge,
-      badgeTone: 'info',
+      badgeTone: duoPauseReqTask ? 'warn' : 'info',
+      pauseState: duoPauseReqTask ? 'pause_requested' : 'none',
+      isTickingRunning: true,
       actionText: activeAction,
       isAgentReview: isVerifying,
+      isRework: isReworkingStage,
     };
   }
 
@@ -545,6 +788,7 @@ export function classifyWorkCard(work) {
     return {
       ...baseCard,
       column: 'attention',
+      attentionCategory: 'approval',
       priorityScore: 500,
       badgeText: isMerge ? 'Git 合并审批' : '人工审批',
       badgeTone: 'warn',
@@ -558,6 +802,30 @@ export function classifyWorkCard(work) {
     };
   }
 
+  // 1b. Unanswered WAITING_USER_INPUT tasks need explicit user reply -> attention
+  const unansweredQTasks = roundTasks.filter(t => t.state === 'WAITING_USER_INPUT' && !isTaskAnsweredWaitingSlot(t));
+  if (unansweredQTasks.length > 0) {
+    const qTask = unansweredQTasks[0];
+    return {
+      ...baseCard,
+      column: 'attention',
+      attentionCategory: 'question',
+      priorityScore: 460,
+      taskId: qTask.taskId || baseCard.taskId,
+      targetSubtaskId: qTask.taskId || null,
+      state: 'WAITING_USER_INPUT',
+      actorText: formatActorText(qTask),
+      badgeText: roundCount > 1 ? `第 ${latestRoundNo} 轮 · 待答复` : '待答复',
+      badgeTone: 'warn',
+      isPendingQuestion: true,
+      attentionReason: oneLine(qTask.pendingQuestion?.question || qTask.waitingReason || '子任务等待你的答复', 80),
+      primaryActionLabel: '前往答复',
+      openHandoff: false,
+      targetRoundNo: latestRoundNo,
+      actionText: deriveQuestionAction(qTask),
+    };
+  }
+
   // 2. Failures or interruptions on current round
   const failedTasks = roundTasks.filter(t => t.state === 'FAILED' || t.state === 'INTERRUPTED');
   if (failedTasks.length > 0) {
@@ -566,6 +834,7 @@ export function classifyWorkCard(work) {
     return {
       ...baseCard,
       column: 'attention',
+      attentionCategory: 'failed',
       priorityScore: 400,
       taskId: firstFailed.taskId || baseCard.taskId,
       state: firstFailed.state,
@@ -583,24 +852,88 @@ export function classifyWorkCard(work) {
     };
   }
 
-  // 3. Running tests or active/unfinished subtasks: keep out of done/待验收 and list concrete waiting items
+  // 3. Running tests or active/paused/slot-waiting subtasks
   const hasActiveTests = activeTests.length > 0;
-  const hasRunningTask = roundTasks.some(t => ['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED'].includes(t.state));
+  const pausedTasks = roundTasks.filter(t => resolveTaskPauseState(t) === 'paused');
+  const pauseRequestedTasks = roundTasks.filter(t => resolveTaskPauseState(t) === 'pause_requested');
+  const resumeWaitingTasks = roundTasks.filter(t => resolveTaskPauseState(t) === 'resume_waiting_slot');
+  const answeredSlotTasks = roundTasks.filter(t => isTaskAnsweredWaitingSlot(t));
+  const activeRunningTasks = roundTasks.filter(t => {
+    if (!['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED'].includes(t.state)) return false;
+    const ps = resolveTaskPauseState(t);
+    return ps !== 'paused' && ps !== 'resume_waiting_slot';
+  });
+  const hasRunningTask = activeRunningTasks.length > 0;
   const hasPendingTask = roundTasks.some(t => ['CREATED', 'READY', 'BLOCKED'].includes(t.state));
   const hasDoneTask = roundTasks.some(t => t.state === 'SUCCEEDED');
 
-  if (hasActiveTests || hasRunningTask || (hasPendingTask && hasDoneTask)) {
-    const badgeText = hasActiveTests && !hasRunningTask
-      ? (roundCount > 1 ? `第 ${latestRoundNo} 轮 · 运行测试中` : '运行测试中')
-      : (roundCount > 1 ? `第 ${latestRoundNo} 轮` : '');
+  // If no actively running tasks/tests, but there is a genuinely PAUSED task -> attention (paused)
+  if (!hasActiveTests && !hasRunningTask && pausedTasks.length > 0) {
+    const pTask = pausedTasks[0];
+    return {
+      ...baseCard,
+      column: 'attention',
+      attentionCategory: 'paused',
+      isPaused: true,
+      pauseState: 'paused',
+      isTickingRunning: false,
+      priorityScore: 360,
+      taskId: pTask.taskId || baseCard.taskId,
+      targetSubtaskId: pTask.taskId || null,
+      actorText: formatActorText(pTask),
+      badgeText: roundCount > 1 ? `第 ${latestRoundNo} 轮 · 已暂停` : '已暂停',
+      badgeTone: 'warn',
+      attentionReason: oneLine(pTask.waitingReason || '已在轮次边界暂停，等待继续或补充要求', 80),
+      primaryActionLabel: '去继续',
+      openHandoff: false,
+      targetRoundNo: latestRoundNo,
+      actionText: oneLine(pTask.waitingReason || '已在轮次边界暂停，可进入子会话继续或补充要求', 100),
+    };
+  }
+
+  if (hasActiveTests || hasRunningTask || answeredSlotTasks.length > 0 || resumeWaitingTasks.length > 0 || (hasPendingTask && hasDoneTask)) {
+    const isPauseReqOnly = !hasActiveTests && hasRunningTask && activeRunningTasks.every(t => resolveTaskPauseState(t) === 'pause_requested');
+    const isAnsweredSlotOnly = !hasActiveTests && !hasRunningTask && answeredSlotTasks.length > 0;
+    const isResumeSlotOnly = !hasActiveTests && !hasRunningTask && !isAnsweredSlotOnly && resumeWaitingTasks.length > 0;
+    const hasRepairActive = activeRunningTasks.some(t => t.kind === 'repair');
+    const hasReviewActive = activeRunningTasks.some(t => t.kind === 'review');
+
+    let badgeText = '';
+    let badgeTone = 'info';
+    if (isPauseReqOnly) {
+      badgeText = roundCount > 1 ? `第 ${latestRoundNo} 轮 · 已请求暂停` : '已请求暂停';
+      badgeTone = 'warn';
+    } else if (isAnsweredSlotOnly) {
+      badgeText = roundCount > 1 ? `第 ${latestRoundNo} 轮 · 已答复等空位` : '已答复 · 等空位';
+    } else if (isResumeSlotOnly) {
+      badgeText = roundCount > 1 ? `第 ${latestRoundNo} 轮 · 等待空位继续` : '等待空位继续';
+    } else if (hasActiveTests && !hasRunningTask) {
+      badgeText = roundCount > 1 ? `第 ${latestRoundNo} 轮 · 运行测试中` : '运行测试中';
+    } else if (hasRepairActive) {
+      badgeText = roundCount > 1 ? `第 ${latestRoundNo} 轮 · 返工修复` : '返工修复';
+    } else if (hasReviewActive) {
+      badgeText = roundCount > 1 ? `第 ${latestRoundNo} 轮 · Agent 审查` : 'Agent 审查';
+    } else {
+      badgeText = roundCount > 1 ? `第 ${latestRoundNo} 轮` : '';
+    }
+
+    let actionText = deriveWaitingSummary(waitingItems, roundTasks);
+    if (pausedTasks.length > 0 && hasRunningTask) {
+      actionText = actionText ? `${actionText} · ${pausedTasks.length} 项已暂停` : `${pausedTasks.length} 项子任务已暂停`;
+    }
+
     return {
       ...baseCard,
       column: 'running',
       priorityScore: 300,
       badgeText,
-      badgeTone: 'info',
-      isAgentReview: roundTasks.some(t => ['RUNNING', 'WAITING_AGENT'].includes(t.state) && t.kind === 'review'),
-      actionText: deriveWaitingSummary(waitingItems, roundTasks),
+      badgeTone,
+      pauseState: isPauseReqOnly ? 'pause_requested' : (isResumeSlotOnly ? 'resume_waiting_slot' : 'none'),
+      isAnsweredWaitingSlot: isAnsweredSlotOnly,
+      isTickingRunning: Boolean(hasActiveTests || hasRunningTask),
+      isAgentReview: hasReviewActive,
+      isRework: hasRepairActive,
+      actionText,
     };
   }
 
@@ -625,6 +958,7 @@ export function classifyWorkCard(work) {
     return {
       ...baseCard,
       column: 'attention',
+      attentionCategory: 'acceptance',
       priorityScore: 300,
       badgeText,
       badgeTone: 'warn',
@@ -655,10 +989,12 @@ export function classifyWorkCard(work) {
     return {
       ...baseCard,
       column: 'attention',
+      attentionCategory: 'acceptance',
       priorityScore: 260,
-      badgeText: `第 ${latestRoundNo} 轮 · 需要修改`,
+      badgeText: `第 ${latestRoundNo} 轮 · 返工待修改`,
       badgeTone: 'warn',
       isHumanAcceptance: true,
+      isRework: true,
       attentionReason: '验收需要修改',
       primaryActionLabel: '查看修改反馈',
       openHandoff: currentDelivery?.workflowMode === 'duo' || currentDelivery?.workflowMode === 'agy_codex_accept',
@@ -673,6 +1009,7 @@ export function classifyWorkCard(work) {
     return {
       ...baseCard,
       column: 'done',
+      isCancelled: true,
       badgeText: '已取消',
       badgeTone: 'neutral',
       actionText: '任务已取消',
@@ -781,7 +1118,16 @@ export function classifyTaskCard(task, planKeyMap = null) {
     blockingDeps,
     isHumanApproval: false,
     isHumanAcceptance: false,
+    isPendingQuestion: false,
+    isAnsweredWaitingSlot: false,
+    isPaused: false,
+    pauseState: 'none',
+    isCancelled: false,
+    isTickingRunning: false,
+    attentionCategory: null,
+    targetSubtaskId: task.taskId || null,
     isAgentReview: isReview,
+    isRework: kind === 'repair',
     isFailure: false,
     pendingApproval: pendingAp,
     pendingApprovalId: pendingAp?.id || null,
@@ -792,6 +1138,7 @@ export function classifyTaskCard(task, planKeyMap = null) {
     return {
       ...baseCard,
       column: 'attention',
+      attentionCategory: 'approval',
       priorityScore: 500,
       badgeText: '人工审批',
       badgeTone: 'warn',
@@ -804,11 +1151,39 @@ export function classifyTaskCard(task, planKeyMap = null) {
     };
   }
 
+  if (state === 'WAITING_USER_INPUT') {
+    if (isTaskAnsweredWaitingSlot(task)) {
+      return {
+        ...baseCard,
+        column: 'running',
+        priorityScore: 290,
+        badgeText: '已答复 · 等空位',
+        badgeTone: 'info',
+        isAnsweredWaitingSlot: true,
+        isTickingRunning: false,
+        actionText: oneLine(task?.waitingReason || '已收到答复，等待并发空位后继续', 100),
+      };
+    }
+    return {
+      ...baseCard,
+      column: 'attention',
+      attentionCategory: 'question',
+      priorityScore: 460,
+      badgeText: '待答复',
+      badgeTone: 'warn',
+      isPendingQuestion: true,
+      targetSubtaskId: task.taskId,
+      primaryActionLabel: '前往答复',
+      actionText: deriveQuestionAction(task),
+    };
+  }
+
   if (state === 'FAILED' || state === 'INTERRUPTED') {
     const isInterrupted = state === 'INTERRUPTED';
     return {
       ...baseCard,
       column: 'attention',
+      attentionCategory: 'failed',
       priorityScore: 400,
       badgeText: isInterrupted ? '中断待核查' : '执行失败',
       badgeTone: 'danger',
@@ -816,18 +1191,56 @@ export function classifyTaskCard(task, planKeyMap = null) {
       isAgentReview: isReview,
       isFailure: true,
       pendingApprovalId: null,
+      primaryActionLabel: '查看失败任务',
       actionText: deriveFailureAction(task, isInterrupted),
     };
   }
 
   if (state === 'RUNNING' || state === 'WAITING_AGENT' || state === 'CANCEL_REQUESTED') {
+    const pauseState = resolveTaskPauseState(task);
+    if (pauseState === 'paused') {
+      return {
+        ...baseCard,
+        column: 'attention',
+        attentionCategory: 'paused',
+        isPaused: true,
+        pauseState: 'paused',
+        isTickingRunning: false,
+        targetSubtaskId: task.taskId,
+        priorityScore: 360,
+        badgeText: '已暂停',
+        badgeTone: 'warn',
+        primaryActionLabel: '去继续',
+        actionText: oneLine(task?.waitingReason || '已在轮次边界暂停，可进入子会话继续或补充要求', 100),
+      };
+    }
+    if (pauseState === 'resume_waiting_slot') {
+      return {
+        ...baseCard,
+        column: 'running',
+        pauseState: 'resume_waiting_slot',
+        isTickingRunning: false,
+        priorityScore: 280,
+        badgeText: '等待空位继续',
+        badgeTone: 'info',
+        actionText: '已请求继续，等待并发空位后沿原会话恢复',
+      };
+    }
     let badgeText = '';
     let badgeTone = 'info';
-    if (state === 'CANCEL_REQUESTED') {
+    let actionText = deriveRunningAction(task);
+    if (pauseState === 'pause_requested') {
+      badgeText = '已请求暂停';
+      badgeTone = 'warn';
+      actionText = '已请求暂停，当前轮次结束后生效';
+    } else if (state === 'CANCEL_REQUESTED') {
       badgeText = '确认停止中';
       badgeTone = 'warn';
     } else if (isReview) {
       badgeText = 'Agent 审查';
+      badgeTone = 'info';
+    } else if (kind === 'repair') {
+      badgeText = '返工修复';
       badgeTone = 'info';
     } else if (state === 'WAITING_AGENT') {
       badgeText = '等待 Agent';
@@ -835,14 +1248,16 @@ export function classifyTaskCard(task, planKeyMap = null) {
     return {
       ...baseCard,
       column: 'running',
-      priorityScore: state === 'CANCEL_REQUESTED' ? 350 : 300,
+      pauseState,
+      isTickingRunning: true,
+      priorityScore: state === 'CANCEL_REQUESTED' ? 350 : (pauseState === 'pause_requested' ? 320 : 300),
       badgeText,
       badgeTone,
       isHumanApproval: false,
       isAgentReview: isReview,
       isFailure: false,
       pendingApprovalId: null,
-      actionText: deriveRunningAction(task),
+      actionText,
     };
   }
 
@@ -850,6 +1265,7 @@ export function classifyTaskCard(task, planKeyMap = null) {
     return {
       ...baseCard,
       column: 'running',
+      isTickingRunning: true,
       priorityScore: 310,
       badgeText: '运行测试中',
       badgeTone: 'info',
@@ -912,6 +1328,7 @@ export function classifyTaskCard(task, planKeyMap = null) {
   return {
     ...baseCard,
     column: 'done',
+    isCancelled,
     badgeText,
     badgeTone,
     isHumanApproval: false,
@@ -992,6 +1409,7 @@ export function buildBoardViewModel(
     kindFilter = 'all',
     hideDone = false,
     columnFilter = 'all',
+    attentionFilter = 'all',
     fuzzyMatch = null,
     nowMs = Date.now(),
   } = {},
@@ -1046,14 +1464,32 @@ export function buildBoardViewModel(
     total: scopedCards.length,
     todo: 0,
     running: 0,
+    tickingRunning: 0,
     attention: 0,
     done: 0,
+    cancelled: 0,
     todayDone: 0,
+    attentionBreakdown: {
+      question: 0,
+      approval: 0,
+      failed: 0,
+      paused: 0,
+      acceptance: 0,
+    },
   };
   const agentMap = new Map();
   for (const card of scopedCards) {
     summary[card.column] += 1;
-    if (card.column === 'done' && isSameLocalDay(card.endedAtMs ?? card.updatedAtMs ?? card.createdAtMs, nowMs)) {
+    if (card.column === 'running' && card.isTickingRunning !== false) {
+      summary.tickingRunning += 1;
+    }
+    if (card.isCancelled) {
+      summary.cancelled += 1;
+    }
+    if (card.column === 'attention' && card.attentionCategory && Object.hasOwn(summary.attentionBreakdown, card.attentionCategory)) {
+      summary.attentionBreakdown[card.attentionCategory] += 1;
+    }
+    if (card.column === 'done' && !card.isCancelled && isSameLocalDay(card.endedAtMs ?? card.updatedAtMs ?? card.createdAtMs, nowMs)) {
       summary.todayDone += 1;
     }
     if (card.agentKey && !agentMap.has(card.agentKey)) {
@@ -1068,6 +1504,9 @@ export function buildBoardViewModel(
   let filteredCount = 0;
 
   const filteredCards = scopedCards.filter(card => {
+    if (attentionFilter && attentionFilter !== 'all') {
+      if (card.column !== 'attention' || card.attentionCategory !== attentionFilter) return false;
+    }
     if (hideDone && card.column === 'done' && columnFilter !== 'done') return false;
     if (columnFilter && columnFilter !== 'all' && card.column !== columnFilter) return false;
     if (agentFilter && agentFilter !== 'all' && card.agentKey !== agentFilter) return false;
