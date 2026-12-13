@@ -1,4 +1,5 @@
 import { fork } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
@@ -23,6 +24,10 @@ import {
   ORCHESTRATION_TASK_QUESTION_INSTRUCTION,
   TASK_QUESTION_ANSWER_MAX_LENGTH,
 } from './task-question-protocol.mjs';
+import {
+  MAX_TASK_FOLLOWUP_ROUNDS,
+  validateTaskFollowupText,
+} from './task-control-protocol.mjs';
 import { ORCHESTRATION_REVIEW_VERDICT_INSTRUCTION } from './review-outcome.mjs';
 import {
   DEFAULT_RUNTIME_MODE,
@@ -148,13 +153,22 @@ const workers = new Map();
 const pendingPermissionApprovals = new Map();
 const pendingTaskQuestions = new Map();
 const queuedAnsweredResumes = new Map();
+const queuedControlResumes = new Map();
 const slotDrainSubscribedStores = new WeakSet();
 export const sessionPermissionGrants = new SessionPermissionGrants();
+
+const SETTLED_CONTROL_RUN_STATUSES = new Set([
+  'COMPLETED',
+  'CANCELLED',
+  'CANCELLING',
+  'APPROVAL_REJECTED',
+  'REPAIR_LIMIT_REACHED',
+]);
 
 export function getActiveWorkerCount() {
   let count = 0;
   for (const w of workers.values()) {
-    if (!w.waitingUserQuestion) count += 1;
+    if (!w.waitingUserQuestion && !w.pausedAtBoundary) count += 1;
   }
   return count;
 }
@@ -182,6 +196,7 @@ export function shutdownAllWorkers() {
   pendingPermissionApprovals.clear();
   pendingTaskQuestions.clear();
   queuedAnsweredResumes.clear();
+  queuedControlResumes.clear();
   if (count > 0) {
     logger.info('executor', `Shutdown terminated ${count} active worker(s)`);
   }
@@ -222,47 +237,111 @@ function deliverAnswerToLiveWorker(store, { worker, questionId, taskId, attemptI
   }
 }
 
-export function drainQueuedAnsweredResumes(store) {
-  if (!store || queuedAnsweredResumes.size === 0) return 0;
+function failPendingFollowup(store, worker, reason, { unconfirmed = false } = {}) {
+  if (!worker?.queuedFollowup) return false;
+  const qf = worker.queuedFollowup;
+  worker.queuedFollowup = null;
+  if (!['queued', 'delivering', 'queued_for_slot'].includes(qf.status)) return false;
+  const isUnconfirmed = Boolean(unconfirmed || qf.status === 'delivering');
+  const outcomeStatus = isUnconfirmed ? 'unconfirmed' : 'failed';
+  const defaultReason = isUnconfirmed
+    ? '已向原会话发出补充要求，但执行进程在收到 ACP 响应确认前断开，送达状态未确认（不会自动重发）。'
+    : '补充要求未送达。';
+  const safeReason = redactText(String(reason || defaultReason)).trim();
+  const updatedAt = new Date().toISOString();
+  worker.lastReceipt = {
+    directiveId: qf.directiveId,
+    status: outcomeStatus,
+    unconfirmed: isUnconfirmed,
+    textPreview: qf.preview,
+    turnNo: qf.turnNo ?? worker.turnNo ?? 1,
+    reason: safeReason,
+    updatedAt,
+  };
+  try {
+    store.event(
+      worker.taskId,
+      worker.attempt,
+      'task.control_followup_failed',
+      {
+        directiveId: qf.directiveId,
+        text: qf.safeText,
+        status: outcomeStatus,
+        unconfirmed: isUnconfirmed,
+        reason: safeReason,
+        turnNo: qf.turnNo ?? worker.turnNo ?? 1,
+        sessionRef: worker.sessionRef ?? null,
+      },
+      { runId: worker.runId },
+    );
+  } catch {}
+  return true;
+}
+
+function deliverTurnBoundaryDecision(store, worker, { requestId, action, directive = null }) {
+  try {
+    worker.child.send({
+      type: 'turn_boundary_decision',
+      requestId,
+      action,
+      ...(directive ? { directiveId: directive.directiveId, instruction: directive.text } : {}),
+    });
+    return true;
+  } catch {
+    if (directive) {
+      failPendingFollowup(store, worker, '原执行进程连接已断开，补充要求未送达（不会自动重发）。');
+    }
+    try {
+      store.complete(
+        worker.taskId,
+        worker.attempt,
+        'INTERRUPTED',
+        '向原执行进程交接控制指令失败（进程连接已断开），任务已标记为中断待核查（不会自动重执行）。',
+      );
+    } catch {}
+    return false;
+  }
+}
+
+function drainQueuedControlResumes(store) {
+  if (!store || queuedControlResumes.size === 0) return 0;
   let resumedCount = 0;
-  for (const [taskId, entry] of [...queuedAnsweredResumes.entries()]) {
+  for (const [taskId, entry] of [...queuedControlResumes.entries()]) {
     if (entry.store !== store) continue;
     const worker = workers.get(taskId);
     const workerAlive = Boolean(
       worker &&
       !worker.stopping &&
       worker.attempt === entry.attemptId &&
+      worker.pausedAtBoundary &&
+      worker.pausedAtBoundary.requestId === entry.boundaryRequestId &&
       worker.child?.connected,
     );
     if (!workerAlive) {
-      queuedAnsweredResumes.delete(taskId);
-      const lostReason = '已收到答复但原执行进程在等待并发空位期间退出，任务已标记为中断待核查（不会自动重执行）。';
-      try {
-        store.markTaskQuestionInterrupted(entry.questionId, lostReason);
-        const t = store.get(taskId);
-        if (t.state === 'WAITING_USER_INPUT') {
-          if (t.attemptId) store.complete(taskId, t.attemptId, 'INTERRUPTED', lostReason);
-          else store.transitionTask(taskId, 'INTERRUPTED', { waitingReason: null });
-        }
-      } catch {}
+      queuedControlResumes.delete(taskId);
+      if (worker) {
+        worker.queuedForControlSlot = false;
+        failPendingFollowup(store, worker, '原执行进程在等待并发空位期间退出，补充要求未送达（不会自动重发）。');
+      }
       continue;
     }
 
     let claim;
     try {
-      claim = store.claimSlotForAnsweredTask({
+      claim = store.claimSlotForPausedTask({
         taskId,
         attemptId: entry.attemptId,
-        questionId: entry.questionId,
         maxConcurrency: entry.maxConcurrency,
+        forFinishOnly: false,
       });
     } catch {
-      queuedAnsweredResumes.delete(taskId);
+      queuedControlResumes.delete(taskId);
       continue;
     }
 
     if (claim?.stale) {
-      queuedAnsweredResumes.delete(taskId);
+      queuedControlResumes.delete(taskId);
+      worker.queuedForControlSlot = false;
       continue;
     }
     if (!claim?.claimed) {
@@ -270,14 +349,47 @@ export function drainQueuedAnsweredResumes(store) {
       break;
     }
 
-    queuedAnsweredResumes.delete(taskId);
-    if (deliverAnswerToLiveWorker(store, {
-      worker,
-      questionId: entry.questionId,
-      taskId,
-      attemptId: entry.attemptId,
-      requestId: entry.requestId,
-      answer: entry.answer,
+    queuedControlResumes.delete(taskId);
+    const boundary = worker.pausedAtBoundary;
+    worker.pausedAtBoundary = null;
+    worker.queuedForControlSlot = false;
+    worker.resumeTimer?.();
+    const directive = worker.queuedFollowup && ['queued', 'queued_for_slot'].includes(worker.queuedFollowup.status)
+      ? worker.queuedFollowup
+      : null;
+    if (directive) {
+      directive.status = 'delivering';
+      worker.lastReceipt = {
+        directiveId: directive.directiveId,
+        status: 'delivering',
+        textPreview: directive.preview,
+        turnNo: boundary.turnNo,
+        reason: null,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+    try {
+      store.event(
+        taskId,
+        entry.attemptId,
+        'task.control_resumed',
+        {
+          requestId: randomUUID(),
+          turnNo: boundary.turnNo,
+          mode: directive ? 'followup' : 'finish',
+          directiveId: directive?.directiveId ?? null,
+          queuedForSlot: false,
+          resumedFromSlotQueue: true,
+          sessionRef: worker.sessionRef ?? null,
+        },
+        { runId: entry.runId },
+      );
+    } catch {}
+
+    if (deliverTurnBoundaryDecision(store, worker, {
+      requestId: boundary.requestId,
+      action: directive ? 'followup' : 'finish',
+      directive,
     })) {
       resumedCount += 1;
     }
@@ -285,13 +397,82 @@ export function drainQueuedAnsweredResumes(store) {
   return resumedCount;
 }
 
+export function drainQueuedAnsweredResumes(store) {
+  if (!store) return 0;
+  let resumedCount = 0;
+  if (queuedAnsweredResumes.size > 0) {
+    for (const [taskId, entry] of [...queuedAnsweredResumes.entries()]) {
+      if (entry.store !== store) continue;
+      const worker = workers.get(taskId);
+      const workerAlive = Boolean(
+        worker &&
+        !worker.stopping &&
+        worker.attempt === entry.attemptId &&
+        worker.child?.connected,
+      );
+      if (!workerAlive) {
+        queuedAnsweredResumes.delete(taskId);
+        const lostReason = '已收到答复但原执行进程在等待并发空位期间退出，任务已标记为中断待核查（不会自动重执行）。';
+        try {
+          store.markTaskQuestionInterrupted(entry.questionId, lostReason);
+          const t = store.get(taskId);
+          if (t.state === 'WAITING_USER_INPUT') {
+            if (t.attemptId) store.complete(taskId, t.attemptId, 'INTERRUPTED', lostReason);
+            else store.transitionTask(taskId, 'INTERRUPTED', { waitingReason: null });
+          }
+        } catch {}
+        continue;
+      }
+
+      let claim;
+      try {
+        claim = store.claimSlotForAnsweredTask({
+          taskId,
+          attemptId: entry.attemptId,
+          questionId: entry.questionId,
+          maxConcurrency: entry.maxConcurrency,
+        });
+      } catch {
+        queuedAnsweredResumes.delete(taskId);
+        continue;
+      }
+
+      if (claim?.stale) {
+        queuedAnsweredResumes.delete(taskId);
+        continue;
+      }
+      if (!claim?.claimed) {
+        // Concurrency cap is still full; preserve FIFO order and wait for next slot release.
+        break;
+      }
+
+      queuedAnsweredResumes.delete(taskId);
+      if (deliverAnswerToLiveWorker(store, {
+        worker,
+        questionId: entry.questionId,
+        taskId,
+        attemptId: entry.attemptId,
+        requestId: entry.requestId,
+        answer: entry.answer,
+      })) {
+        resumedCount += 1;
+      }
+    }
+  }
+  resumedCount += drainQueuedControlResumes(store);
+  return resumedCount;
+}
+
 function ensureSlotDrainListener(store) {
   if (!store || typeof store.subscribe !== 'function' || slotDrainSubscribedStores.has(store)) return;
   slotDrainSubscribedStores.add(store);
   store.subscribe(evt => {
-    if (evt?.type !== 'task.updated') return;
-    if (!['SUCCEEDED', 'FAILED', 'INTERRUPTED', 'CANCELLED', 'WAITING_USER_INPUT'].includes(evt.payload?.state)) return;
-    if (queuedAnsweredResumes.size === 0) return;
+    const isSlotReleaseEvent = Boolean(
+      (evt?.type === 'task.updated' && ['SUCCEEDED', 'FAILED', 'INTERRUPTED', 'CANCELLED', 'WAITING_USER_INPUT'].includes(evt.payload?.state))
+      || evt?.type === 'task.control_paused',
+    );
+    if (!isSlotReleaseEvent) return;
+    if (queuedAnsweredResumes.size === 0 && queuedControlResumes.size === 0) return;
     queueMicrotask(() => {
       try { drainQueuedAnsweredResumes(store); } catch {}
     });
@@ -479,6 +660,860 @@ export function answerTaskQuestion(store, {
   };
 }
 
+function formatWorkerControlStateDto({
+  conversationId,
+  runId,
+  taskId,
+  task = null,
+  worker = null,
+  supported = false,
+  reasonCode = null,
+  reasonText = '',
+}) {
+  if (!supported || !worker || !task) {
+    return {
+      supported: false,
+      deliveryMode: 'none',
+      realtimeSteerSupported: false,
+      reasonCode: reasonCode || 'unavailable',
+      reasonText: reasonText || '当前任务暂不支持会话内补充要求或暂停。',
+      conversationId: conversationId || null,
+      runId: runId || task?.runId || null,
+      taskId: taskId || task?.taskId || null,
+      attemptId: task?.attemptId || null,
+      taskVersion: task?.version ?? null,
+      sessionRef: task?.sessionRef || null,
+      turnNo: 1,
+      followupRounds: 0,
+      maxFollowupRounds: MAX_TASK_FOLLOWUP_ROUNDS,
+      pauseState: 'none',
+      canSendFollowup: false,
+      canPause: false,
+      canCancelPauseRequest: false,
+      canResume: false,
+      pendingFollowup: null,
+      lastReceipt: worker?.lastReceipt ? { ...worker.lastReceipt } : null,
+    };
+  }
+
+  const pauseState = worker.queuedForControlSlot
+    ? 'resume_waiting_slot'
+    : (worker.pausedAtBoundary
+      ? 'paused'
+      : (worker.pauseRequested ? 'pause_requested' : 'none'));
+  const pendingFollowup = worker.queuedFollowup
+    ? {
+        directiveId: worker.queuedFollowup.directiveId,
+        status: worker.queuedFollowup.status,
+        textPreview: worker.queuedFollowup.preview,
+        createdAt: worker.queuedFollowup.createdAt,
+        turnNo: worker.queuedFollowup.turnNo,
+      }
+    : null;
+
+  return {
+    supported: true,
+    deliveryMode: 'turn_boundary',
+    realtimeSteerSupported: false,
+    reasonCode: null,
+    reasonText: '',
+    conversationId,
+    runId,
+    taskId,
+    attemptId: worker.attempt,
+    taskVersion: task.version,
+    sessionRef: worker.sessionRef || task.sessionRef || null,
+    turnNo: worker.turnNo || 1,
+    followupRounds: worker.followupRounds || 0,
+    maxFollowupRounds: MAX_TASK_FOLLOWUP_ROUNDS,
+    pauseState,
+    canSendFollowup: !pendingFollowup && !worker.queuedForControlSlot && (worker.followupRounds || 0) < MAX_TASK_FOLLOWUP_ROUNDS,
+    canPause: pauseState === 'none',
+    canCancelPauseRequest: pauseState === 'pause_requested',
+    canResume: pauseState === 'paused',
+    pendingFollowup,
+    lastReceipt: worker.lastReceipt ? { ...worker.lastReceipt } : null,
+  };
+}
+
+function inspectControlTarget(store, { conversationId, runId, taskId } = {}) {
+  const cleanConvId = typeof conversationId === 'string' ? conversationId.trim() : '';
+  const cleanRunId = typeof runId === 'string' ? runId.trim() : '';
+  const cleanTaskId = typeof taskId === 'string' ? taskId.trim() : '';
+
+  if (!cleanConvId || !cleanRunId || !cleanTaskId) {
+    return {
+      ok: false,
+      code: 'TASK_CONTROL_INVALID_TARGET',
+      reasonCode: 'invalid_target',
+      reasonText: '缺少会话、运行或任务标识，无法确认目标。',
+      task: null,
+      worker: null,
+    };
+  }
+
+  const convRow = store.db
+    .prepare('SELECT id, archived, latest_run_id FROM sa_conversations WHERE id=?')
+    .get(cleanConvId);
+  if (!convRow || convRow.archived === 1) {
+    return {
+      ok: false,
+      code: 'TASK_CONTROL_CONVERSATION_INVALID',
+      reasonCode: 'conversation_invalid',
+      reasonText: '目标会话不存在或已归档，无法发送补充要求或暂停。',
+      task: null,
+      worker: null,
+    };
+  }
+
+  const runRow = store.db
+    .prepare('SELECT id, conversation, status, workflow_mode FROM sa_runs WHERE id=?')
+    .get(cleanRunId);
+  if (!runRow) {
+    return {
+      ok: false,
+      code: 'TASK_CONTROL_RUN_NOT_FOUND',
+      reasonCode: 'run_not_found',
+      reasonText: '未找到目标协作运行。',
+      task: null,
+      worker: null,
+    };
+  }
+  if (runRow.conversation !== cleanConvId) {
+    return {
+      ok: false,
+      code: 'TASK_CONTROL_CONVERSATION_MISMATCH',
+      reasonCode: 'conversation_mismatch',
+      reasonText: '会话与协作运行不匹配，已拒绝跨会话操作。',
+      task: null,
+      worker: null,
+    };
+  }
+  if (convRow.latest_run_id && convRow.latest_run_id !== cleanRunId) {
+    return {
+      ok: false,
+      code: 'TASK_CONTROL_HISTORICAL_RUN',
+      reasonCode: 'historical_run',
+      reasonText: '历史轮次仅支持只读回放，不可发送补充要求或暂停。',
+      task: null,
+      worker: null,
+    };
+  }
+  if (runRow.workflow_mode !== WORKFLOW_MODE_ORCHESTRATION) {
+    return {
+      ok: false,
+      code: 'TASK_CONTROL_NOT_ORCHESTRATION',
+      reasonCode: 'not_orchestration',
+      reasonText: '仅原生 /orchestration 多智能体协作任务支持会话内补充要求与暂停。',
+      task: null,
+      worker: null,
+    };
+  }
+  if (SETTLED_CONTROL_RUN_STATUSES.has(runRow.status)) {
+    return {
+      ok: false,
+      code: 'TASK_CONTROL_RUN_SETTLED',
+      reasonCode: 'run_settled',
+      reasonText: '当前协作运行已结束或正在取消，不可再发送补充要求或暂停。',
+      task: null,
+      worker: null,
+    };
+  }
+
+  let task;
+  try {
+    task = store.get(cleanTaskId);
+  } catch {
+    return {
+      ok: false,
+      code: 'TASK_CONTROL_TASK_NOT_FOUND',
+      reasonCode: 'task_not_found',
+      reasonText: '未找到目标子任务。',
+      task: null,
+      worker: null,
+    };
+  }
+
+  if (task.runId !== cleanRunId) {
+    return {
+      ok: false,
+      code: 'TASK_CONTROL_ASSOCIATION_MISMATCH',
+      reasonCode: 'association_mismatch',
+      reasonText: '任务与当前运行不匹配，已拒绝操作。',
+      task,
+      worker: null,
+    };
+  }
+  if (task.kind === 'merge') {
+    return {
+      ok: false,
+      code: 'TASK_CONTROL_UNSUPPORTED_KIND',
+      reasonCode: 'unsupported_kind',
+      reasonText: '合并任务不支持会话内补充要求或暂停。',
+      task,
+      worker: null,
+    };
+  }
+  if (task.state === 'WAITING_USER_INPUT') {
+    return {
+      ok: false,
+      code: 'TASK_CONTROL_QUESTION_PRIORITY',
+      reasonCode: 'waiting_question',
+      reasonText: '当前任务存在待答复提问，请优先在上方答复原提问。',
+      task,
+      worker: workers.get(cleanTaskId) || null,
+    };
+  }
+  if (task.state === 'WAITING_APPROVAL') {
+    return {
+      ok: false,
+      code: 'TASK_CONTROL_APPROVAL_PRIORITY',
+      reasonCode: 'waiting_approval',
+      reasonText: '当前任务等待人工审批，请先在主会话完成审批后再操作。',
+      task,
+      worker: workers.get(cleanTaskId) || null,
+    };
+  }
+  if (task.state !== 'RUNNING') {
+    const settled = ['SUCCEEDED', 'FAILED', 'INTERRUPTED', 'CANCELLED'].includes(task.state);
+    return {
+      ok: false,
+      code: 'TASK_CONTROL_TASK_NOT_ACTIVE',
+      reasonCode: settled ? 'task_settled' : 'task_not_running',
+      reasonText: settled
+        ? '任务已结束，仅支持只读查看。'
+        : '任务尚未进入执行中状态，暂不可发送补充要求或暂停。',
+      task,
+      worker: workers.get(cleanTaskId) || null,
+    };
+  }
+
+  const worker = workers.get(cleanTaskId) || null;
+  const workerValid = Boolean(
+    worker &&
+    worker.taskId === cleanTaskId &&
+    worker.runId === cleanRunId &&
+    worker.conversationId === cleanConvId &&
+    worker.attempt === task.attemptId &&
+    worker.allowTaskControl === true &&
+    !worker.stopping &&
+    !worker.waitingUserQuestion &&
+    worker.child?.connected === true,
+  );
+  if (!workerValid) {
+    return {
+      ok: false,
+      code: 'TASK_CONTROL_WORKER_UNAVAILABLE',
+      reasonCode: 'worker_unavailable',
+      reasonText: '当前未检测到可精确送达的活动 ACP 执行进程，已禁用操作（不会降级转交 Lead 或另开会话）。',
+      task,
+      worker: null,
+    };
+  }
+
+  return {
+    ok: true,
+    conversationId: cleanConvId,
+    runId: cleanRunId,
+    taskId: cleanTaskId,
+    task,
+    worker,
+  };
+}
+
+function recordWorkerIdempotentResult(worker, clientRequestId, result) {
+  if (!worker || typeof clientRequestId !== 'string' || !clientRequestId.trim()) return;
+  const key = clientRequestId.trim().slice(0, 128);
+  worker.handledClientRequestIds.set(key, result);
+  if (worker.handledClientRequestIds.size > 64) {
+    const oldest = worker.handledClientRequestIds.keys().next().value;
+    if (oldest !== undefined) worker.handledClientRequestIds.delete(oldest);
+  }
+}
+
+function getWorkerIdempotentResult(worker, clientRequestId) {
+  if (!worker || typeof clientRequestId !== 'string' || !clientRequestId.trim()) return null;
+  const key = clientRequestId.trim().slice(0, 128);
+  return worker.handledClientRequestIds.get(key) || null;
+}
+
+function validateMutationControlTarget(store, {
+  conversationId,
+  runId,
+  taskId,
+  attemptId,
+  expectedVersion,
+  clientRequestId = null,
+} = {}) {
+  const inspected = inspectControlTarget(store, { conversationId, runId, taskId });
+  if (!inspected.ok) {
+    const err = new Error(inspected.reasonText);
+    err.code = inspected.code;
+    throw err;
+  }
+
+  const { task, worker } = inspected;
+  const cleanAttemptId = typeof attemptId === 'string' ? attemptId.trim() : '';
+  if (!cleanAttemptId || task.attemptId !== cleanAttemptId || worker.attempt !== cleanAttemptId) {
+    const err = new Error('执行轮次（attempt）已变化或不匹配，已拒绝过期操作。');
+    err.code = 'TASK_CONTROL_ATTEMPT_MISMATCH';
+    throw err;
+  }
+
+  // Idempotent replay check happens BEFORE expectedVersion mismatch so rapid duplicate clicks
+  // with the same clientRequestId cleanly deduplicate even if version incremented on the first click.
+  const prior = getWorkerIdempotentResult(worker, clientRequestId);
+  if (prior) {
+    return {
+      ...inspected,
+      deduplicatedResult: {
+        ...prior,
+        deduplicated: true,
+        controlState: formatWorkerControlStateDto({
+          conversationId: inspected.conversationId,
+          runId: inspected.runId,
+          taskId: inspected.taskId,
+          task: store.get(inspected.taskId),
+          worker,
+          supported: true,
+        }),
+      },
+    };
+  }
+
+  if (!Number.isInteger(expectedVersion) || task.version !== expectedVersion) {
+    const err = new Error(`任务状态版本已更新（期望 v${expectedVersion ?? '?'}，当前 v${task.version}），请刷新后重试。`);
+    err.code = 'TASK_CONTROL_VERSION_CONFLICT';
+    throw err;
+  }
+
+  return { ...inspected, deduplicatedResult: null };
+}
+
+/**
+ * Authoritative read-only inspection of whether a specific sub-agent task currently supports
+ * targeted turn-boundary follow-up / cooperative pause / resume.
+ */
+export function getTaskControlState(store, { conversationId, runId, taskId } = {}) {
+  const inspected = inspectControlTarget(store, { conversationId, runId, taskId });
+  if (!inspected.ok) {
+    return formatWorkerControlStateDto({
+      conversationId,
+      runId,
+      taskId,
+      task: inspected.task,
+      worker: inspected.worker,
+      supported: false,
+      reasonCode: inspected.reasonCode,
+      reasonText: inspected.reasonText,
+    });
+  }
+  return formatWorkerControlStateDto({
+    conversationId: inspected.conversationId,
+    runId: inspected.runId,
+    taskId: inspected.taskId,
+    task: inspected.task,
+    worker: inspected.worker,
+    supported: true,
+  });
+}
+
+function resumeParkedWorker(store, {
+  worker,
+  conversationId,
+  runId,
+  taskId,
+  attemptId,
+  maxConcurrency = undefined,
+}) {
+  const boundary = worker.pausedAtBoundary;
+  if (!boundary) {
+    const err = new Error('当前任务未处于轮次边界暂停状态。');
+    err.code = 'TASK_CONTROL_NOT_PAUSED';
+    throw err;
+  }
+
+  const directive = worker.queuedFollowup && worker.queuedFollowup.status === 'queued'
+    ? worker.queuedFollowup
+    : null;
+  const effMaxConcurrency = maxConcurrency ?? store.policy?.maxConcurrency;
+
+  if (!directive) {
+    // Resume WITHOUT new input -> finish cleanly at current turn boundary with ZERO extra paid prompt.
+    const claim = store.claimSlotForPausedTask({
+      taskId,
+      attemptId,
+      maxConcurrency: effMaxConcurrency,
+      forFinishOnly: true,
+    });
+    if (claim?.stale) {
+      const err = new Error('任务暂停状态已过期，无法继续。');
+      err.code = 'TASK_CONTROL_NOT_PAUSED';
+      throw err;
+    }
+    worker.pausedAtBoundary = null;
+    worker.queuedForControlSlot = false;
+    worker.resumeTimer?.();
+    store.event(
+      taskId,
+      attemptId,
+      'task.control_resumed',
+      {
+        requestId: randomUUID(),
+        turnNo: boundary.turnNo,
+        mode: 'finish',
+        directiveId: null,
+        queuedForSlot: false,
+        sessionRef: worker.sessionRef ?? null,
+      },
+      { runId },
+    );
+    if (!deliverTurnBoundaryDecision(store, worker, {
+      requestId: boundary.requestId,
+      action: 'finish',
+      directive: null,
+    })) {
+      const err = new Error('原执行进程连接已断开，未能恢复任务，任务已标记为中断待核查。');
+      err.code = 'TASK_CONTROL_DELIVERY_FAILED';
+      throw err;
+    }
+    return {
+      ok: true,
+      mode: 'finish',
+      directiveId: null,
+      queuedForSlot: false,
+      status: 'finishing',
+      controlState: getTaskControlState(store, { conversationId, runId, taskId }),
+    };
+  }
+
+  // Resume WITH follow-up -> strictly enforce global concurrency slot limit.
+  const claim = store.claimSlotForPausedTask({
+    taskId,
+    attemptId,
+    maxConcurrency: effMaxConcurrency,
+    forFinishOnly: false,
+  });
+  if (claim?.stale) {
+    const err = new Error('任务暂停状态已过期，无法继续。');
+    err.code = 'TASK_CONTROL_NOT_PAUSED';
+    throw err;
+  }
+  if (!claim?.claimed) {
+    worker.queuedForControlSlot = true;
+    directive.status = 'queued_for_slot';
+    worker.lastReceipt = {
+      directiveId: directive.directiveId,
+      status: 'queued_for_slot',
+      textPreview: directive.preview,
+      turnNo: boundary.turnNo,
+      reason: null,
+      updatedAt: new Date().toISOString(),
+    };
+    ensureSlotDrainListener(store);
+    queuedControlResumes.set(taskId, {
+      store,
+      taskId,
+      runId,
+      attemptId,
+      boundaryRequestId: boundary.requestId,
+      maxConcurrency: effMaxConcurrency,
+    });
+    store.event(
+      taskId,
+      attemptId,
+      'task.control_resumed',
+      {
+        requestId: randomUUID(),
+        turnNo: boundary.turnNo,
+        mode: 'followup',
+        directiveId: directive.directiveId,
+        queuedForSlot: true,
+        sessionRef: worker.sessionRef ?? null,
+      },
+      { runId },
+    );
+    drainQueuedAnsweredResumes(store);
+    const stillQueued = queuedControlResumes.has(taskId);
+    return {
+      ok: true,
+      mode: 'followup',
+      directiveId: directive.directiveId,
+      queuedForSlot: stillQueued,
+      status: stillQueued ? 'queued_for_slot' : (directive.status || 'delivering'),
+      controlState: getTaskControlState(store, { conversationId, runId, taskId }),
+    };
+  }
+
+  worker.pausedAtBoundary = null;
+  worker.queuedForControlSlot = false;
+  worker.resumeTimer?.();
+  directive.status = 'delivering';
+  worker.lastReceipt = {
+    directiveId: directive.directiveId,
+    status: 'delivering',
+    textPreview: directive.preview,
+    turnNo: boundary.turnNo,
+    reason: null,
+    updatedAt: new Date().toISOString(),
+  };
+  store.event(
+    taskId,
+    attemptId,
+    'task.control_resumed',
+    {
+      requestId: randomUUID(),
+      turnNo: boundary.turnNo,
+      mode: 'followup',
+      directiveId: directive.directiveId,
+      queuedForSlot: false,
+      sessionRef: worker.sessionRef ?? null,
+    },
+    { runId },
+  );
+  if (!deliverTurnBoundaryDecision(store, worker, {
+    requestId: boundary.requestId,
+    action: 'followup',
+    directive,
+  })) {
+    const err = new Error('原执行进程连接已断开，补充要求未送达，任务已标记为中断待核查。');
+    err.code = 'TASK_CONTROL_DELIVERY_FAILED';
+    throw err;
+  }
+  return {
+    ok: true,
+    mode: 'followup',
+    directiveId: directive.directiveId,
+    queuedForSlot: false,
+    status: 'delivering',
+    controlState: getTaskControlState(store, { conversationId, runId, taskId }),
+  };
+}
+
+/**
+ * Authoritative main-process handler for queuing a turn-boundary supplemental instruction
+ * to one exact live `/orchestration` ACP sub-agent worker.
+ */
+export function queueTaskFollowup(store, {
+  conversationId,
+  runId,
+  taskId,
+  attemptId,
+  expectedVersion,
+  clientRequestId = null,
+  text,
+  maxConcurrency = undefined,
+} = {}) {
+  const validatedText = validateTaskFollowupText(text);
+  const target = validateMutationControlTarget(store, {
+    conversationId,
+    runId,
+    taskId,
+    attemptId,
+    expectedVersion,
+    clientRequestId,
+  });
+  if (target.deduplicatedResult) return target.deduplicatedResult;
+
+  const { worker } = target;
+  if ((worker.followupRounds || 0) >= MAX_TASK_FOLLOWUP_ROUNDS) {
+    const err = new Error(`单次任务补充轮次已达上限（${MAX_TASK_FOLLOWUP_ROUNDS}），请等待当前轮结束或返回主会话发起新轮次。`);
+    err.code = 'TASK_CONTROL_ROUND_LIMIT';
+    throw err;
+  }
+  if (worker.queuedForControlSlot) {
+    const err = new Error('该任务已请求继续并正在等待并发空位，请稍候。');
+    err.code = 'TASK_CONTROL_RESUME_PENDING';
+    throw err;
+  }
+  if (worker.queuedFollowup) {
+    const err = new Error('已有一条补充要求待本轮结束后送达，请等待其送达后再继续补充。');
+    err.code = 'TASK_CONTROL_FOLLOWUP_ALREADY_QUEUED';
+    throw err;
+  }
+
+  const nowIso = new Date().toISOString();
+  const directive = {
+    directiveId: randomUUID(),
+    text: validatedText.rawText,
+    safeText: validatedText.safeText,
+    preview: validatedText.preview,
+    status: 'queued',
+    createdAt: nowIso,
+    turnNo: worker.turnNo || 1,
+  };
+  worker.queuedFollowup = directive;
+  worker.lastReceipt = {
+    directiveId: directive.directiveId,
+    status: 'queued',
+    textPreview: directive.preview,
+    turnNo: directive.turnNo,
+    reason: null,
+    updatedAt: nowIso,
+  };
+
+  store.event(
+    target.taskId,
+    worker.attempt,
+    'task.control_followup_queued',
+    {
+      directiveId: directive.directiveId,
+      text: directive.safeText,
+      deliveryMode: 'turn_boundary',
+      turnNo: directive.turnNo,
+      status: 'queued',
+      sessionRef: worker.sessionRef ?? null,
+    },
+    { runId: target.runId },
+  );
+
+  // If the worker is already cooperatively paused at a turn boundary, sending a follow-up
+  // immediately resumes it along the exact same ACP session with this instruction.
+  if (worker.pausedAtBoundary) {
+    const resumed = resumeParkedWorker(store, {
+      worker,
+      conversationId: target.conversationId,
+      runId: target.runId,
+      taskId: target.taskId,
+      attemptId: worker.attempt,
+      maxConcurrency,
+    });
+    const out = {
+      ok: true,
+      deduplicated: false,
+      directiveId: directive.directiveId,
+      status: resumed.status,
+      deliveryMode: 'turn_boundary',
+      queuedForSlot: resumed.queuedForSlot,
+      controlState: resumed.controlState,
+    };
+    recordWorkerIdempotentResult(worker, clientRequestId, out);
+    return out;
+  }
+
+  const out = {
+    ok: true,
+    deduplicated: false,
+    directiveId: directive.directiveId,
+    status: 'queued',
+    deliveryMode: 'turn_boundary',
+    queuedForSlot: false,
+    controlState: getTaskControlState(store, {
+      conversationId: target.conversationId,
+      runId: target.runId,
+      taskId: target.taskId,
+    }),
+  };
+  recordWorkerIdempotentResult(worker, clientRequestId, out);
+  return out;
+}
+
+/**
+ * Authoritative main-process handler for requesting a cooperative turn-boundary pause
+ * on one exact live `/orchestration` ACP sub-agent worker.
+ */
+export function requestTaskPause(store, {
+  conversationId,
+  runId,
+  taskId,
+  attemptId,
+  expectedVersion,
+  clientRequestId = null,
+} = {}) {
+  const target = validateMutationControlTarget(store, {
+    conversationId,
+    runId,
+    taskId,
+    attemptId,
+    expectedVersion,
+    clientRequestId,
+  });
+  if (target.deduplicatedResult) return target.deduplicatedResult;
+
+  const { worker } = target;
+  if (worker.pausedAtBoundary) {
+    const err = new Error('当前任务已在轮次边界暂停，无需重复暂停。');
+    err.code = 'TASK_CONTROL_ALREADY_PAUSED';
+    throw err;
+  }
+  if (worker.pauseRequested) {
+    const err = new Error('已请求暂停，将在当前回复结束后暂停。');
+    err.code = 'TASK_CONTROL_PAUSE_ALREADY_REQUESTED';
+    throw err;
+  }
+  if (worker.queuedForControlSlot) {
+    const err = new Error('当前任务正在等待并发空位继续，无法暂停。');
+    err.code = 'TASK_CONTROL_RESUME_PENDING';
+    throw err;
+  }
+
+  const requestId = randomUUID();
+  worker.pauseRequested = true;
+  worker.pauseRequestId = requestId;
+  store.event(
+    target.taskId,
+    worker.attempt,
+    'task.control_pause_requested',
+    {
+      requestId,
+      turnNo: worker.turnNo || 1,
+      status: 'pause_requested',
+      sessionRef: worker.sessionRef ?? null,
+    },
+    { runId: target.runId },
+  );
+
+  const out = {
+    ok: true,
+    deduplicated: false,
+    requestId,
+    pauseState: 'pause_requested',
+    controlState: getTaskControlState(store, {
+      conversationId: target.conversationId,
+      runId: target.runId,
+      taskId: target.taskId,
+    }),
+  };
+  recordWorkerIdempotentResult(worker, clientRequestId, out);
+  return out;
+}
+
+/**
+ * Authoritative main-process handler for resuming a paused task (or cancelling a pending pause request).
+ * Resuming without new input finishes cleanly with zero extra paid prompt; resuming with new input
+ * enforces the global concurrency slot cap and continues on the exact same ACP session.
+ */
+export function resumePausedTask(store, {
+  conversationId,
+  runId,
+  taskId,
+  attemptId,
+  expectedVersion,
+  clientRequestId = null,
+  text = null,
+  maxConcurrency = undefined,
+} = {}) {
+  const hasOptionalText = typeof text === 'string' && text.trim().length > 0;
+  const validatedText = hasOptionalText ? validateTaskFollowupText(text) : null;
+
+  const target = validateMutationControlTarget(store, {
+    conversationId,
+    runId,
+    taskId,
+    attemptId,
+    expectedVersion,
+    clientRequestId,
+  });
+  if (target.deduplicatedResult) return target.deduplicatedResult;
+
+  const { worker } = target;
+  if (worker.queuedForControlSlot) {
+    const err = new Error('已请求继续并正在等待并发空位，请勿重复提交。');
+    err.code = 'TASK_CONTROL_RESUME_PENDING';
+    throw err;
+  }
+
+  // Case 1: User cancels a pause request before the turn boundary was reached.
+  if (worker.pauseRequested && !worker.pausedAtBoundary) {
+    worker.pauseRequested = false;
+    worker.pauseRequestId = null;
+    store.event(
+      target.taskId,
+      worker.attempt,
+      'task.control_resumed',
+      {
+        requestId: randomUUID(),
+        turnNo: worker.turnNo || 1,
+        mode: 'cancel_pause_request',
+        directiveId: null,
+        queuedForSlot: false,
+        sessionRef: worker.sessionRef ?? null,
+      },
+      { runId: target.runId },
+    );
+    const out = {
+      ok: true,
+      deduplicated: false,
+      mode: 'cancel_pause_request',
+      queuedForSlot: false,
+      controlState: getTaskControlState(store, {
+        conversationId: target.conversationId,
+        runId: target.runId,
+        taskId: target.taskId,
+      }),
+    };
+    recordWorkerIdempotentResult(worker, clientRequestId, out);
+    return out;
+  }
+
+  if (!worker.pausedAtBoundary) {
+    const err = new Error('当前任务未处于暂停状态。');
+    err.code = 'TASK_CONTROL_NOT_PAUSED';
+    throw err;
+  }
+
+  if (validatedText) {
+    if ((worker.followupRounds || 0) >= MAX_TASK_FOLLOWUP_ROUNDS) {
+      const err = new Error(`单次任务补充轮次已达上限（${MAX_TASK_FOLLOWUP_ROUNDS}）。`);
+      err.code = 'TASK_CONTROL_ROUND_LIMIT';
+      throw err;
+    }
+    if (worker.queuedFollowup) {
+      const err = new Error('已有一条补充要求待送达，请直接继续执行以送达该补充要求。');
+      err.code = 'TASK_CONTROL_FOLLOWUP_ALREADY_QUEUED';
+      throw err;
+    }
+    const nowIso = new Date().toISOString();
+    const directive = {
+      directiveId: randomUUID(),
+      text: validatedText.rawText,
+      safeText: validatedText.safeText,
+      preview: validatedText.preview,
+      status: 'queued',
+      createdAt: nowIso,
+      turnNo: worker.turnNo || 1,
+    };
+    worker.queuedFollowup = directive;
+    worker.lastReceipt = {
+      directiveId: directive.directiveId,
+      status: 'queued',
+      textPreview: directive.preview,
+      turnNo: directive.turnNo,
+      reason: null,
+      updatedAt: nowIso,
+    };
+    store.event(
+      target.taskId,
+      worker.attempt,
+      'task.control_followup_queued',
+      {
+        directiveId: directive.directiveId,
+        text: directive.safeText,
+        deliveryMode: 'turn_boundary',
+        turnNo: directive.turnNo,
+        status: 'queued',
+        sessionRef: worker.sessionRef ?? null,
+      },
+      { runId: target.runId },
+    );
+  }
+
+  const resumed = resumeParkedWorker(store, {
+    worker,
+    conversationId: target.conversationId,
+    runId: target.runId,
+    taskId: target.taskId,
+    attemptId: worker.attempt,
+    maxConcurrency,
+  });
+  const out = {
+    ...resumed,
+    deduplicated: false,
+  };
+  recordWorkerIdempotentResult(worker, clientRequestId, out);
+  return out;
+}
+
 export function resolvePermissionApproval(store, approval) {
   const bridge = pendingPermissionApprovals.get(approval.id);
   if (!bridge) return { forwarded: false };
@@ -564,6 +1599,12 @@ export function cancel(store, id, options = {}) {
   }
   if (worker.stopping) return { accepted: true, state: 'CANCEL_REQUESTED' };
   clearPendingPermissionsForTask(store, id);
+  queuedControlResumes.delete(id);
+  worker.pauseRequested = false;
+  worker.pauseRequestId = null;
+  worker.pausedAtBoundary = null;
+  worker.queuedForControlSlot = false;
+  failPendingFollowup(store, worker, '任务已取消，补充要求未送达。');
   if (worker.waitingUserQuestion || worker.queuedForSlot || worker.activeQuestionId) {
     clearPendingQuestionsForTask(store, id, 'cancelled', '任务已取消，待答复提问已关闭。');
     worker.waitingUserQuestion = false;
@@ -784,6 +1825,18 @@ export async function dispatch(store, id, options = {}) {
       attempt,
       taskId: id,
       runId: task.runId,
+      conversationId: runRow?.conversation ?? null,
+      allowTaskControl: isOrchestrationTask,
+      sessionRef: null,
+      turnNo: 1,
+      followupRounds: 0,
+      pauseRequested: false,
+      pauseRequestId: null,
+      pausedAtBoundary: null,
+      queuedForControlSlot: false,
+      queuedFollowup: null,
+      lastReceipt: null,
+      handledClientRequestIds: new Map(),
       stopping: false,
       forceKilled: false,
       waitingUserQuestion: false,
@@ -867,11 +1920,12 @@ export async function dispatch(store, id, options = {}) {
 
     child.on('message', message => {
       if (!message || typeof message !== 'object') return;
-      if (['session', 'activity', 'tool', 'heartbeat', 'permission_auto_approved', 'permission_denied'].includes(message.type)) {
+      if (['session', 'activity', 'tool', 'heartbeat', 'permission_auto_approved', 'permission_denied', 'followup_ack'].includes(message.type)) {
         resetIdleTimer();
       }
       try {
         if (message.session) {
+          worker.sessionRef = message.session;
           store.db.prepare('UPDATE sa_attempts SET session=? WHERE id=?').run(message.session, attempt);
         }
         if (message.type === 'session') {
@@ -1020,12 +2074,119 @@ export async function dispatch(store, id, options = {}) {
               });
             } catch {}
           }
+        } else if (message.type === 'turn_boundary') {
+          const reqId = typeof message.requestId === 'string' ? message.requestId.trim() : '';
+          const boundaryTurnNo = Number(message.turnNo) || worker.turnNo || 1;
+          worker.turnNo = boundaryTurnNo;
+          if (!reqId) return;
+          if (worker.stopping || timedOut) {
+            deliverTurnBoundaryDecision(store, worker, { requestId: reqId, action: 'cancel' });
+            return;
+          }
+          if (worker.pauseRequested) {
+            const pReqId = worker.pauseRequestId || reqId;
+            worker.pauseRequested = false;
+            worker.pauseRequestId = null;
+            worker.pausedAtBoundary = {
+              requestId: reqId,
+              turnNo: boundaryTurnNo,
+              session: message.session ?? worker.sessionRef ?? null,
+            };
+            worker.pauseTimer?.();
+            const pausedRes = store.pauseAttempt({
+              taskId: id,
+              attemptId: attempt,
+              waitingReason: '已在轮次边界暂停，等待继续执行',
+            });
+            if (pausedRes?.paused) {
+              store.event(
+                id,
+                attempt,
+                'task.control_paused',
+                {
+                  requestId: pReqId,
+                  turnNo: boundaryTurnNo,
+                  status: 'paused',
+                  sessionRef: message.session ?? worker.sessionRef ?? null,
+                },
+                { runId: task.runId },
+              );
+              // Releasing a running concurrency slot may unblock another waiting task.
+              queueMicrotask(() => {
+                try { drainQueuedAnsweredResumes(store); } catch {}
+              });
+            } else {
+              worker.pausedAtBoundary = null;
+              worker.resumeTimer?.();
+              deliverTurnBoundaryDecision(store, worker, { requestId: reqId, action: 'finish' });
+            }
+            return;
+          }
+          if (worker.queuedFollowup && worker.queuedFollowup.status === 'queued') {
+            const directive = worker.queuedFollowup;
+            directive.status = 'delivering';
+            worker.lastReceipt = {
+              directiveId: directive.directiveId,
+              status: 'delivering',
+              textPreview: directive.preview,
+              turnNo: boundaryTurnNo,
+              reason: null,
+              updatedAt: new Date().toISOString(),
+            };
+            deliverTurnBoundaryDecision(store, worker, {
+              requestId: reqId,
+              action: 'followup',
+              directive,
+            });
+            return;
+          }
+          deliverTurnBoundaryDecision(store, worker, { requestId: reqId, action: 'finish' });
+        } else if (message.type === 'followup_ack') {
+          const dirId = typeof message.directiveId === 'string' ? message.directiveId : '';
+          const nextTurnNo = Number(message.turnNo) || ((worker.turnNo || 1) + 1);
+          const evidence = typeof message.evidence === 'string' && message.evidence.trim()
+            ? message.evidence.trim()
+            : 'first_chunk';
+          worker.turnNo = nextTurnNo;
+          worker.followupRounds = (worker.followupRounds || 0) + 1;
+          const qf = worker.queuedFollowup && (!dirId || worker.queuedFollowup.directiveId === dirId)
+            ? worker.queuedFollowup
+            : null;
+          if (qf) {
+            worker.queuedFollowup = null;
+            const nowIso = new Date().toISOString();
+            worker.lastReceipt = {
+              directiveId: qf.directiveId,
+              status: 'delivered',
+              evidence,
+              textPreview: qf.preview,
+              turnNo: nextTurnNo,
+              reason: null,
+              updatedAt: nowIso,
+            };
+            store.event(
+              id,
+              attempt,
+              'task.control_followup_delivered',
+              {
+                directiveId: qf.directiveId,
+                text: qf.safeText,
+                turnNo: nextTurnNo,
+                status: 'delivered',
+                evidence,
+                sessionRef: message.session ?? worker.sessionRef ?? null,
+              },
+              { runId: task.runId },
+            );
+          }
+        } else if (message.type === 'followup_rejected') {
+          failPendingFollowup(store, worker, message.reason || '补充要求未送达。', { unconfirmed: false });
         } else {
           reply = message;
         }
       } catch {
         // Task/conversation may have been deleted concurrently while worker was winding down
-        if (!['session', 'activity', 'tool', 'permission_request', 'permission_auto_approved', 'permission_denied', 'user_question'].includes(message.type)) {
+        if (!['session', 'activity', 'tool', 'permission_request', 'permission_auto_approved', 'permission_denied', 'user_question', 'turn_boundary', 'followup_ack', 'followup_rejected'].includes(message.type)) {
           reply = message;
         }
       }
@@ -1039,9 +2200,31 @@ export async function dispatch(store, id, options = {}) {
       child.once('close', async code => {
         const wasWaitingUserQuestion = Boolean(worker.waitingUserQuestion || worker.activeQuestionId);
         const wasQueuedForSlot = Boolean(worker.queuedForSlot);
+        const wasPausedAtBoundary = Boolean(worker.pausedAtBoundary);
+        const wasQueuedForControlSlot = Boolean(worker.queuedForControlSlot);
+        const wasUnconfirmedDelivering = Boolean(worker.queuedFollowup && worker.queuedFollowup.status === 'delivering');
         const lostQuestionId = worker.activeQuestionId || null;
         workers.delete(id);
+        queuedControlResumes.delete(id);
         clearPendingPermissionsForTask(store, id);
+        if (worker.queuedFollowup) {
+          const failReason = worker.stopping
+            ? (wasUnconfirmedDelivering
+              ? '任务在补充要求交接后被取消，ACP 响应未确认（不会自动重发）。'
+              : '任务已取消，补充要求未送达。')
+            : (timedOut
+              ? (wasUnconfirmedDelivering
+                ? '补充要求已发出但等待 ACP 响应超时，送达状态未确认（不会自动重发）。'
+                : '任务超时中断，补充要求未送达。')
+              : (wasUnconfirmedDelivering
+                ? '已向原会话发出补充要求，但执行进程在收到 ACP 响应确认前断开，送达状态未确认（不会自动重发）。'
+                : '执行进程已结束或断开，补充要求未送达（不会自动重发）。'));
+          failPendingFollowup(store, worker, failReason, { unconfirmed: wasUnconfirmedDelivering });
+        }
+        worker.pauseRequested = false;
+        worker.pauseRequestId = null;
+        worker.pausedAtBoundary = null;
+        worker.queuedForControlSlot = false;
         if (worker.stopping) {
           clearPendingQuestionsForTask(store, id, 'cancelled', '任务已取消，待答复提问已关闭。');
         } else {
@@ -1077,7 +2260,7 @@ export async function dispatch(store, id, options = {}) {
             store.db.prepare('UPDATE sa_attempts SET session=? WHERE id=?').run(reply.session, attempt);
           }
 
-          const ok = !timedOut && !worker.stopping && !wasWaitingUserQuestion && code === 0 && reply?.type === 'result' && typeof reply.text === 'string';
+          const ok = !timedOut && !worker.stopping && !wasWaitingUserQuestion && !wasPausedAtBoundary && !wasUnconfirmedDelivering && code === 0 && reply?.type === 'result' && typeof reply.text === 'string';
           let finalState;
           let finalResult;
           if (worker.stopping) {
@@ -1086,6 +2269,16 @@ export async function dispatch(store, id, options = {}) {
             finalResult = confirmedCancel
               ? '任务已确认取消。'
               : '未收到外部 Agent 取消确认（已强制终止），状态标记为中断待核查。';
+          } else if (wasUnconfirmedDelivering) {
+            finalState = 'INTERRUPTED';
+            finalResult = reply?.error
+              ? `补充要求交接后执行进程在收到 ACP 确认前退出：${reply.error}（送达未确认，未自动重发）。`
+              : '补充要求交接后执行进程在收到 ACP 确认前断开（送达未确认，未自动重发）。';
+          } else if (wasQueuedForControlSlot || wasPausedAtBoundary) {
+            finalState = 'INTERRUPTED';
+            finalResult = reply?.error
+              ? `执行进程在暂停期间退出：${reply.error}（已标记为中断待核查，未自动重执行）。`
+              : '执行进程在暂停期间退出，已标记为中断待核查（未自动重执行）。';
           } else if (wasQueuedForSlot) {
             finalState = 'INTERRUPTED';
             finalResult = reply?.error
@@ -1239,6 +2432,7 @@ export async function dispatch(store, id, options = {}) {
       sessionGrantedKeys: sessionPermissionGrants.list(scopeKey),
       autoApprovePermissions: options.autoApprovePermissions === true,
       allowUserQuestions: isOrchestrationTask,
+      allowTaskControl: isOrchestrationTask,
     });
 
     return {
@@ -1280,7 +2474,10 @@ const TERMINAL_OR_WAITING = new Set(['SUCCEEDED', 'FAILED', 'INTERRUPTED', 'CANC
 export function awaitTasks(store, taskIds, { timeoutMs = 300000, maxTotalMs } = {}) {
   const targets = new Set(taskIds);
   function allSettled() {
-    return [...targets].every(id => TERMINAL_OR_WAITING.has(store.get(id).state));
+    return [...targets].every(id => {
+      const t = store.get(id);
+      return TERMINAL_OR_WAITING.has(t.state) || t.attemptState === 'PAUSED';
+    });
   }
   if (allSettled()) {
     return Promise.resolve([...targets].map(id => store.get(id)));
@@ -1328,7 +2525,7 @@ export function awaitTasks(store, taskIds, { timeoutMs = 300000, maxTotalMs } = 
     };
     const unsubscribe = store.subscribe(evt => {
       if (!evt?.taskId || !targets.has(evt.taskId)) return;
-      if (evt.type === 'task.updated' && allSettled()) {
+      if ((evt.type === 'task.updated' || evt.type === 'task.control_paused') && allSettled()) {
         cleanup();
         resolve([...targets].map(id => store.get(id)));
         return;

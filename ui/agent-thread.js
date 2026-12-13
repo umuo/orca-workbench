@@ -13,6 +13,7 @@
   const MAX_TOTAL_TEXT_CHARS = 120000;
   const NEAR_BOTTOM_PX = 28;
   const MAX_DISCLOSURE_KEYS = 300;
+  const MAX_READING_ANCHORS = 160;
 
   const ALLOWED_EVENT_TYPES = new Set([
     'session.opened',
@@ -27,6 +28,12 @@
     'task.question_requested',
     'task.question_answered',
     'task.question_resolved',
+    'task.control_followup_queued',
+    'task.control_followup_delivered',
+    'task.control_followup_failed',
+    'task.control_pause_requested',
+    'task.control_paused',
+    'task.control_resumed',
     'artifact.created',
   ]);
 
@@ -154,6 +161,14 @@
     } else if (kind === 'lock') {
       add('rect', { x: 3.5, y: 7, width: 9, height: 6.5, rx: 1.5 });
       add('path', { d: 'M5.5 7V5.3a2.5 2.5 0 0 1 5 0V7' });
+    } else if (kind === 'user') {
+      add('circle', { cx: 8, cy: 5.5, r: 2.5 });
+      add('path', { d: 'M3.5 13a4.5 4.5 0 0 1 9 0' });
+    } else if (kind === 'pause') {
+      add('rect', { x: 4, y: 3.2, width: 2.8, height: 9.6, rx: 0.8 });
+      add('rect', { x: 9.2, y: 3.2, width: 2.8, height: 9.6, rx: 0.8 });
+    } else if (kind === 'play') {
+      add('path', { d: 'M4.5 3.4 12.4 8l-7.9 4.6Z' });
     }
     return svg;
   }
@@ -218,6 +233,7 @@
     };
 
     const questionEntryById = new Map();
+    const followupMetaById = new Map();
 
     for (let i = 0; i < orderedEvents.length; i += 1) {
       const evt = orderedEvents[i];
@@ -292,8 +308,70 @@
         continue;
       }
 
+      // Queued follow-up & pause request happen mid-turn: record metadata WITHOUT splitting the active assistant reply
+      if (evt.type === 'task.control_followup_queued') {
+        const dirId = String(payload.directiveId || evtKey);
+        followupMetaById.set(dirId, {
+          directiveId: dirId,
+          text: redactDisplayText(String(payload.text || '')),
+          turnNo: Number(payload.turnNo) || 1,
+          queuedAt: ts,
+        });
+        continue;
+      }
+      if (evt.type === 'task.control_pause_requested') {
+        continue;
+      }
+
       // Any non-delta event breaks the adjacent assistant text segment cleanly
       att.lastAssistantEntry = null;
+
+      if (evt.type === 'task.control_followup_delivered' || evt.type === 'task.control_followup_failed') {
+        const dirId = String(payload.directiveId || evtKey);
+        const prior = followupMetaById.get(dirId);
+        const textVal = redactDisplayText(String(payload.text || prior?.text || ''));
+        const isDelivered = evt.type === 'task.control_followup_delivered';
+        const isUnconfirmed = !isDelivered && (payload.status === 'unconfirmed' || payload.unconfirmed === true);
+        const statusVal = isDelivered ? 'delivered' : (isUnconfirmed ? 'unconfirmed' : 'failed');
+        att.entries.push({
+          kind: 'followup',
+          key: `followup::${att.key}::${dirId}::${statusVal}`,
+          directiveId: dirId,
+          status: statusVal,
+          turnNo: Number(payload.turnNo) || prior?.turnNo || 2,
+          text: textVal,
+          reason: isDelivered ? '' : redactDisplayText(String(payload.reason || (isUnconfirmed ? '送达状态未确认' : '补充要求未送达'))),
+          timestamp: ts || prior?.queuedAt || null,
+        });
+        continue;
+      }
+
+      if (evt.type === 'task.control_paused') {
+        att.entries.push({
+          kind: 'control_boundary',
+          key: `ctrl::${att.key}::paused::${evtKey}`,
+          phase: 'paused',
+          turnNo: Number(payload.turnNo) || 1,
+          mode: '',
+          timestamp: ts,
+        });
+        continue;
+      }
+
+      if (evt.type === 'task.control_resumed') {
+        const modeVal = String(payload.mode || '');
+        if (modeVal !== 'cancel_pause_request' && payload.queuedForSlot !== true) {
+          att.entries.push({
+            kind: 'control_boundary',
+            key: `ctrl::${att.key}::resumed::${evtKey}`,
+            phase: 'resumed',
+            turnNo: Number(payload.turnNo) || 1,
+            mode: modeVal,
+            timestamp: ts,
+          });
+        }
+        continue;
+      }
 
       if (evt.type === 'tool.started') {
         const toolName = redactDisplayText(String(payload.toolName || payload.kind || '工具调用')).slice(0, 140);
@@ -592,6 +670,8 @@
       timelineScrollEl: null,
       savedTimelineScrollTop: 0,
       followBottom: false,
+      pendingRestoreScrollTop: null,
+      lastEmittedAtBottom: null,
       unreadCount: 0,
       loading: false,
       loadError: '',
@@ -620,8 +700,81 @@
       }
     }
 
+    // Bounded LRU per-(convId, runId, taskId) reading anchor (scrollTop + followBottom)
+    const readingAnchorByKey = new Map();
+    function makeReadingAnchorKey(convId, runId, taskId) {
+      return (runId && taskId) ? `${convId || ''}::${runId}::${taskId}` : '';
+    }
+    function saveReadingAnchor(convId, runId, taskId, anchor) {
+      const key = makeReadingAnchorKey(convId, runId, taskId);
+      if (!key || !anchor) return;
+      readingAnchorByKey.delete(key);
+      readingAnchorByKey.set(key, {
+        scrollTop: Math.max(0, Number(anchor.scrollTop) || 0),
+        followBottom: Boolean(anchor.followBottom),
+      });
+      while (readingAnchorByKey.size > MAX_READING_ANCHORS) {
+        const oldest = readingAnchorByKey.keys().next().value;
+        if (oldest === undefined) break;
+        readingAnchorByKey.delete(oldest);
+      }
+    }
+    function getReadingAnchor(convId, runId, taskId) {
+      const key = makeReadingAnchorKey(convId, runId, taskId);
+      if (!key) return null;
+      const entry = readingAnchorByKey.get(key) || null;
+      if (entry) {
+        readingAnchorByKey.delete(key);
+        readingAnchorByKey.set(key, entry);
+      }
+      return entry ? { ...entry } : null;
+    }
+    function clearReadingAnchorsFor({ convId = '', runId = '', taskId = '' } = {}) {
+      if (!convId && !runId && !taskId) {
+        readingAnchorByKey.clear();
+        return;
+      }
+      for (const key of [...readingAnchorByKey.keys()]) {
+        const [kConv, kRun, kTask] = key.split('::');
+        if (convId && kConv !== convId) continue;
+        if (runId && kRun !== runId) continue;
+        if (taskId && kTask !== taskId) continue;
+        readingAnchorByKey.delete(key);
+      }
+    }
+    function isScrollAtBottomNow() {
+      const sc = refs?.scrollEl;
+      if (!sc) return Boolean(state.followBottom);
+      const dist = sc.scrollHeight - sc.scrollTop - sc.clientHeight;
+      return dist <= NEAR_BOTTOM_PX;
+    }
+    function captureCurrentReadingAnchor() {
+      if (!isOpen || state.loading || !refs?.scrollEl || !state.runId || !state.taskId) return;
+      saveReadingAnchor(state.convId, state.runId, state.taskId, {
+        scrollTop: refs.scrollEl.scrollTop,
+        followBottom: Boolean(state.followBottom),
+      });
+    }
+    function emitLifecycleState(phase, extra = {}) {
+      try {
+        const detail = {
+          phase,
+          isOpen,
+          convId: extra.convId !== undefined ? extra.convId : state.convId,
+          runId: extra.runId !== undefined ? extra.runId : state.runId,
+          taskId: extra.taskId !== undefined ? extra.taskId : state.taskId,
+          sourceMode: extra.sourceMode !== undefined ? extra.sourceMode : state.sourceMode,
+          followBottom: extra.followBottom !== undefined ? Boolean(extra.followBottom) : Boolean(state.followBottom),
+          atBottom: extra.atBottom !== undefined ? Boolean(extra.atBottom) : isScrollAtBottomNow(),
+          loading: Boolean(state.loading),
+        };
+        document.dispatchEvent(new CustomEvent('orca:agent-thread-state', { detail }));
+      } catch {}
+    }
+
     let domBuilt = false;
     let refs = null;
+    let controlsController = null;
 
     function ensureDom() {
       const host = el('agent-thread-reader');
@@ -735,14 +888,20 @@
       jumpLatestBtn.append(makeSvg('arrowDown'), document.createTextNode('回到最新'));
       jumpLatestBtn.addEventListener('click', () => {
         state.followBottom = true;
+        state.pendingRestoreScrollTop = null;
         state.unreadCount = 0;
         scrollToBottomNow();
         updateJumpLatestButton();
+        captureCurrentReadingAnchor();
+        state.lastEmittedAtBottom = true;
+        emitLifecycleState('scroll-state', { atBottom: true, followBottom: true });
       });
 
       scrollEl.addEventListener('scroll', () => {
+        if (!isOpen || state.loading) return;
         const distFromBottom = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
-        if (distFromBottom <= NEAR_BOTTOM_PX) {
+        const atBottom = distFromBottom <= NEAR_BOTTOM_PX;
+        if (atBottom) {
           if (!state.followBottom || state.unreadCount > 0) {
             state.followBottom = true;
             state.unreadCount = 0;
@@ -752,11 +911,16 @@
           state.followBottom = false;
           updateJumpLatestButton();
         }
+        captureCurrentReadingAnchor();
+        if (state.lastEmittedAtBottom !== atBottom) {
+          state.lastEmittedAtBottom = atBottom;
+          emitLifecycleState('scroll-state', { atBottom });
+        }
       }, { passive: true });
 
       scrollWrap.append(scrollEl, jumpLatestBtn);
 
-      // Quiet read-only footer (explicitly NOT an input composer)
+      // Quiet read-only footer (or U7 targeted turn-boundary control bar when live worker guarantees exact delivery)
       const footer = document.createElement('footer');
       footer.id = 'agent-thread-footer';
       footer.className = 'agent-thread-footer';
@@ -764,6 +928,17 @@
       const footerText = document.createElement('span');
       footerText.className = 'agent-thread-footer-text';
       footer.append(footerIcon, footerText);
+
+      if (typeof root.createAgentThreadControls === 'function') {
+        controlsController = root.createAgentThreadControls({
+          host: footer,
+          desktop,
+          redactDisplayText,
+          onControlStateChanged: () => {
+            if (isOpen) renderNow({ isLiveDelta: false });
+          },
+        });
+      }
 
       host.replaceChildren(header, todoHost, scrollWrap, footer);
       domBuilt = true;
@@ -887,6 +1062,18 @@
           if (capturedSeq !== openSeq || !isOpen) return;
           state.loading = false;
           renderNow({ isLiveDelta: false });
+          if (state.followBottom) {
+            scrollToBottomNow();
+          } else if (state.pendingRestoreScrollTop !== null && refs?.scrollEl) {
+            const maxTop = Math.max(0, refs.scrollEl.scrollHeight - refs.scrollEl.clientHeight);
+            refs.scrollEl.scrollTop = Math.min(state.pendingRestoreScrollTop, maxTop);
+            state.pendingRestoreScrollTop = null;
+          }
+          updateJumpLatestButton();
+          captureCurrentReadingAnchor();
+          const atBottomNow = isScrollAtBottomNow();
+          state.lastEmittedAtBottom = atBottomNow;
+          emitLifecycleState('settled', { atBottom: atBottomNow });
           return;
         }
         let cursor = reset ? 0 : state.replayedCursor;
@@ -927,8 +1114,16 @@
         renderNow({ isLiveDelta: false });
         if (state.followBottom) {
           scrollToBottomNow();
-          updateJumpLatestButton();
+        } else if (state.pendingRestoreScrollTop !== null && refs?.scrollEl) {
+          const maxTop = Math.max(0, refs.scrollEl.scrollHeight - refs.scrollEl.clientHeight);
+          refs.scrollEl.scrollTop = Math.min(state.pendingRestoreScrollTop, maxTop);
+          state.pendingRestoreScrollTop = null;
         }
+        updateJumpLatestButton();
+        captureCurrentReadingAnchor();
+        const atBottomNow = isScrollAtBottomNow();
+        state.lastEmittedAtBottom = atBottomNow;
+        emitLifecycleState('settled', { atBottom: atBottomNow });
       } catch (err) {
         if (capturedSeq !== openSeq || !isOpen || state.runId !== capturedRunId || state.taskId !== capturedTaskId) {
           return;
@@ -936,14 +1131,36 @@
         state.loading = false;
         state.loadError = redactDisplayText(String(err?.message || '事件回放加载失败'));
         renderNow({ isLiveDelta: false });
+        if (state.pendingRestoreScrollTop !== null && refs?.scrollEl) {
+          const maxTop = Math.max(0, refs.scrollEl.scrollHeight - refs.scrollEl.clientHeight);
+          refs.scrollEl.scrollTop = Math.min(state.pendingRestoreScrollTop, maxTop);
+          state.pendingRestoreScrollTop = null;
+        }
+        updateJumpLatestButton();
+        const atBottomNow = isScrollAtBottomNow();
+        state.lastEmittedAtBottom = atBottomNow;
+        emitLifecycleState('settled', { atBottom: atBottomNow });
       }
     }
 
     function renderHeader(ctx) {
       const { item, allTasks, runDetail, draft, isHistorical } = ctx;
-      const status = item
+      const baseStatus = item
         ? deriveTaskVisualStatus(item, allTasks, runDetail, draft)
         : { key: 'unknown', label: '任务不可用', tone: 'muted', dotCls: '', active: false };
+      const liveCtrl = controlsController?.getLiveState?.() || null;
+      const ctrlMatches = Boolean(liveCtrl && liveCtrl.runId === state.runId && liveCtrl.taskId === state.taskId);
+      const effectivePauseState = (ctrlMatches && liveCtrl.supported)
+        ? liveCtrl.pauseState
+        : (item?.state === 'RUNNING' && item?.attemptState === 'PAUSED' ? 'paused' : 'none');
+      let status = baseStatus;
+      if (effectivePauseState === 'paused') {
+        status = { ...baseStatus, key: 'paused', label: '已暂停（轮次边界）', tone: 'warn', dotCls: 'waiting', active: false };
+      } else if (effectivePauseState === 'pause_requested') {
+        status = { ...baseStatus, key: 'pause_requested', label: '已请求暂停', tone: 'warn', dotCls: 'running pulse', active: true };
+      } else if (effectivePauseState === 'resume_waiting_slot') {
+        status = { ...baseStatus, key: 'resume_waiting_slot', label: '等待空位继续', tone: 'info', dotCls: 'queued', active: false };
+      }
 
       const roleText = item ? formatTaskDisplayName(item) : '子任务会话';
       const agentText = item?.roleName ? (item.agent || item.agentId || '') : '';
@@ -1027,14 +1244,26 @@
           || (runDetail?.questions || []).some(q => q.taskId === item.taskId && q.status === 'pending')
         ),
       );
-      const footerText = isHistorical
-        ? '历史轮次只读回放 · 仅展示已记录的公开内容'
-        : (hasPendingQuestion
-          ? '子任务会话阅读区 · 可在上方答复当前提问；审批与任务控制请返回主会话'
-          : '子任务只读阅读区 · 仅展示公开回复与工具轨迹；审批与执行操作请返回主会话');
-      if (state.lastFooterSig !== footerText) {
-        state.lastFooterSig = footerText;
-        refs.footerText.textContent = footerText;
+      if (controlsController) {
+        controlsController.syncContext({
+          convId: state.convId,
+          runId: state.runId,
+          taskId: state.taskId,
+          targetName: roleText,
+          item,
+          isHistorical,
+          hasPendingQuestion,
+        });
+      } else {
+        const footerText = isHistorical
+          ? '历史轮次只读回放 · 仅展示已记录的公开内容'
+          : (hasPendingQuestion
+            ? '子任务会话阅读区 · 可在上方答复当前提问；审批与任务控制请返回主会话'
+            : '子任务只读阅读区 · 仅展示公开回复与工具轨迹；审批与执行操作请返回主会话');
+        if (state.lastFooterSig !== footerText) {
+          state.lastFooterSig = footerText;
+          refs.footerText.textContent = footerText;
+        }
       }
 
       return status;
@@ -1478,6 +1707,78 @@
         return node;
       }
 
+      if (entry.kind === 'followup') {
+        let node = existingNode;
+        if (!node || node.dataset.entryKind !== 'followup') {
+          node = document.createElement('article');
+          node.className = 'agent-thread-entry agent-thread-followup';
+          node.dataset.entryKey = entry.key;
+          node.dataset.entryKind = 'followup';
+          node._refs = { lastSig: '' };
+        }
+        const fuSig = JSON.stringify([entry.status, entry.turnNo, entry.text, entry.reason, entry.timestamp]);
+        if (node._refs.lastSig !== fuSig) {
+          node._refs.lastSig = fuSig;
+          node.dataset.followupStatus = entry.status;
+          const head = document.createElement('div');
+          head.className = 'agent-thread-followup-head';
+          const icon = makeSvg('user');
+          const label = document.createElement('span');
+          label.className = 'agent-thread-followup-label';
+          label.textContent = entry.status === 'delivered'
+            ? `我的补充要求 · 第 ${entry.turnNo} 轮`
+            : '我的补充要求';
+          const pill = document.createElement('span');
+          const pillTone = entry.status === 'delivered'
+            ? 'success'
+            : (entry.status === 'unconfirmed' ? 'warn' : 'danger');
+          pill.className = `pill ${pillTone}`;
+          pill.textContent = entry.status === 'delivered'
+            ? '已送达'
+            : (entry.status === 'unconfirmed' ? '送达未确认' : '未送达');
+          const timeEl = document.createElement('span');
+          timeEl.className = 'agent-thread-time';
+          timeEl.textContent = formatShortTime(entry.timestamp);
+          head.append(icon, label, pill, timeEl);
+
+          const body = document.createElement('div');
+          body.className = 'agent-thread-followup-body';
+          body.textContent = entry.text;
+
+          const parts = [head, body];
+          if ((entry.status === 'failed' || entry.status === 'unconfirmed') && entry.reason) {
+            const reasonEl = document.createElement('div');
+            reasonEl.className = 'agent-thread-followup-reason';
+            reasonEl.textContent = entry.reason;
+            parts.push(reasonEl);
+          }
+          node.replaceChildren(...parts);
+        }
+        return node;
+      }
+
+      if (entry.kind === 'control_boundary') {
+        let node = existingNode;
+        if (!node || node.dataset.entryKind !== 'control_boundary') {
+          node = document.createElement('div');
+          node.className = 'agent-thread-entry agent-thread-control-divider';
+          node.dataset.entryKey = entry.key;
+          node.dataset.entryKind = 'control_boundary';
+          const icon = makeSvg(entry.phase === 'paused' ? 'pause' : 'play');
+          const txt = document.createElement('span');
+          txt.textContent = entry.phase === 'paused'
+            ? `已在第 ${entry.turnNo} 轮结束后暂停，等待继续执行`
+            : (entry.mode === 'finish'
+              ? `已继续执行（无新补充，第 ${entry.turnNo} 轮正常收尾）`
+              : `已继续执行，沿原会话进入下一轮`);
+          const timeEl = document.createElement('span');
+          timeEl.className = 'agent-thread-time';
+          timeEl.textContent = formatShortTime(entry.timestamp);
+          node.append(icon, txt, timeEl);
+        }
+        return node;
+      }
+
       if (entry.kind === 'retry') {
         let node = existingNode;
         if (!node || node.dataset.entryKind !== 'retry') {
@@ -1732,6 +2033,22 @@
       if (!runId || !taskId) return false;
       if (!ensureDom()) return false;
 
+      if (isOpen && state.convId === convId && state.runId === runId && state.taskId === taskId) {
+        if (returnFocusEl) state.returnFocusEl = returnFocusEl;
+        if (sourceMode) state.sourceMode = sourceMode;
+        if (!state.loading) {
+          captureCurrentReadingAnchor();
+          const atBottomNow = isScrollAtBottomNow();
+          emitLifecycleState('settled', { atBottom: atBottomNow });
+        }
+        try { refs.backBtn.focus({ preventScroll: true }); } catch {}
+        return true;
+      }
+
+      if (isOpen && !state.loading) {
+        captureCurrentReadingAnchor();
+      }
+
       openSeq += 1;
       if (state.pendingRenderRaf !== null) {
         root.cancelAnimationFrame(state.pendingRenderRaf);
@@ -1739,13 +2056,13 @@
       }
 
       const wasOpen = isOpen;
-      const prevTimelineScrollTop = wasOpen
+      const sameConv = wasOpen && state.convId === convId;
+      const prevTimelineScrollTop = sameConv
         ? state.savedTimelineScrollTop
         : (timelineScrollEl ? timelineScrollEl.scrollTop : 0);
-      const prevReturnFocus = wasOpen
-        ? state.returnFocusEl
-        : (returnFocusEl || (document.activeElement instanceof HTMLElement ? document.activeElement : null));
-      const prevTimelineEl = wasOpen ? state.timelineScrollEl : timelineScrollEl;
+      const prevReturnFocus = returnFocusEl
+        || (sameConv ? state.returnFocusEl : (document.activeElement instanceof HTMLElement ? document.activeElement : null));
+      const prevTimelineEl = sameConv ? state.timelineScrollEl : timelineScrollEl;
 
       state = {
         convId,
@@ -1756,6 +2073,8 @@
         timelineScrollEl: prevTimelineEl,
         savedTimelineScrollTop: prevTimelineScrollTop,
         followBottom: false,
+        pendingRestoreScrollTop: null,
+        lastEmittedAtBottom: null,
         unreadCount: 0,
         loading: true,
         loadError: '',
@@ -1776,8 +2095,15 @@
       const status = ctx?.item
         ? deriveTaskVisualStatus(ctx.item, ctx.allTasks, ctx.runDetail, ctx.draft)
         : null;
-      // Active running tasks default to followBottom=true; completed/historical start at top for reading from goal down
-      state.followBottom = Boolean(status?.active);
+      const savedAnchor = getReadingAnchor(convId, runId, taskId);
+      if (savedAnchor) {
+        state.followBottom = Boolean(savedAnchor.followBottom);
+        state.pendingRestoreScrollTop = savedAnchor.followBottom ? null : savedAnchor.scrollTop;
+      } else {
+        // Active running tasks default to followBottom=true; completed/historical start at top for reading from goal down
+        state.followBottom = Boolean(status?.active);
+        state.pendingRestoreScrollTop = null;
+      }
 
       refs.host.dataset.convId = convId;
       refs.host.dataset.runId = runId;
@@ -1794,12 +2120,19 @@
         refs.backBtn.focus({ preventScroll: true });
       } catch {}
 
+      emitLifecycleState('opened', { atBottom: false });
       void fetchReplayForCurrent({ reset: true });
       return true;
     }
 
     function close({ restoreFocus = true, restoreScroll = true } = {}) {
       if (!isOpen) return false;
+      captureCurrentReadingAnchor();
+      const closedConvId = state.convId;
+      const closedRunId = state.runId;
+      const closedTaskId = state.taskId;
+      const closedSourceMode = state.sourceMode;
+
       openSeq += 1;
       isOpen = false;
       if (state.pendingRenderRaf !== null) {
@@ -1833,6 +2166,8 @@
 
       state.returnFocusEl = null;
       state.timelineScrollEl = null;
+      state.pendingRestoreScrollTop = null;
+      state.lastEmittedAtBottom = null;
       state.eventsById.clear();
       state.orderedEvents = [];
 
@@ -1844,7 +2179,10 @@
         let target = isVisibleForFocus(returnTarget) ? returnTarget : null;
         if (!target && fallbackTaskId) {
           const escId = typeof CSS?.escape === 'function' ? CSS.escape(fallbackTaskId) : fallbackTaskId;
-          if (fallbackMode === 'grid') {
+          if (fallbackMode === 'sidebar-tree') {
+            target = el('threads')?.querySelector(`.subthread-item[data-task-id="${escId}"]`)
+              || el('agent-detail')?.querySelector('[data-action="open-agent-thread"]');
+          } else if (fallbackMode === 'grid') {
             target = el('plan')?.querySelector(`.task-card[data-task-id="${escId}"] [data-action="open-agent-thread"]`)
               || el('plan')?.querySelector(`.task-card[data-task-id="${escId}"]`);
           } else {
@@ -1860,6 +2198,14 @@
           try { target.focus({ preventScroll: true }); } catch {}
         }
       }
+      emitLifecycleState('closed', {
+        convId: closedConvId,
+        runId: closedRunId,
+        taskId: closedTaskId,
+        sourceMode: closedSourceMode,
+        atBottom: false,
+        followBottom: false,
+      });
       return true;
     }
 
@@ -1867,6 +2213,7 @@
       if (!isOpen || !evt || typeof evt !== 'object') return false;
       if (evt.taskId !== state.taskId) return false;
       if (evt.runId && state.runId && evt.runId !== state.runId) return false;
+      controlsController?.onLiveEvent?.(evt);
       const added = mergeEventsIntoState([evt], { replace: false });
       if (!added) return false;
       if (!state.followBottom && (evt.type === 'message.delta' || evt.type === 'tool.started' || evt.type === 'tool.finished')) {
@@ -1914,6 +2261,8 @@
       ingestLiveEvent,
       syncTaskSnapshot,
       getState,
+      getReadingAnchor,
+      clearReadingAnchorsFor,
       // Exported pure helpers for deterministic unit verification
       _internals: {
         redactDisplayText,

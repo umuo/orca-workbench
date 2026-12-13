@@ -236,6 +236,13 @@ code {
   background: var(--bg-active);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--border-strong) 55%, transparent);
 }
+.thread-row.active.has-active-child {
+  background: color-mix(in srgb, var(--bg-active) 42%, transparent);
+  box-shadow: inset 2px 0 0 var(--border-strong);
+}
+.thread-row.active.has-active-child:hover {
+  background: var(--bg-hover);
+}
 .thread-row.menu-open:not(.active) { background: var(--bg-hover); }
 
 .thread-expand-btn {
@@ -360,6 +367,23 @@ code {
   background: var(--info-bg);
   color: var(--info-fg);
   border: 1px solid var(--info-bd);
+}
+.thread-unread-pill {
+  flex-shrink: 0;
+  padding: 1px 5px;
+  border-radius: 99px;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.35;
+  white-space: nowrap;
+  background: var(--info-bg);
+  color: var(--info-fg);
+  border: 1px solid var(--info-bd);
+}
+.thread-unread-pill.warn {
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  border: 1px solid var(--warn-bd);
 }
 .thread-sub {
   font-size: 11.5px;
@@ -3390,7 +3414,7 @@ tr.diff-row.is-delete .diff-sign { color: var(--diff-del-fg); }
   animation: pulse-dot 1.5s ease-in-out infinite;
 }
 
-/* Left Sidebar Indented Sub-Agents under Expanded Thread */
+/* Left Sidebar Indented Sub-Agents under Expanded Thread (U7 Conversation Tree) */
 .subthread-list {
   display: flex;
   flex-direction: column;
@@ -3406,18 +3430,32 @@ tr.diff-row.is-delete .diff-sign { color: var(--diff-del-fg); }
   gap: 2px;
 }
 .subthread-item {
+  position: relative;
   display: flex;
   align-items: flex-start;
-  gap: 7px;
+  gap: 6px;
   width: 100%;
+  min-width: 0;
   text-align: left;
   padding: 5px 7px;
   border-radius: 6px;
   font-size: 12px;
   color: var(--text-secondary);
+  transition: background 120ms ease, color 120ms ease;
 }
 .subthread-item:hover { background: var(--bg-hover); color: var(--text-primary); }
-.subthread-item.selected { background: var(--bg-active); color: var(--text-primary); }
+.subthread-item:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.subthread-item.selected {
+  background: color-mix(in srgb, var(--bg-active) 55%, transparent);
+  color: var(--text-primary);
+}
+.subthread-item.is-reading {
+  background: var(--bg-active);
+  color: var(--text-primary);
+  box-shadow:
+    inset 2px 0 0 var(--brand),
+    inset 0 0 0 1px color-mix(in srgb, var(--brand) 28%, var(--border-strong));
+}
 .subthread-item .roster-dot { margin-top: 5px; flex-shrink: 0; }
 .subthread-main {
   flex: 1;
@@ -3434,8 +3472,10 @@ tr.diff-row.is-delete .diff-sign { color: var(--diff-del-fg); }
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.subthread-item.selected .subthread-action { font-weight: 600; }
-.subthread-item.is-done .subthread-action { color: var(--text-secondary); }
+.subthread-item.selected .subthread-action,
+.subthread-item.is-reading .subthread-action,
+.subthread-item.has-unread .subthread-action { font-weight: 600; }
+.subthread-item.is-done:not(.is-reading):not(.has-unread) .subthread-action { color: var(--text-secondary); }
 .subthread-role {
   font-size: 10.5px;
   line-height: 1.25;
@@ -3448,13 +3488,50 @@ tr.diff-row.is-delete .diff-sign { color: var(--diff-del-fg); }
   font: 10.5px/1.35 ui-monospace, Menlo, monospace;
   color: var(--text-muted);
   flex-shrink: 0;
+  white-space: nowrap;
   margin-top: 1px;
+}
+.subthread-meta[data-tone="warn"] { color: var(--warn-fg); }
+.subthread-meta[data-tone="danger"] { color: var(--danger-fg); }
+.subthread-meta[data-tone="info"] { color: var(--info-fg); }
+.subthread-item.is-paused .subthread-meta {
+  font-weight: 600;
+}
+.pipeline-pause-note {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+.subthread-unread-pill {
+  flex-shrink: 0;
+  align-self: flex-start;
+  margin-top: 1px;
+  padding: 0 5px;
+  min-height: 16px;
+  line-height: 15px;
+  border-radius: 99px;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+  background: var(--info-bg);
+  color: var(--info-fg);
+  border: 1px solid var(--info-bd);
+}
+.subthread-unread-pill.warn {
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+  border: 1px solid var(--warn-bd);
+}
+.subthread-unread-pill.danger {
+  background: var(--danger-bg);
+  color: var(--danger-fg);
+  border: 1px solid var(--danger-bd);
 }
 .subthread-done-toggle {
   display: flex;
   align-items: center;
   gap: 5px;
   width: 100%;
+  min-width: 0;
   text-align: left;
   padding: 4px 7px;
   margin-top: 1px;
@@ -3463,6 +3540,27 @@ tr.diff-row.is-delete .diff-sign { color: var(--diff-del-fg); }
   color: var(--text-muted);
 }
 .subthread-done-toggle:hover { background: var(--bg-hover); color: var(--text-secondary); }
+.subthread-done-toggle:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+.subthread-done-label {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.subthread-done-unread {
+  flex-shrink: 0;
+  padding: 0 5px;
+  min-height: 15px;
+  line-height: 14px;
+  border-radius: 99px;
+  font-size: 10px;
+  font-weight: 600;
+  white-space: nowrap;
+  background: var(--info-bg);
+  color: var(--info-fg);
+  border: 1px solid var(--info-bd);
+}
 .subthread-done-caret {
   display: inline-flex;
   align-items: center;
@@ -3475,6 +3573,12 @@ tr.diff-row.is-delete .diff-sign { color: var(--diff-del-fg); }
 }
 .subthread-done-toggle[aria-expanded="true"] .subthread-done-caret {
   transform: rotate(90deg);
+}
+@media (prefers-reduced-motion: reduce) {
+  .subthread-item,
+  .subthread-done-caret {
+    transition: none;
+  }
 }
 
 /* Concurrent Filter Bar */

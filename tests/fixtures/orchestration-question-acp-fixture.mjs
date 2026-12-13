@@ -1,7 +1,7 @@
 // Offline ACP v1 contract fixture for /orchestration task user-question flow.
 // Runs locally with zero network or paid service calls.
 import { createInterface } from 'node:readline';
-import { writeFileSync, mkdirSync } from 'node:fs';
+import { existsSync, writeFileSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
@@ -23,6 +23,9 @@ const chunked = args.has('--chunked');
 const proseWithExample = args.has('--prose-with-example');
 const partialStreamThenNormal = args.has('--partial-stream-then-normal');
 const crashAfterQuestionMs = Number(args.get('--crash-after-question-ms') || 0);
+const crashAfterQuestionFile = args.get('--crash-after-question-file') || '';
+const releaseFile = args.get('--release-file') || '';
+const gateTimeoutMs = Math.max(1000, Number(args.get('--gate-timeout-ms') || 25000));
 const permissionAfterAnswer = args.has('--permission-after-answer');
 const writeFile = args.get('--write-file') || '';
 const traceFile = args.get('--trace-file') || '';
@@ -39,6 +42,8 @@ let turnCount = 0;
 let rpcSeq = 1000;
 const pendingClientRequests = new Map();
 let activeTimer = null;
+let activePollInterval = null;
+let crashPollInterval = null;
 let activePromptId = null;
 const trace = {
   pid: process.pid,
@@ -121,6 +126,14 @@ lines.on('line', async line => {
       clearTimeout(activeTimer);
       activeTimer = null;
     }
+    if (activePollInterval) {
+      clearInterval(activePollInterval);
+      activePollInterval = null;
+    }
+    if (crashPollInterval) {
+      clearInterval(crashPollInterval);
+      crashPollInterval = null;
+    }
     if (activePromptId !== null) {
       const pid = activePromptId;
       activePromptId = null;
@@ -183,7 +196,21 @@ lines.on('line', async line => {
         }
         send({ id, result: { stopReason: 'end_turn' } });
 
-        if (crashAfterQuestionMs > 0) {
+        if (crashAfterQuestionFile) {
+          const deadline = Date.now() + gateTimeoutMs;
+          crashPollInterval = setInterval(() => {
+            if (existsSync(crashAfterQuestionFile)) {
+              clearInterval(crashPollInterval);
+              crashPollInterval = null;
+              process.exit(1);
+            }
+            if (Date.now() >= deadline) {
+              clearInterval(crashPollInterval);
+              crashPollInterval = null;
+            }
+          }, 25);
+          crashPollInterval.unref();
+        } else if (crashAfterQuestionMs > 0) {
           setTimeout(() => {
             process.exit(1);
           }, crashAfterQuestionMs);
@@ -272,7 +299,22 @@ lines.on('line', async line => {
       send({ id, result: { stopReason: 'end_turn' } });
     };
 
-    if (delayMs > 0) {
+    if (releaseFile) {
+      if (existsSync(releaseFile)) {
+        void completeTurn();
+      } else {
+        const deadline = Date.now() + gateTimeoutMs;
+        activePollInterval = setInterval(() => {
+          if (existsSync(releaseFile) || Date.now() >= deadline) {
+            clearInterval(activePollInterval);
+            activePollInterval = null;
+            if (activePromptId === id) {
+              void completeTurn();
+            }
+          }
+        }, 25);
+      }
+    } else if (delayMs > 0) {
       activeTimer = setTimeout(() => { void completeTurn(); }, delayMs);
     } else {
       void completeTurn();

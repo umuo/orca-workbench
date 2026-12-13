@@ -730,7 +730,9 @@ test('Real Electron U3: first-screen files & diff, non-color status, zero-shift 
       // Switch to Non-Git Directory
       document.querySelector('#threads .thread-entry[data-thread-id="${convNonGitId}"] .thread-item').click();
       for (let i = 0; i < 60; i++) {
-        if ((document.getElementById('diff-branch')?.textContent || '').includes('非 Git 目录')) break;
+        const bTxt = document.getElementById('diff-branch')?.textContent || '';
+        const lTxt = document.getElementById('changed-files-list')?.textContent || '';
+        if (bTxt.includes('非 Git 目录') && lTxt && !lTxt.includes('正在读取工作区变更')) break;
         await new Promise(r => setTimeout(r, 80));
       }
       const nonGitBranchBtn = await checkBranchBtn(false);

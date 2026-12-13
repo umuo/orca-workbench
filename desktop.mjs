@@ -2520,6 +2520,61 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
         taskId: typeof payload.taskId === 'string' && payload.taskId.trim() ? payload.taskId.trim() : null,
       });
     });
+    handle('tasks:control_state', payload => {
+      const safe = payload && typeof payload === 'object' ? payload : {};
+      return orchestrator.getTaskControlState({
+        conversationId: safe.conversationId,
+        runId: safe.runId,
+        taskId: safe.taskId,
+      });
+    });
+    handle('tasks:send_followup', payload => {
+      if (!payload || typeof payload !== 'object') {
+        const err = new Error('无效的补充要求参数。');
+        err.code = 'TASK_CONTROL_INVALID_TARGET';
+        throw err;
+      }
+      return orchestrator.queueTaskFollowup({
+        conversationId: payload.conversationId,
+        runId: payload.runId,
+        taskId: payload.taskId,
+        attemptId: payload.attemptId,
+        expectedVersion: payload.expectedVersion,
+        clientRequestId: payload.clientRequestId,
+        text: payload.text,
+      });
+    });
+    handle('tasks:pause', payload => {
+      if (!payload || typeof payload !== 'object') {
+        const err = new Error('无效的暂停请求参数。');
+        err.code = 'TASK_CONTROL_INVALID_TARGET';
+        throw err;
+      }
+      return orchestrator.requestTaskPause({
+        conversationId: payload.conversationId,
+        runId: payload.runId,
+        taskId: payload.taskId,
+        attemptId: payload.attemptId,
+        expectedVersion: payload.expectedVersion,
+        clientRequestId: payload.clientRequestId,
+      });
+    });
+    handle('tasks:resume', payload => {
+      if (!payload || typeof payload !== 'object') {
+        const err = new Error('无效的继续请求参数。');
+        err.code = 'TASK_CONTROL_INVALID_TARGET';
+        throw err;
+      }
+      return orchestrator.resumePausedTask({
+        conversationId: payload.conversationId,
+        runId: payload.runId,
+        taskId: payload.taskId,
+        attemptId: payload.attemptId,
+        expectedVersion: payload.expectedVersion,
+        clientRequestId: payload.clientRequestId,
+        text: typeof payload.text === 'string' ? payload.text : null,
+      });
+    });
     handle('approval:resolve', (approvalId, decision, actionDigest) => {
       const directEntry = pendingDirectApprovals.get(approvalId);
       if (directEntry) {

@@ -776,7 +776,7 @@ export class TaskStore {
 
       this.db.prepare("UPDATE sa_requests SET state='INTERRUPTED' WHERE state='PLANNING'").run();
       const inFlight = this.db
-        .prepare("SELECT id,task,state FROM sa_attempts WHERE state IN ('RUNNING','CANCEL_REQUESTED','WAITING_AGENT','WAITING_USER_INPUT')")
+        .prepare("SELECT id,task,state FROM sa_attempts WHERE state IN ('RUNNING','CANCEL_REQUESTED','WAITING_AGENT','WAITING_USER_INPUT','PAUSED')")
         .all();
       for (const row of inFlight) {
         const convRow = this.db
@@ -785,7 +785,9 @@ export class TaskStore {
         if (convRow?.conversation) interruptedConvs.add(convRow.conversation);
         const interruptMsg = row.state === 'WAITING_USER_INPUT'
           ? '应用重启导致等待答复的原执行进程退出，提问已失效；请核查后决定是否重试（不会自动重执行）。'
-          : '应用中断，请核查执行结果后再决定是否重试。';
+          : (row.state === 'PAUSED'
+            ? '应用重启导致已暂停的原执行进程退出，请核查后决定是否重试（不会自动重执行）。'
+            : '应用中断，请核查执行结果后再决定是否重试。');
         this.finish(row.task, row.id, 'INTERRUPTED', interruptMsg);
       }
 
@@ -4207,6 +4209,7 @@ export class TaskStore {
         sessionRef: attempt?.session ?? null,
         attemptId: attempt?.id ?? null,
         attemptNo: attempt?.attempt_no ?? 0,
+        attemptState: attempt?.state ?? null,
         startedAt: attempt?.started ?? null,
         endedAt: attempt?.ended ?? null,
         created: r.created ?? null,
@@ -4705,6 +4708,7 @@ export class TaskStore {
       sessionRef: latestAttempt?.session ?? null,
       attemptId: latestAttempt?.id ?? null,
       attemptNo: latestAttempt?.attempt_no ?? 0,
+      attemptState: latestAttempt?.state ?? null,
       startedAt: latestAttempt?.started ?? null,
       endedAt: latestAttempt?.ended ?? null,
       created: row.created ?? null,
@@ -4875,7 +4879,7 @@ export class TaskStore {
   finish(id, attempt, state, result) {
     const nowIso = new Date().toISOString();
     const changed = this.db.prepare(
-      "UPDATE sa_attempts SET state=?, ended=? WHERE id=? AND task=? AND state IN ('RUNNING','CANCEL_REQUESTED','WAITING_AGENT','WAITING_USER_INPUT')"
+      "UPDATE sa_attempts SET state=?, ended=? WHERE id=? AND task=? AND state IN ('RUNNING','CANCEL_REQUESTED','WAITING_AGENT','WAITING_USER_INPUT','PAUSED')"
     ).run(state, nowIso, attempt, id);
     if (!changed.changes) return false;
     const safeResult = typeof result === 'string' ? redactSecrets(result) : result;
@@ -5437,6 +5441,86 @@ export class TaskStore {
         questionId: questionId ?? null,
         resumedFromSlotQueue: true,
       }, { runId: taskRow.run });
+      return { claimed: true, stale: false, task: this.get(taskId) };
+    });
+  }
+
+  /**
+   * Transitions a RUNNING attempt to PAUSED at a cooperative turn boundary.
+   * Keeps sa_tasks.state = 'RUNNING' (so supervisors/queues never settle early),
+   * while setting sa_attempts.state = 'PAUSED' to immediately release the global concurrency slot.
+   */
+  pauseAttempt({
+    taskId,
+    attemptId,
+    waitingReason = '已在轮次边界暂停，等待继续执行',
+  } = {}) {
+    if (!taskId || !attemptId) return { paused: false, stale: true };
+    const safeReason = redactText(String(waitingReason || '已在轮次边界暂停，等待继续执行')).trim();
+    return this.transaction(() => {
+      const taskRow = this.db.prepare('SELECT id, run, state FROM sa_tasks WHERE id=?').get(taskId);
+      const attemptRow = this.db.prepare('SELECT id, task, state FROM sa_attempts WHERE id=?').get(attemptId);
+      if (
+        !taskRow ||
+        taskRow.state !== 'RUNNING' ||
+        !attemptRow ||
+        attemptRow.task !== taskId ||
+        attemptRow.state !== 'RUNNING'
+      ) {
+        return { paused: false, stale: true };
+      }
+      const nowIso = new Date().toISOString();
+      this.db.prepare("UPDATE sa_attempts SET state='PAUSED' WHERE id=? AND task=? AND state='RUNNING'")
+        .run(attemptId, taskId);
+      this.db.prepare(
+        "UPDATE sa_tasks SET waiting_reason=?, version=version+1, updated=? WHERE id=? AND state='RUNNING'"
+      ).run(safeReason, nowIso, taskId);
+      return { paused: true, stale: false, task: this.get(taskId) };
+    });
+  }
+
+  /**
+   * Claims a global concurrency slot for resuming a PAUSED attempt back to RUNNING.
+   * When `forFinishOnly` is true (resume without new input -> no additional ACP prompt),
+   * transitions PAUSED -> RUNNING directly so the already-completed turn can finalize cleanly.
+   */
+  claimSlotForPausedTask({
+    taskId,
+    attemptId,
+    maxConcurrency = this.policy.maxConcurrency,
+    forFinishOnly = false,
+  } = {}) {
+    if (!taskId || !attemptId) return { claimed: false, stale: true };
+    const effMaxConcurrency = Math.max(1, Number(maxConcurrency ?? this.policy.maxConcurrency) || 1);
+    return this.transaction(() => {
+      const taskRow = this.db.prepare('SELECT id, run, state FROM sa_tasks WHERE id=?').get(taskId);
+      const attemptRow = this.db.prepare('SELECT id, task, state FROM sa_attempts WHERE id=?').get(attemptId);
+      if (
+        !taskRow ||
+        taskRow.state !== 'RUNNING' ||
+        !attemptRow ||
+        attemptRow.task !== taskId ||
+        attemptRow.state !== 'PAUSED'
+      ) {
+        return { claimed: false, stale: true };
+      }
+      const nowIso = new Date().toISOString();
+      if (!forFinishOnly) {
+        const activeCount = this.db
+          .prepare("SELECT count(*) AS n FROM sa_attempts WHERE state IN ('RUNNING','CANCEL_REQUESTED','WAITING_AGENT')")
+          .get().n;
+        if (activeCount >= effMaxConcurrency) {
+          this.db.prepare(
+            "UPDATE sa_tasks SET waiting_reason=?, version=version+1, updated=? WHERE id=? AND state='RUNNING'"
+          ).run('已请求继续，等待并发空位后沿原会话继续', nowIso, taskId);
+          return { claimed: false, stale: false, activeCount, maxConcurrency: effMaxConcurrency, task: this.get(taskId) };
+        }
+      }
+      this.db.prepare("UPDATE sa_attempts SET state='RUNNING' WHERE id=? AND task=? AND state='PAUSED'")
+        .run(attemptId, taskId);
+      this.db.prepare(
+        "UPDATE sa_tasks SET waiting_reason=NULL, version=version+1, updated=? WHERE id=? AND state='RUNNING'"
+      ).run(nowIso, taskId);
       return { claimed: true, stale: false, task: this.get(taskId) };
     });
   }

@@ -723,6 +723,9 @@ test('maxConcurrency=1 slot queueing: answering A while B runs accepts answer on
   defaultAcpComplianceGuard.resetAll();
   const tmpDir = makeTempDir('orca-tq-slot-');
   const traceAPath = path.join(tmpDir, 'trace-slot-a.json');
+  const releaseBFile = path.join(tmpDir, 'release-slot-b.flag');
+  const crashTriggerFile = path.join(tmpDir, 'trigger-slot-crash.flag');
+  const releaseBlockerFile = path.join(tmpDir, 'release-slot-blocker.flag');
   const store = new TaskStore(':memory:', { policy: { maxConcurrency: 1 } });
 
   try {
@@ -730,13 +733,13 @@ test('maxConcurrency=1 slot queueing: answering A while B runs accepts answer on
       '--ask-question=请确认并发槽恢复参数',
       `--trace-file=${traceAPath}`,
     ]);
-    const agentB = makeQuestionFixtureAgent('slot-b', ['--delay=900']);
+    const agentB = makeQuestionFixtureAgent('slot-b', [`--release-file=${releaseBFile}`]);
     const agentCancel = makeQuestionFixtureAgent('slot-cancel', ['--ask-question=排队等待空位时被取消']);
     const agentCrash = makeQuestionFixtureAgent('slot-crash', [
       '--ask-question=排队等待空位时子进程崩溃',
-      '--crash-after-question-ms=350',
+      `--crash-after-question-file=${crashTriggerFile}`,
     ]);
-    const agentBlocker = makeQuestionFixtureAgent('slot-blocker', ['--delay=2500']);
+    const agentBlocker = makeQuestionFixtureAgent('slot-blocker', [`--release-file=${releaseBlockerFile}`]);
     const agents = [agentA, agentB, agentCancel, agentCrash, agentBlocker];
     const orch = new Orchestrator(store, { getAgents: async () => agents });
 
@@ -808,7 +811,8 @@ test('maxConcurrency=1 slot queueing: answering A while B runs accepts answer on
       err => err.code === 'TASK_QUESTION_ALREADY_ANSWERED',
     );
 
-    // Wait for B to finish -> event-driven slot release must resume A on exact same attempt & session!
+    // Explicitly release B now that slot-queueing assertions are verified -> event-driven slot release resumes A on exact same attempt & session!
+    writeFileSync(releaseBFile, 'go', 'utf8');
     const doneB = await dispB.done;
     assert.equal(doneB.state, 'SUCCEEDED');
     const doneA = await dispA.done;
@@ -881,11 +885,14 @@ test('maxConcurrency=1 slot queueing: answering A while B runs accepts answer on
     const ansCrash = orch.answerTaskQuestion({ questionId: qCrash.id, answer: '准备崩溃', conversationId: conv2 });
     assert.equal(ansCrash.queuedForSlot, true);
 
-    // Cancel tCancel while queued for slot
+    // Cancel tCancel while queued for slot (tBlock stays deterministically held)
     orch.cancelTask(tCancel.taskId);
     const doneCancel = await dCancel.done;
     assert.equal(doneCancel.state, 'CANCELLED');
     assert.equal(store.get(tCancel.taskId).state, 'CANCELLED');
+
+    // Only trigger simulated crash AFTER both answers are confirmed queued and cancel is settled
+    writeFileSync(crashTriggerFile, 'crash', 'utf8');
 
     // tCrash dies while queued for slot -> INTERRUPTED cleanly
     const doneCrash = await dCrash.done;
@@ -893,6 +900,8 @@ test('maxConcurrency=1 slot queueing: answering A while B runs accepts answer on
     assert.equal(store.get(tCrash.taskId).state, 'INTERRUPTED');
     assert.equal(store.getTaskQuestion(qCrash.id).status, 'interrupted');
 
+    // Release blocker only after BOTH cancel and crash assertions are complete
+    writeFileSync(releaseBlockerFile, 'go', 'utf8');
     const doneBlock = await dBlock.done;
     assert.equal(doneBlock.state, 'SUCCEEDED');
   } finally {

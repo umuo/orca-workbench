@@ -15,6 +15,10 @@ import {
   parseExclusiveTaskQuestionOutput,
   buildTaskQuestionContinuationPrompt,
 } from './task-question-protocol.mjs';
+import {
+  MAX_TASK_FOLLOWUP_ROUNDS,
+  buildTaskFollowupContinuationPrompt,
+} from './task-control-protocol.mjs';
 
 const PLAN_MODE_SYSTEM_NOTICE = [
   '【当前处于 Plan 仅规划模式】',
@@ -34,10 +38,27 @@ process.once('message', async ({
   sessionGrantedKeys = [],
   autoApprovePermissions = false,
   allowUserQuestions = false,
+  allowTaskControl = false,
 }) => {
   const pendingPermissions = new Map();
   let pendingUserQuestion = null;
+  let pendingTurnBoundary = null;
+  let pendingFollowupConfirm = null;
   let cancelling = false;
+
+  function confirmPendingFollowup(evidence = 'first_chunk') {
+    if (!pendingFollowupConfirm || pendingFollowupConfirm.confirmed) return;
+    pendingFollowupConfirm.confirmed = true;
+    try {
+      process.send({
+        type: 'followup_ack',
+        directiveId: pendingFollowupConfirm.directiveId,
+        turnNo: pendingFollowupConfirm.turnNo,
+        evidence,
+        session: agent.connection.sessionId ?? null,
+      });
+    } catch {}
+  }
 
   const effectiveRuntimeMode = autoApprovePermissions === true
     ? 'full-access'
@@ -61,6 +82,9 @@ process.once('message', async ({
         if (cancelling) {
           return { outcome: { outcome: 'cancelled' } };
         }
+        // An incoming ACP requestPermission on a follow-up turn is verifiable proof the ACP session received the turn.
+        // Emit followup_ack BEFORE permission events so persisted replay order stays strictly chronological.
+        confirmPendingFollowup('permission_request');
         const safeToolCall = redactSecrets(params?.toolCall ?? {});
         const safeOptions = Array.isArray(params?.options) ? redactSecrets(params.options) : [];
         const evaluation = evaluatePermissionRequest(safeToolCall, {
@@ -177,6 +201,19 @@ process.once('message', async ({
       }
       return;
     }
+    if (message.type === 'turn_boundary_decision' && message.requestId) {
+      if (pendingTurnBoundary && pendingTurnBoundary.requestId === message.requestId) {
+        const active = pendingTurnBoundary;
+        pendingTurnBoundary = null;
+        active.cleanup?.();
+        active.resolve({
+          action: typeof message.action === 'string' ? message.action : 'finish',
+          directiveId: typeof message.directiveId === 'string' ? message.directiveId : null,
+          instruction: typeof message.instruction === 'string' ? message.instruction : '',
+        });
+      }
+      return;
+    }
     if (message.type === 'cancel') {
       cancelling = true;
       for (const [reqId, resolver] of pendingPermissions.entries()) {
@@ -188,6 +225,12 @@ process.once('message', async ({
         pendingUserQuestion = null;
         active.cleanup?.();
         active.reject(new Error('Task cancelled while waiting for user answer'));
+      }
+      if (pendingTurnBoundary) {
+        const active = pendingTurnBoundary;
+        pendingTurnBoundary = null;
+        active.cleanup?.();
+        active.reject(new Error('Task cancelled while parked at turn boundary'));
       }
       void agent.connection.cancel().catch(() => {});
     }
@@ -248,10 +291,17 @@ process.once('message', async ({
 
     async function runPromptTurn(payload) {
       let turnOutput = '';
+      let sawAcpResponse = false;
       for await (const chunk of agent.connection.promptStream(payload)) {
         if (agent.connection.sessionId && !sessionSent) {
           sessionSent = true;
           process.send({ type: 'session', session: agent.connection.sessionId });
+        }
+        if (chunk && typeof chunk === 'object' && ['session-update', 'tool_call', 'tool_result', 'text'].includes(chunk.type)) {
+          sawAcpResponse = true;
+          // Confirm follow-up delivery on the VERY FIRST verifiable ACP event BEFORE emitting tool/activity,
+          // guaranteeing seq(task.control_followup_delivered) < seq(Turn 2 first output/tool).
+          confirmPendingFollowup('first_chunk');
         }
         if (chunk.type === 'session-update' && chunk.update && typeof chunk.update === 'object') {
           const update = chunk.update;
@@ -320,6 +370,16 @@ process.once('message', async ({
         pending += safeChunk;
         if (turnOutput.length > 160000) throw new Error('Output limit exceeded');
       }
+      const proc = agent.connection.agentProcess;
+      if (!cancelling && proc && (proc.exitCode !== null || proc.signalCode !== null)) {
+        const err = new Error(`ACP 执行进程在响应完成前退出 (code: ${proc.exitCode}, signal: ${proc.signalCode})`);
+        err.code = 'ACP_PROCESS_LOST';
+        throw err;
+      }
+      // Valid no-text ACP completion (session/prompt returned stopReason end_turn cleanly while agent stayed alive).
+      if (!cancelling && !sawAcpResponse) {
+        confirmPendingFollowup('prompt_completed');
+      }
       return turnOutput;
     }
 
@@ -375,9 +435,61 @@ process.once('message', async ({
       });
     }
 
+    function waitForTurnBoundary(currentTurnNo) {
+      if (cancelling) {
+        return Promise.reject(new Error('Task cancelled while parked at turn boundary'));
+      }
+      const proc = agent.connection.agentProcess;
+      if (proc && (proc.exitCode !== null || proc.signalCode !== null)) {
+        const err = new Error(`ACP agent process exited at turn boundary (code: ${proc.exitCode}, signal: ${proc.signalCode})`);
+        err.code = 'ACP_PROCESS_LOST';
+        return Promise.reject(err);
+      }
+      const requestId = randomUUID();
+      return new Promise((resolve, reject) => {
+        const onProcExit = (code, signal) => {
+          if (pendingTurnBoundary?.requestId !== requestId) return;
+          pendingTurnBoundary = null;
+          cleanup();
+          const err = new Error(`ACP 执行进程在轮次边界暂停期间退出 (code: ${code}, signal: ${signal})`);
+          err.code = 'ACP_PROCESS_LOST';
+          reject(err);
+        };
+        const onProcError = procErr => {
+          if (pendingTurnBoundary?.requestId !== requestId) return;
+          pendingTurnBoundary = null;
+          cleanup();
+          const err = new Error(`ACP 执行进程在轮次边界暂停期间出错：${procErr?.message || procErr}`);
+          err.code = 'ACP_PROCESS_LOST';
+          reject(err);
+        };
+        const cleanup = () => {
+          try { proc?.off('exit', onProcExit); } catch {}
+          try { proc?.off('error', onProcError); } catch {}
+        };
+        proc?.once('exit', onProcExit);
+        proc?.once('error', onProcError);
+        pendingTurnBoundary = { requestId, resolve, reject, cleanup };
+        try {
+          process.send({
+            type: 'turn_boundary',
+            requestId,
+            turnNo: currentTurnNo,
+            session: agent.connection.sessionId ?? null,
+          });
+        } catch (sendErr) {
+          pendingTurnBoundary = null;
+          cleanup();
+          reject(sendErr);
+        }
+      });
+    }
+
     let currentPayload = initialPromptPayload;
     let output = '';
+    let turnNo = 1;
     let questionRounds = 0;
+    let followupRounds = 0;
     const MAX_QUESTION_ROUNDS = 8;
     while (true) {
       const turnOutput = await runPromptTurn(currentPayload);
@@ -388,26 +500,67 @@ process.once('message', async ({
       const parsedQuestion = allowUserQuestions === true
         ? parseExclusiveTaskQuestionOutput(turnOutput)
         : null;
-      if (!parsedQuestion) {
-        output = turnOutput;
-        break;
+      if (parsedQuestion) {
+        questionRounds += 1;
+        if (questionRounds > MAX_QUESTION_ROUNDS) {
+          throw new Error(`单次任务向用户提问次数超过上限（${MAX_QUESTION_ROUNDS}）`);
+        }
+        const userAnswer = await waitForUserAnswer(parsedQuestion);
+        if (cancelling) {
+          throw new Error('ACP prompt cancelled');
+        }
+        turnNo += 1;
+        currentPayload = buildTaskQuestionContinuationPrompt({
+          question: parsedQuestion.question,
+          context: parsedQuestion.context,
+          answer: userAnswer,
+          interactionMode: effectiveInteractionMode,
+          mode,
+          isOrchestrationReview: allowUserQuestions === true && context?.kind === 'review',
+        });
+        continue;
       }
-      questionRounds += 1;
-      if (questionRounds > MAX_QUESTION_ROUNDS) {
-        throw new Error(`单次任务向用户提问次数超过上限（${MAX_QUESTION_ROUNDS}）`);
+
+      if (allowTaskControl === true) {
+        const decision = await waitForTurnBoundary(turnNo);
+        if (cancelling || decision?.action === 'cancel') {
+          throw new Error('ACP prompt cancelled');
+        }
+        if (decision?.action === 'followup' && typeof decision.instruction === 'string' && decision.instruction.trim()) {
+          if (followupRounds >= MAX_TASK_FOLLOWUP_ROUNDS) {
+            try {
+              process.send({
+                type: 'followup_rejected',
+                directiveId: decision.directiveId,
+                reason: `单次任务补充轮次已达上限（${MAX_TASK_FOLLOWUP_ROUNDS}）`,
+                session: agent.connection.sessionId ?? null,
+              });
+            } catch {}
+            output = turnOutput;
+            break;
+          }
+          followupRounds += 1;
+          turnNo += 1;
+          // Do NOT send followup_ack here before promptStream starts!
+          // Defer confirmation until ACP emits a verifiable event or completes session/prompt cleanly.
+          pendingFollowupConfirm = {
+            directiveId: decision.directiveId,
+            turnNo,
+            confirmed: false,
+          };
+          currentPayload = buildTaskFollowupContinuationPrompt({
+            instruction: decision.instruction,
+            turnNo,
+            interactionMode: effectiveInteractionMode,
+            mode,
+            isOrchestrationReview: allowUserQuestions === true && context?.kind === 'review',
+          });
+          continue;
+        }
       }
-      const userAnswer = await waitForUserAnswer(parsedQuestion);
-      if (cancelling) {
-        throw new Error('ACP prompt cancelled');
-      }
-      currentPayload = buildTaskQuestionContinuationPrompt({
-        question: parsedQuestion.question,
-        context: parsedQuestion.context,
-        answer: userAnswer,
-        interactionMode: effectiveInteractionMode,
-        mode,
-        isOrchestrationReview: allowUserQuestions === true && context?.kind === 'review',
-      });
+
+      output = turnOutput;
+      break;
     }
     flush();
     process.send({
@@ -441,6 +594,11 @@ process.once('message', async ({
     if (pendingUserQuestion) {
       const active = pendingUserQuestion;
       pendingUserQuestion = null;
+      active.cleanup?.();
+    }
+    if (pendingTurnBoundary) {
+      const active = pendingTurnBoundary;
+      pendingTurnBoundary = null;
       active.cleanup?.();
     }
     for (const [reqId, resolver] of pendingPermissions.entries()) {

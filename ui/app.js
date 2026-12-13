@@ -1322,6 +1322,7 @@ function switchView(target, settingsSection = null) {
   const prevView = currentView;
   const wasSettings = prevView === 'settings';
   if (prevView === 'workspace' && target !== 'workspace') {
+    cancelPendingSidebarSubthreadNav();
     agentThreadReader?.close?.({ restoreFocus: false, restoreScroll: false });
     saveCurrentWorkspaceScroll();
   }
@@ -4987,7 +4988,109 @@ function renderApprovals(runDetail) {
 }
 
 // ===== Concurrent Agent Roster & Per-Agent Execution Process =====
-function taskDotInfo(state) {
+const LIVE_TASK_PAUSE_STATE_MAX = 200;
+const liveTaskPauseStateByRunTask = new Map();
+
+function getEffectiveTaskPauseState(task) {
+  if (!task || task.state !== 'RUNNING') return 'none';
+  const liveKey = (task.runId && task.taskId) ? makeRunTaskKey(task.runId, task.taskId) : '';
+  const liveRec = liveKey ? liveTaskPauseStateByRunTask.get(liveKey) : null;
+  if (liveRec?.state === 'resume_waiting_slot') return 'resume_waiting_slot';
+  if (task.attemptState === 'PAUSED' || task.pauseState === 'paused' || liveRec?.state === 'paused') return 'paused';
+  if (task.pauseState === 'pause_requested' || liveRec?.state === 'pause_requested') return 'pause_requested';
+  if (typeof window.SuperAgentSidebar?.resolveTaskPauseState === 'function') {
+    return window.SuperAgentSidebar.resolveTaskPauseState(task);
+  }
+  return 'none';
+}
+
+function syncLivePauseStatesIntoTasks(tasks, fallbackRunId = '') {
+  if (!Array.isArray(tasks)) return tasks;
+  for (const t of tasks) {
+    if (!t || !t.taskId) continue;
+    const rid = t.runId || fallbackRunId || '';
+    const key = rid ? makeRunTaskKey(rid, t.taskId) : '';
+    const liveRec = key ? liveTaskPauseStateByRunTask.get(key) : null;
+    if (t.state !== 'RUNNING') {
+      if (key) liveTaskPauseStateByRunTask.delete(key);
+      t.pauseState = 'none';
+      continue;
+    }
+    if (t.attemptState === 'PAUSED') {
+      if (liveRec?.state === 'resume_waiting_slot') {
+        t.pauseState = 'resume_waiting_slot';
+      } else {
+        t.pauseState = 'paused';
+        if (liveRec?.pausedAt) t.pausedAt = liveRec.pausedAt;
+      }
+    } else if (liveRec?.state === 'pause_requested') {
+      t.pauseState = 'pause_requested';
+    } else {
+      if (key && liveRec && (liveRec.state === 'paused' || liveRec.state === 'resume_waiting_slot')) {
+        liveTaskPauseStateByRunTask.delete(key);
+      }
+      t.pauseState = 'none';
+    }
+  }
+  return tasks;
+}
+
+function applyLiveTaskPauseState(runId, taskId, nextState, { pausedAt = null } = {}) {
+  if (!taskId) return null;
+  const owner = drafts.find(d =>
+    (runId && (d.runId === runId || (Array.isArray(d.plan) && d.plan.some(t => t && t.runId === runId))))
+    || (Array.isArray(d.plan) && d.plan.some(t => t && t.taskId === taskId)),
+  ) || null;
+  const effectiveRunId = runId || owner?.plan?.find(t => t && t.taskId === taskId)?.runId || owner?.runId || '';
+  const key = effectiveRunId ? makeRunTaskKey(effectiveRunId, taskId) : '';
+
+  if (key) {
+    if (!nextState || nextState === 'none') {
+      liveTaskPauseStateByRunTask.delete(key);
+    } else {
+      liveTaskPauseStateByRunTask.delete(key);
+      liveTaskPauseStateByRunTask.set(key, {
+        state: nextState,
+        pausedAt: pausedAt || (nextState === 'paused' ? new Date().toISOString() : null),
+        updatedAt: Date.now(),
+      });
+      evictBoundedMap(liveTaskPauseStateByRunTask, LIVE_TASK_PAUSE_STATE_MAX);
+    }
+  }
+
+  const patchTaskList = list => {
+    if (!Array.isArray(list)) return;
+    const t = list.find(item => item && item.taskId === taskId);
+    if (!t) return;
+    if (t.state !== 'RUNNING') {
+      t.pauseState = 'none';
+      return;
+    }
+    t.pauseState = nextState || 'none';
+    if (nextState === 'paused') {
+      t.attemptState = 'PAUSED';
+      if (pausedAt) t.pausedAt = pausedAt;
+    } else if (nextState === 'none' && t.attemptState === 'PAUSED') {
+      t.attemptState = 'RUNNING';
+      delete t.pausedAt;
+    }
+  };
+
+  if (inspectedRunOverride?.runId === effectiveRunId) patchTaskList(inspectedRunOverride.tasks);
+  if (activeRunDetail?.runId === effectiveRunId) patchTaskList(activeRunDetail.tasks);
+  if (owner?.plan) patchTaskList(owner.plan);
+  return owner;
+}
+
+function taskDotInfo(stateOrTask) {
+  const isObj = stateOrTask && typeof stateOrTask === 'object';
+  const state = isObj ? stateOrTask.state : stateOrTask;
+  if (isObj && state === 'RUNNING') {
+    const ps = getEffectiveTaskPauseState(stateOrTask);
+    if (ps === 'paused') return { cls: 'waiting', active: false };
+    if (ps === 'resume_waiting_slot') return { cls: 'queued', active: false };
+    if (ps === 'pause_requested') return { cls: 'running pulse', active: true };
+  }
   if (state === 'RUNNING' || state === 'CANCEL_REQUESTED' || state === 'WAITING_AGENT') {
     return { cls: 'running pulse', active: true };
   }
@@ -5413,6 +5516,43 @@ function deriveTaskVisualStatus(item, allTasks = [], runDetail = null, draft = n
     : (draft?.runId === effectiveRunId ? (draft?.runStatus || null) : null);
 
   if (item.state === 'RUNNING' || item.state === 'WAITING_AGENT') {
+    const pauseState = getEffectiveTaskPauseState(item);
+    if (pauseState === 'paused') {
+      return {
+        key: 'paused',
+        label: '已暂停',
+        tone: 'warn',
+        nodeKind: 'waiting',
+        cardTone: 'waiting',
+        dotCls: 'waiting',
+        active: false,
+        note: '已在轮次边界暂停，可进入会话继续或补充要求',
+      };
+    }
+    if (pauseState === 'resume_waiting_slot') {
+      return {
+        key: 'resume_waiting_slot',
+        label: '等待空位继续',
+        tone: 'info',
+        nodeKind: 'queued',
+        cardTone: 'queued',
+        dotCls: 'queued',
+        active: false,
+        note: '已请求继续，等待并发空位后沿原会话继续',
+      };
+    }
+    if (pauseState === 'pause_requested') {
+      return {
+        key: 'pause_requested',
+        label: '已请求暂停',
+        tone: 'warn',
+        nodeKind: 'running',
+        cardTone: 'running',
+        dotCls: 'running pulse',
+        active: true,
+        note: '已请求暂停，当前轮次结束后生效',
+      };
+    }
     const label = item.kind === 'review' ? '审查中' : (item.state === 'WAITING_AGENT' ? '等待 Agent' : '执行中');
     return { key: 'running', label, tone: 'info', nodeKind: 'running', cardTone: 'running', dotCls: 'running pulse', active: true, note: '' };
   }
@@ -5629,9 +5769,14 @@ function formatTaskDisplayName(item) {
 
 function matchesAgentFilter(task, filter) {
   if (filter === 'all') return true;
-  if (filter === 'running') return ['RUNNING', 'CANCEL_REQUESTED', 'WAITING_AGENT'].includes(task.state);
+  const pauseState = getEffectiveTaskPauseState(task);
+  const isPausedOrQueuedResume = pauseState === 'paused' || pauseState === 'resume_waiting_slot';
+  if (filter === 'running') {
+    return ['RUNNING', 'CANCEL_REQUESTED', 'WAITING_AGENT'].includes(task.state) && !isPausedOrQueuedResume;
+  }
   if (filter === 'pending') {
     return ['CREATED', 'READY', 'BLOCKED', 'WAITING_APPROVAL', 'WAITING_USER_INPUT'].includes(task.state)
+      || isPausedOrQueuedResume
       || (task.kind === 'review' && task.state === 'SUCCEEDED' && task.acceptanceState === 'pending');
   }
   if (filter === 'done') {
@@ -5872,11 +6017,11 @@ function selectAgentTask(taskId, forceSplit = false, expandPanel = false, opts =
       agentFilter = 'all';
     }
   }
-  if (expandPanel || fromGrid) {
+  if ((expandPanel || fromGrid) && !opts?.skipAutoScroll) {
     pendingPipelineScrollTaskId = taskId || null;
   }
   displayDrafts({ skipAnimation: true });
-  if ((expandPanel || fromGrid) && taskId) {
+  if ((expandPanel || fromGrid) && !opts?.skipAutoScroll && taskId) {
     requestAnimationFrame(() => {
       const detailEl = el('agent-detail');
       if (detailEl && !detailEl.closest('.hidden')) {
@@ -6533,11 +6678,16 @@ function renderAgentDetail(item, allTasks, draft) {
             : 'tone-muted';
     badge.textContent = status.label;
     stripNodes.push(badge);
-    if (item.startedAt) {
+    if (item.startedAt && status.key !== 'paused' && status.key !== 'resume_waiting_slot') {
       const dur = document.createElement('span');
       if (status.active) dur.dataset.elapsedStart = item.startedAt;
       dur.textContent = `耗时 ${formatElapsed(item.startedAt, status.active ? null : item.endedAt)}`;
       stripNodes.push(dur);
+    } else if (status.note && (status.key === 'paused' || status.key === 'resume_waiting_slot')) {
+      const noteSpan = document.createElement('span');
+      noteSpan.className = 'pipeline-pause-note';
+      noteSpan.textContent = status.note;
+      stripNodes.push(noteSpan);
     }
     if (status.active && item.latestTool) {
       const toolSpan = document.createElement('span');
@@ -10876,6 +11026,12 @@ function deriveExecSummaryPresentation({ draft, tasks, runId, runDetail, progres
   }
 
   const runningTasks = tasks.filter(t => ['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED'].includes(t?.state));
+  const activeRunningTasks = runningTasks.filter(t => {
+    const ps = getEffectiveTaskPauseState(t);
+    return ps !== 'paused' && ps !== 'resume_waiting_slot';
+  });
+  const pausedTasks = runningTasks.filter(t => getEffectiveTaskPauseState(t) === 'paused');
+  const resumeWaitingTasks = runningTasks.filter(t => getEffectiveTaskPauseState(t) === 'resume_waiting_slot');
   const failedTasks = tasks.filter(t => ['FAILED', 'INTERRUPTED'].includes(t?.state));
   const doneTasks = tasks.filter(t => t?.state === 'SUCCEEDED');
   const pendingQuestions = getPendingTaskQuestionsForRun(draft, tasks, runId);
@@ -10980,38 +11136,75 @@ function deriveExecSummaryPresentation({ draft, tasks, runId, runDetail, progres
     const firstQTask = tasks.find(t => t.taskId === firstQ.taskId)
       || tasks.find(t => t.state === 'WAITING_USER_INPUT');
     const actor = firstQTask?.roleName ? `@${firstQTask.roleName}` : (firstQTask?.agent || '执行任务');
-    const runNote = runningTasks.length > 0 ? ` · ${runningTasks.length} 项运行中` : '';
+    const runNote = activeRunningTasks.length > 0 ? ` · ${activeRunningTasks.length} 项运行中` : '';
+    const pauseNote = pausedTasks.length > 0 ? ` · ${pausedTasks.length} 项已暂停` : '';
     const failNote = failedTasks.length > 0 ? ` · ${failedTasks.length} 项异常` : '';
     const countNote = total > 1 ? ` · ${doneTasks.length}/${total} 已完成` : '';
     fullHeadline = pendingQuestions.length > 1
-      ? `${pendingQuestions.length} 项任务待你答复${runNote}${failNote}${countNote}`
-      : `${actor} 待你答复${runNote}${failNote}${countNote}`;
+      ? `${pendingQuestions.length} 项任务待你答复${runNote}${pauseNote}${failNote}${countNote}`
+      : `${actor} 待你答复${runNote}${pauseNote}${failNote}${countNote}`;
     fullTitle = firstQ.question ? `${fullHeadline}：${String(firstQ.question).replace(/\s+/g, ' ').trim()}` : fullHeadline;
     dotCls = 'roster-dot waiting';
     tone = 'warn';
     cta = null;
     expandedLabel = total > 1 ? `执行摘要 · 待答复 · ${total} 个任务` : '执行摘要 · 待答复';
-  } else if (runningTasks.length > 0 || activeTests.length > 0) {
-    if (!wf && runningTasks.length === 1 && activeTests.length === 0) {
-      const activeTask = runningTasks[0];
-      const baseLabel = formatSummaryTaskLabel(activeTask);
+  } else if (activeRunningTasks.length > 0 || activeTests.length > 0) {
+    let isPauseReqOnly = false;
+    if (!wf && activeRunningTasks.length === 1 && activeTests.length === 0) {
+      const activeTask = activeRunningTasks[0];
+      const ps = getEffectiveTaskPauseState(activeTask);
       const slotNote = queuedSlotTasks.length > 0 ? ` · ${queuedSlotTasks.length} 项等空位` : '';
+      const pauseNote = pausedTasks.length > 0 ? ` · ${pausedTasks.length} 项已暂停` : '';
       const failNote = failedTasks.length > 0 ? ` · ${failedTasks.length} 项异常` : '';
       const countNote = total > 1 ? ` · ${total} 个任务` : '';
-      fullHeadline = `${baseLabel}${slotNote}${failNote}${countNote}`;
-      const toolName = String(activeTask.latestTool || '').trim();
-      fullTitle = toolName ? `${fullHeadline}（当前操作：${toolName}）` : fullHeadline;
-    } else if (!wf && runningTasks.length > 1) {
-      const roleNames = runningTasks.slice(0, 2).map(t => (t.roleName ? `@${t.roleName}` : (t.agent || 'Agent')));
-      const extraRun = runningTasks.length > 2 ? ` 等 ${runningTasks.length} 项` : '';
+      if (ps === 'pause_requested') {
+        isPauseReqOnly = true;
+        const actor = activeTask.roleName ? `@${activeTask.roleName}` : (activeTask.agent || '执行任务');
+        fullHeadline = `${actor} 已请求暂停，本轮结束后生效${slotNote}${pauseNote}${failNote}${countNote}`;
+        fullTitle = fullHeadline;
+      } else {
+        const baseLabel = formatSummaryTaskLabel(activeTask);
+        fullHeadline = `${baseLabel}${slotNote}${pauseNote}${failNote}${countNote}`;
+        const toolName = String(activeTask.latestTool || '').trim();
+        fullTitle = toolName ? `${fullHeadline}（当前操作：${toolName}）` : fullHeadline;
+      }
+    } else if (!wf && activeRunningTasks.length > 1) {
+      const roleNames = activeRunningTasks.slice(0, 2).map(t => (t.roleName ? `@${t.roleName}` : (t.agent || 'Agent')));
+      const extraRun = activeRunningTasks.length > 2 ? ` 等 ${activeRunningTasks.length} 项` : '';
       const slotNote = queuedSlotTasks.length > 0 ? ` · ${queuedSlotTasks.length} 项等空位` : '';
+      const pauseNote = pausedTasks.length > 0 ? ` · ${pausedTasks.length} 项已暂停` : '';
       const failNote = failedTasks.length > 0 ? ` · ${failedTasks.length} 项异常` : '';
-      fullHeadline = `${runningTasks.length} 项运行中（${roleNames.join('、')}${extraRun}）${slotNote}${failNote} · 共 ${total} 个任务`;
+      fullHeadline = `${activeRunningTasks.length} 项运行中（${roleNames.join('、')}${extraRun}）${slotNote}${pauseNote}${failNote} · 共 ${total} 个任务`;
       fullTitle = defaultHeadline ? `${fullHeadline}｜${defaultHeadline}` : fullHeadline;
     }
     dotCls = 'roster-dot running pulse';
-    tone = failedTasks.length > 0 ? 'danger' : 'info';
-    expandedLabel = total > 1 ? `执行摘要 · ${total} 个任务` : '执行摘要 · 运行中';
+    tone = failedTasks.length > 0 ? 'danger' : (isPauseReqOnly ? 'warn' : 'info');
+    expandedLabel = isPauseReqOnly
+      ? (total > 1 ? `执行摘要 · 已请求暂停 · ${total} 个任务` : '执行摘要 · 已请求暂停')
+      : (total > 1 ? `执行摘要 · ${total} 个任务` : '执行摘要 · 运行中');
+  } else if (!wf && pausedTasks.length > 0) {
+    const firstPaused = pausedTasks[0];
+    const actor = firstPaused?.roleName ? `@${firstPaused.roleName}` : (firstPaused?.agent || '执行任务');
+    const failNote = failedTasks.length > 0 ? ` · ${failedTasks.length} 项异常` : '';
+    const countNote = total > 1 ? ` · ${total} 个任务` : '';
+    fullHeadline = pausedTasks.length > 1
+      ? `${pausedTasks.length} 项任务已暂停（轮次边界）${failNote}${countNote}`
+      : `${actor} 已暂停（轮次边界）${failNote}${countNote}`;
+    fullTitle = fullHeadline;
+    dotCls = 'roster-dot waiting';
+    tone = 'warn';
+    cta = null;
+    expandedLabel = total > 1 ? `执行摘要 · 已暂停 · ${total} 个任务` : '执行摘要 · 已暂停';
+  } else if (!wf && resumeWaitingTasks.length > 0) {
+    const firstRes = resumeWaitingTasks[0];
+    const actor = firstRes?.roleName ? `@${firstRes.roleName}` : (firstRes?.agent || '执行任务');
+    const countNote = total > 1 ? ` · ${total} 个任务` : '';
+    fullHeadline = `${actor} 已请求继续，等待并发空位${countNote}`;
+    fullTitle = fullHeadline;
+    dotCls = 'roster-dot queued';
+    tone = 'info';
+    cta = null;
+    expandedLabel = total > 1 ? `执行摘要 · 等待空位 · ${total} 个任务` : '执行摘要 · 等待空位';
   } else if (!wf && queuedSlotTasks.length > 0) {
     const firstSlot = queuedSlotTasks[0];
     const actor = firstSlot?.roleName ? `@${firstSlot.roleName}` : (firstSlot?.agent || '执行任务');
@@ -12580,6 +12773,15 @@ function syncPipelineHeaderAndControls(tasks, runId, runDetail, draft = null) {
   const readyCount = tasks.filter(t => t.state === 'READY' && t.kind !== 'merge').length;
   const blockedCount = tasks.filter(t => t.state === 'BLOCKED').length;
   const runningTasks = tasks.filter(t => ['RUNNING', 'CANCEL_REQUESTED', 'WAITING_AGENT'].includes(t.state));
+  const activeRunningTasks = runningTasks.filter(t => {
+    const ps = getEffectiveTaskPauseState(t);
+    return ps !== 'paused' && ps !== 'resume_waiting_slot';
+  });
+  const pausedTasks = runningTasks.filter(t => getEffectiveTaskPauseState(t) === 'paused');
+  const resumeWaitingTasks = runningTasks.filter(t => getEffectiveTaskPauseState(t) === 'resume_waiting_slot');
+  const activeRunningCount = activeRunningTasks.length;
+  const pausedCount = pausedTasks.length;
+  const resumeWaitingCount = resumeWaitingTasks.length;
   const runningCount = runningTasks.length;
   const doneCount = tasks.filter(t => matchesAgentFilter(t, 'done')).length;
   const failedCount = tasks.filter(t => ['FAILED', 'INTERRUPTED'].includes(t.state)).length;
@@ -12607,9 +12809,9 @@ function syncPipelineHeaderAndControls(tasks, runId, runDetail, draft = null) {
 
   if (orb) {
     orb.className = 'pipeline-orb';
-    if (runningCount > 0 || workflowRunning) orb.classList.add('running');
-    else if (hasPendingApproval || hasPendingQuestion || isRepairLimitReached) orb.classList.add('waiting');
-    else if (hasQueuedSlot) orb.classList.add('running');
+    if (activeRunningCount > 0 || workflowRunning) orb.classList.add('running');
+    else if (pausedCount > 0 || hasPendingApproval || hasPendingQuestion || isRepairLimitReached) orb.classList.add('waiting');
+    else if (resumeWaitingCount > 0 || hasQueuedSlot) orb.classList.add('waiting');
     else if (completionBlocker && hasNoRunnableWork) orb.classList.add(completionBlocker.kind === 'review_failed' ? 'failed' : 'waiting');
     else if (isRunCompleted || allTasksDone) orb.classList.add('done');
     else if (failedCount > 0) orb.classList.add('failed');
@@ -12617,8 +12819,15 @@ function syncPipelineHeaderAndControls(tasks, runId, runDetail, draft = null) {
   }
 
   if (titleEl) {
-    if (runningCount > 0) {
-      titleEl.textContent = `执行中 · 已完成 ${doneCount}/${tasks.length}`;
+    if (activeRunningCount > 0) {
+      const allPauseReq = activeRunningTasks.every(t => getEffectiveTaskPauseState(t) === 'pause_requested');
+      titleEl.textContent = allPauseReq
+        ? `已请求暂停 · 已完成 ${doneCount}/${tasks.length}`
+        : `执行中 · 已完成 ${doneCount}/${tasks.length}`;
+    } else if (pausedCount > 0) {
+      titleEl.textContent = `已暂停 · 已完成 ${doneCount}/${tasks.length}`;
+    } else if (resumeWaitingCount > 0) {
+      titleEl.textContent = `等待空位继续 · ${doneCount}/${tasks.length}`;
     } else if (workflowRunning) {
       titleEl.textContent = `监督调度中 · ${doneCount}/${tasks.length}`;
     } else if (hasPendingQuestion) {
@@ -12667,12 +12876,24 @@ function syncPipelineHeaderAndControls(tasks, runId, runDetail, draft = null) {
   }
 
   if (metaEl) {
-    if (runningCount > 0) {
-      const activeNames = runningTasks.map(t => formatTaskDisplayName(t)).slice(0, 2).join('、');
-      const parts = [flowLabel, activeNames ? `正在运行 ${activeNames}` : `${runningCount} 个执行中`];
+    if (activeRunningCount > 0) {
+      const activeNames = activeRunningTasks.map(t => formatTaskDisplayName(t)).slice(0, 2).join('、');
+      const allPauseReq = activeRunningTasks.every(t => getEffectiveTaskPauseState(t) === 'pause_requested');
+      const parts = [
+        flowLabel,
+        allPauseReq
+          ? `${activeNames || `${activeRunningCount} 个任务`} 已请求暂停，本轮结束后生效`
+          : (activeNames ? `正在运行 ${activeNames}` : `${activeRunningCount} 个执行中`),
+      ];
+      if (pausedCount > 0) parts.push(`${pausedCount} 个已暂停`);
       if (hasQueuedSlot) parts.push(`${queuedSlotTasks.length} 个已答复等待空位`);
       if (workflowRunning) parts.push('监督循环运行中');
       metaEl.textContent = parts.join(' · ');
+    } else if (pausedCount > 0) {
+      const pausedNames = pausedTasks.map(t => formatTaskDisplayName(t)).slice(0, 2).join('、');
+      metaEl.textContent = `${flowLabel} · ${pausedNames || `${pausedCount} 个任务`} 已在轮次边界暂停，可进入会话继续或补充要求`;
+    } else if (resumeWaitingCount > 0) {
+      metaEl.textContent = `${flowLabel} · 已请求继续，等待并发空位后沿原会话恢复`;
     } else if (workflowRunning) {
       metaEl.textContent = `${flowLabel} · 主 Agent 正在分析进展并决定下一步…`;
     } else if (hasPendingQuestion) {
@@ -12804,13 +13025,32 @@ function syncPipelineHeaderAndControls(tasks, runId, runDetail, draft = null) {
   let primaryChipSpec = null;
   if (viewingHistorical) {
     primaryChipSpec = { tone: 'muted', label: '历史只读', icon: null };
-  } else if (workflowRunning || runningCount > 0) {
+  } else if (workflowRunning || activeRunningCount > 0) {
+    if (summaryStopVisible) {
+      const allPauseReq = activeRunningCount > 0 && activeRunningTasks.every(t => getEffectiveTaskPauseState(t) === 'pause_requested');
+      primaryChipSpec = allPauseReq
+        ? { tone: 'waiting', label: '已请求暂停', icon: null }
+        : {
+          tone: 'info',
+          label: activeRunningCount > 1 ? `${activeRunningCount} 项并行中` : '执行中',
+          icon: null,
+        };
+    } else {
+      primaryId = 'btn-cancel-run';
+    }
+  } else if (pausedCount > 0) {
     if (summaryStopVisible) {
       primaryChipSpec = {
-        tone: 'info',
-        label: runningCount > 1 ? `${runningCount} 项并行中` : '执行中',
+        tone: 'waiting',
+        label: pausedCount > 1 ? `${pausedCount} 项已暂停` : '已暂停',
         icon: null,
       };
+    } else {
+      primaryId = 'btn-cancel-run';
+    }
+  } else if (resumeWaitingCount > 0) {
+    if (summaryStopVisible) {
+      primaryChipSpec = { tone: 'info', label: '等待空位', icon: null };
     } else {
       primaryId = 'btn-cancel-run';
     }
@@ -13340,7 +13580,7 @@ function patchParallelTaskCard(li, item, { allTasks, draft, runDetail, isHistori
   if (refs.agentTag.textContent !== agentText) refs.agentTag.textContent = agentText;
   refs.agentTag.classList.toggle('hidden', !agentText);
 
-  if (item.startedAt) {
+  if (item.startedAt && status.key !== 'paused' && status.key !== 'resume_waiting_slot') {
     refs.elapsedSpan.classList.remove('hidden');
     if (status.active) {
       refs.elapsedSpan.dataset.elapsedStart = item.startedAt;
@@ -13755,6 +13995,7 @@ function renderExpandedExecutionDetails(draft) {
 el('btn-return-latest-run')?.addEventListener('click', () => {
   const draft = currentDraft();
   if (!draft) return;
+  cancelPendingSidebarSubthreadNav();
   agentThreadReader?.close?.({ restoreFocus: false, restoreScroll: false });
   pinnedComposerApprovalTarget = null;
   inspectedRunOverride = null;
@@ -14803,6 +15044,182 @@ let sidebarAttentionOnly = false;
 let wasSidebarFiltered = false;
 let lastSidebarFilterSignature = '';
 let savedUnfilteredSidebarScrollTop = 0;
+
+// U7 Sidebar Conversation Tree: unread store, reader lifecycle mirror, and async subthread nav guard
+const sidebarTreeUnread = typeof window.SuperAgentSidebar?.createSidebarTreeUnreadStore === 'function'
+  ? window.SuperAgentSidebar.createSidebarTreeUnreadStore({ maxEntries: 400, maxSeenEvents: 1200 })
+  : null;
+const activeAgentThreadReadState = {
+  isOpen: false,
+  convId: '',
+  runId: '',
+  taskId: '',
+  atBottom: false,
+  followBottom: false,
+  loading: false,
+};
+let sidebarSubthreadNavSeq = 0;
+let sidebarSubthreadNavPending = false;
+
+function cancelPendingSidebarSubthreadNav() {
+  sidebarSubthreadNavSeq += 1;
+  sidebarSubthreadNavPending = false;
+}
+
+function refreshSingleSidebarEntryById(convId) {
+  if (!convId || !window.SuperAgentSidebar) return;
+  const entry = sidebarThreadNodes.get(convId);
+  if (!entry || !entry.isConnected) return;
+  const draft = drafts.find(d => d.id === convId);
+  if (!draft) return;
+  const status = window.SuperAgentSidebar.deriveThreadState(draft, {
+    replyingIds: replyingConversations,
+    activeId: active,
+  });
+  updateSidebarThreadEntry(draft, status);
+}
+
+function resolveDraftForRuntimeEvent(evt) {
+  if (!evt || typeof evt !== 'object') return null;
+  if (evt.conversationId) {
+    const byConv = drafts.find(d => d.id === evt.conversationId);
+    if (byConv) return byConv;
+  }
+  if (evt.runId) {
+    const byRun = drafts.find(d =>
+      d.runId === evt.runId
+      || (Array.isArray(d.plan) && d.plan.some(t => t && t.runId === evt.runId)),
+    );
+    if (byRun) return byRun;
+  }
+  if (evt.taskId) {
+    const byTask = drafts.find(d => Array.isArray(d.plan) && d.plan.some(t => t && t.taskId === evt.taskId));
+    if (byTask) return byTask;
+  }
+  return null;
+}
+
+function recordSidebarTreeUnreadFromLiveEvent(evt) {
+  if (!sidebarTreeUnread || !evt || typeof evt !== 'object' || !evt.taskId) return false;
+  const owner = resolveDraftForRuntimeEvent(evt);
+  if (!owner) return false;
+  const ownerConvId = owner.id;
+  const resolvedRunId = evt.runId
+    || owner.plan?.find(t => t && t.taskId === evt.taskId)?.runId
+    || owner.runId
+    || '';
+  if (!resolvedRunId) return false;
+  const isReadingAtBottom = Boolean(
+    activeAgentThreadReadState.isOpen
+    && !activeAgentThreadReadState.loading
+    && activeAgentThreadReadState.atBottom
+    && activeAgentThreadReadState.convId === ownerConvId
+    && activeAgentThreadReadState.runId === resolvedRunId
+    && activeAgentThreadReadState.taskId === evt.taskId,
+  );
+  const changed = sidebarTreeUnread.recordLiveEvent(evt, {
+    convId: ownerConvId,
+    runId: resolvedRunId,
+    isReadingAtBottom,
+    isReplay: false,
+  });
+  if (changed) {
+    refreshSingleSidebarEntryById(ownerConvId);
+  }
+  return changed;
+}
+
+async function openSubtaskFromSidebarTree(targetDraft, targetTask, triggerBtn = null) {
+  if (!targetDraft || !targetTask?.taskId) return false;
+  switchView('workspace');
+
+  const navSeq = ++sidebarSubthreadNavSeq;
+  const targetConvId = targetDraft.id;
+  const targetTaskId = targetTask.taskId;
+  const targetRunId = targetTask.runId || targetDraft.runId || '';
+  const displayedRunId = getDisplayedRunId(targetDraft) || '';
+  const needsRunSwitch = Boolean(targetRunId && targetRunId !== displayedRunId);
+
+  if (active === targetConvId && !needsRunSwitch) {
+    sidebarSubthreadNavPending = false;
+    selectAgentTask(targetTaskId, true, true, { skipAutoScroll: true });
+    const liveTasks = getDisplayedRunTasks(targetDraft);
+    const resolvedTask = liveTasks.find(t => t && t.taskId === targetTaskId) || targetTask;
+    return Boolean(openSubtaskThread(resolvedTask, {
+      returnFocusEl: triggerBtn,
+      sourceMode: 'sidebar-tree',
+    }));
+  }
+
+  sidebarSubthreadNavPending = true;
+  const runPromise = openDraft(targetDraft, {
+    targetRunId: targetRunId || null,
+    targetTaskId,
+    expandExecPanel: true,
+    skipPipelineAutoScroll: true,
+    keepSubthreadNavPending: true,
+  });
+
+  try {
+    await runPromise;
+  } catch {}
+
+  if (navSeq !== sidebarSubthreadNavSeq) return false;
+  sidebarSubthreadNavPending = false;
+  if (currentView !== 'workspace' || active !== targetConvId) return false;
+  const latestDraft = drafts.find(d => d.id === targetConvId);
+  if (!latestDraft) return false;
+  const latestDisplayedRunId = getDisplayedRunId(latestDraft) || '';
+  if (targetRunId && latestDisplayedRunId && latestDisplayedRunId !== targetRunId) return false;
+
+  const liveTasks = getDisplayedRunTasks(latestDraft);
+  const resolvedTask = liveTasks.find(t => t && t.taskId === targetTaskId)
+    || (latestDraft.plan || []).find(t => t && t.taskId === targetTaskId)
+    || targetTask;
+  if (!resolvedTask?.taskId) return false;
+
+  selectAgentTask(resolvedTask.taskId, true, true, { skipAutoScroll: true });
+  const effectiveReturnBtn = (triggerBtn && triggerBtn.isConnected)
+    ? triggerBtn
+    : (sidebarThreadNodes.get(targetConvId)?._subTaskNodes?.get(resolvedTask.taskId) || null);
+  return Boolean(openSubtaskThread(resolvedTask, {
+    returnFocusEl: effectiveReturnBtn,
+    sourceMode: 'sidebar-tree',
+  }));
+}
+
+document.addEventListener('orca:agent-thread-state', event => {
+  const detail = event?.detail;
+  if (!detail || typeof detail !== 'object') return;
+  const prevConvId = activeAgentThreadReadState.convId;
+  activeAgentThreadReadState.isOpen = Boolean(detail.isOpen);
+  activeAgentThreadReadState.convId = detail.isOpen ? String(detail.convId || '') : '';
+  activeAgentThreadReadState.runId = detail.isOpen ? String(detail.runId || '') : '';
+  activeAgentThreadReadState.taskId = detail.isOpen ? String(detail.taskId || '') : '';
+  activeAgentThreadReadState.atBottom = Boolean(detail.isOpen && detail.atBottom);
+  activeAgentThreadReadState.followBottom = Boolean(detail.isOpen && detail.followBottom);
+  activeAgentThreadReadState.loading = Boolean(detail.isOpen && detail.loading);
+
+  if (
+    sidebarTreeUnread
+    && detail.isOpen
+    && !detail.loading
+    && detail.atBottom
+    && (detail.phase === 'settled' || detail.phase === 'scroll-state')
+    && detail.convId
+    && detail.runId
+    && detail.taskId
+  ) {
+    sidebarTreeUnread.markTaskRead(detail.convId, detail.runId, detail.taskId, { atBottom: true });
+  }
+
+  const affected = new Set();
+  if (prevConvId) affected.add(prevConvId);
+  if (detail.convId) affected.add(detail.convId);
+  for (const cid of affected) {
+    refreshSingleSidebarEntryById(cid);
+  }
+});
 let searchThreadsComposing = false;
 
 function isSidebarFilterActive() {
@@ -15322,6 +15739,14 @@ async function deleteConversationFromSidebar(draft, anchorBtn = null) {
         expandedThreads.delete(draft.id);
         expandedCompletedThreads.delete(draft.id);
         persistExpandedThreads();
+        sidebarTreeUnread?.pruneConversation?.(draft.id);
+        agentThreadReader?.clearReadingAnchorsFor?.({ convId: draft.id });
+        if (active === draft.id || activeAgentThreadReadState.convId === draft.id) {
+          cancelPendingSidebarSubthreadNav();
+          if (activeAgentThreadReadState.convId === draft.id) {
+            agentThreadReader?.close?.({ restoreFocus: false, restoreScroll: false });
+          }
+        }
 
         workspaceScrollTopByConv.delete(draft.id);
         workspaceScrollStateByConv.delete(draft.id);
@@ -15346,6 +15771,10 @@ async function deleteConversationFromSidebar(draft, anchorBtn = null) {
         if (oldRunId) {
           pendingRunSyncIds.delete(oldRunId);
           resolvedApprovalsByRun.delete(oldRunId);
+          const prefix = `${oldRunId}::`;
+          for (const k of [...liveTaskPauseStateByRunTask.keys()]) {
+            if (k.startsWith(prefix)) liveTaskPauseStateByRunTask.delete(k);
+          }
         }
 
         for (const item of drafts) {
@@ -16299,9 +16728,11 @@ function buildSubtaskButton(draft, task, taskNodesMap) {
     btn.type = 'button';
     btn.className = 'subthread-item';
     btn.dataset.taskId = task.taskId;
+    btn.setAttribute('aria-current', 'false');
 
     const sDot = document.createElement('span');
     sDot.className = 'roster-dot';
+    sDot.setAttribute('aria-hidden', 'true');
     const sMain = document.createElement('span');
     sMain.className = 'subthread-main';
     const sAction = document.createElement('span');
@@ -16312,23 +16743,20 @@ function buildSubtaskButton(draft, task, taskNodesMap) {
 
     const sMeta = document.createElement('span');
     sMeta.className = 'subthread-meta';
+    const sUnread = document.createElement('span');
+    sUnread.className = 'subthread-unread-pill hidden';
 
-    btn.append(sDot, sMain, sMeta);
+    btn.append(sDot, sMain, sMeta, sUnread);
+    btn._dot = sDot;
+    btn._action = sAction;
+    btn._role = sRole;
+    btn._meta = sMeta;
+    btn._unread = sUnread;
     btn.onclick = e => {
       e.stopPropagation();
       const targetDraft = btn._draftRef || draft;
       const targetTask = btn._taskRef || task;
-      switchView('workspace');
-      const needsRunSwitch = Boolean(targetTask?.runId && targetTask.runId !== getDisplayedRunId(targetDraft));
-      if (active !== targetDraft.id || needsRunSwitch) {
-        void openDraft(targetDraft, {
-          targetRunId: targetTask?.runId || null,
-          targetTaskId: targetTask.taskId,
-          expandExecPanel: true,
-        });
-      } else {
-        selectAgentTask(targetTask.taskId, true, true);
-      }
+      void openSubtaskFromSidebarTree(targetDraft, targetTask, btn);
     };
     taskNodesMap.set(task.taskId, btn);
   }
@@ -16336,32 +16764,60 @@ function buildSubtaskButton(draft, task, taskNodesMap) {
   btn._draftRef = draft;
   btn._taskRef = task;
 
-  const dInfo = taskDotInfo(task.state);
+  const taskRunId = task.runId || draft.runId || '';
+  const unreadInfo = sidebarTreeUnread
+    ? sidebarTreeUnread.getTaskUnread(draft.id, taskRunId, task.taskId)
+    : { count: 0, hasQuestion: false, hasApproval: false, hasImportantState: false, lastReason: null };
+  const isReading = Boolean(
+    activeAgentThreadReadState.isOpen
+    && activeAgentThreadReadState.convId === draft.id
+    && activeAgentThreadReadState.taskId === task.taskId
+    && (!taskRunId || !activeAgentThreadReadState.runId || activeAgentThreadReadState.runId === taskRunId),
+  );
+  const meta = typeof window.SuperAgentSidebar?.deriveSubtaskDisplayMeta === 'function'
+    ? window.SuperAgentSidebar.deriveSubtaskDisplayMeta(task, { unreadInfo, isReading })
+    : null;
+
+  const pauseState = getEffectiveTaskPauseState(task);
+  const dInfo = taskDotInfo(task);
   const isDone = task.state === 'SUCCEEDED' || task.state === 'CANCELLED';
-  const isSelected = active === draft.id && task.taskId === selectedTaskId;
-  const nextCls = `subthread-item${isSelected ? ' selected' : ''}${isDone ? ' is-done' : ''}`;
+  const isSelected = isReading || (active === draft.id && task.taskId === selectedTaskId);
+  const nextCls = `subthread-item${isSelected ? ' selected' : ''}${isReading ? ' is-reading' : ''}${isDone ? ' is-done' : ''}${pauseState === 'paused' ? ' is-paused' : ''}${unreadInfo.count > 0 ? ' has-unread' : ''}`;
   setNodeClassIfChanged(btn, nextCls);
-  setNodeClassIfChanged(btn.firstChild, `roster-dot ${dInfo.cls}`);
+  btn.setAttribute('aria-current', isReading ? 'true' : 'false');
+  btn.dataset.reading = isReading ? 'true' : 'false';
+  btn.dataset.unread = String(unreadInfo.count || 0);
+  btn.dataset.stateTone = meta?.stateTone || 'muted';
+  btn.dataset.pauseState = pauseState;
+  setNodeClassIfChanged(btn._dot, `roster-dot ${dInfo.cls}`);
 
   const actionLabel = window.SuperAgentSidebar.deriveTaskActionLabel(task);
-  const sMain = btn.children[1];
-  const sAction = sMain.children[0];
-  const sRole = sMain.children[1];
-  setNodeTextIfChanged(sAction, actionLabel);
+  setNodeTextIfChanged(btn._action, actionLabel);
 
-  const actorLabel = task.roleName || task.agent || task.agentId || '';
-  const stateNote = task.state === 'WAITING_APPROVAL'
-    ? '等待审批'
-    : task.state === 'WAITING_USER_INPUT'
-      ? '等待答复'
-      : (['FAILED', 'INTERRUPTED'].includes(task.state) ? STATE_LABELS[task.state] : '');
-  const secondaryText = stateNote
-    ? (actorLabel ? `${actorLabel} · ${stateNote}` : stateNote)
+  const actorLabel = meta?.actorLabel || task.roleName || task.agent || task.agentId || '';
+  const stateLabel = meta?.stateLabel || (
+    pauseState === 'paused'
+      ? '已暂停'
+      : pauseState === 'pause_requested'
+        ? '已请求暂停'
+        : pauseState === 'resume_waiting_slot'
+          ? '等待空位'
+          : task.state === 'WAITING_APPROVAL'
+            ? '待审批'
+            : task.state === 'WAITING_USER_INPUT'
+              ? '待答复'
+              : (STATE_LABELS[task.state] || task.state)
+  );
+  const secondaryText = dInfo.active && task.startedAt
+    ? (pauseState === 'pause_requested'
+      ? (actorLabel ? `${actorLabel} · 已请求暂停` : '已请求暂停')
+      : (actorLabel ? `${actorLabel} · 进行中` : '进行中'))
     : actorLabel;
-  setNodeTextIfChanged(sRole, secondaryText);
-  sRole.classList.toggle('hidden', !secondaryText);
+  setNodeTextIfChanged(btn._role, secondaryText);
+  btn._role.classList.toggle('hidden', !secondaryText);
 
-  const sMeta = btn.children[2];
+  const sMeta = btn._meta;
+  sMeta.dataset.tone = meta?.stateTone || 'muted';
   if (dInfo.active && task.startedAt) {
     if (sMeta.dataset.elapsedStart !== task.startedAt) {
       sMeta.dataset.elapsedStart = task.startedAt;
@@ -16369,13 +16825,31 @@ function buildSubtaskButton(draft, task, taskNodesMap) {
     }
   } else {
     delete sMeta.dataset.elapsedStart;
-    const label = task.state === 'WAITING_APPROVAL'
-      ? '待审批'
-      : task.state === 'WAITING_USER_INPUT'
-        ? '待答复'
-        : (STATE_LABELS[task.state] || task.state);
-    setNodeTextIfChanged(sMeta, label);
+    setNodeTextIfChanged(sMeta, stateLabel);
   }
+
+  const sUnread = btn._unread;
+  if (unreadInfo.count > 0) {
+    const unreadText = unreadInfo.hasQuestion
+      ? '新提问'
+      : (unreadInfo.hasApproval
+        ? '待审批'
+        : (unreadInfo.count > 1 ? `${unreadInfo.count} 未读` : '未读'));
+    const unreadTone = unreadInfo.hasQuestion || unreadInfo.hasApproval || unreadInfo.lastKind === 'paused'
+      ? 'warn'
+      : ((task.state === 'FAILED' || task.state === 'INTERRUPTED') ? 'danger' : 'info');
+    setNodeTextIfChanged(sUnread, unreadText);
+    setNodeClassIfChanged(sUnread, `subthread-unread-pill ${unreadTone}`);
+  } else {
+    setNodeClassIfChanged(sUnread, 'subthread-unread-pill hidden');
+  }
+
+  const titleParts = [actorLabel, actionLabel, stateLabel];
+  if (unreadInfo.count > 0) titleParts.push(`${unreadInfo.count} 条未读更新`);
+  titleParts.push(isReading ? '正在阅读该子会话' : '点击打开子会话');
+  const fullLabel = titleParts.filter(Boolean).join(' · ');
+  btn.title = fullLabel;
+  btn.setAttribute('aria-label', fullLabel);
   return btn;
 }
 
@@ -16445,9 +16919,11 @@ function createSidebarThreadEntry(threadId) {
   title.className = 'thread-title';
   const badge = document.createElement('span');
   badge.className = 'thread-badge hidden';
+  const unreadPill = document.createElement('span');
+  unreadPill.className = 'thread-unread-pill hidden';
   const projTag = document.createElement('span');
   projTag.className = 'thread-proj-tag hidden';
-  topLine.append(dot, title, badge, projTag);
+  topLine.append(dot, title, badge, unreadPill, projTag);
 
   const sub = document.createElement('span');
   sub.className = 'thread-sub';
@@ -16457,6 +16933,11 @@ function createSidebarThreadEntry(threadId) {
     const d = entry._draftRef;
     if (!d) return;
     switchView('workspace');
+    if (active === d.id && agentThreadReader?.isOpen?.()) {
+      cancelPendingSidebarSubthreadNav();
+      agentThreadReader.close({ restoreFocus: false, restoreScroll: true });
+      return;
+    }
     openDraft(d);
   };
 
@@ -16565,7 +17046,9 @@ function createSidebarThreadEntry(threadId) {
   doneCaret.append(createSidebarSvg('chevronRight'));
   const doneToggleLabel = document.createElement('span');
   doneToggleLabel.className = 'subthread-done-label';
-  doneToggle.append(doneCaret, doneToggleLabel);
+  const doneUnread = document.createElement('span');
+  doneUnread.className = 'subthread-done-unread hidden';
+  doneToggle.append(doneCaret, doneToggleLabel, doneUnread);
   doneToggle.onclick = e => {
     e.stopPropagation();
     const d = entry._draftRef;
@@ -16588,6 +17071,7 @@ function createSidebarThreadEntry(threadId) {
   entry._dot = dot;
   entry._title = title;
   entry._badge = badge;
+  entry._unreadPill = unreadPill;
   entry._projTag = projTag;
   entry._sub = sub;
   entry._menuBtn = menuBtn;
@@ -16597,6 +17081,7 @@ function createSidebarThreadEntry(threadId) {
   entry._priorityList = priorityList;
   entry._doneToggle = doneToggle;
   entry._doneToggleLabel = doneToggleLabel;
+  entry._doneUnread = doneUnread;
   entry._doneList = doneList;
   entry._subTaskNodes = new Map();
   return entry;
@@ -16613,11 +17098,27 @@ function updateSidebarThreadEntry(draft, status) {
   const isCurrent = draft.id === active;
   const isEditing = editingThreadId === draft.id;
   const wasEditing = !entry._renameForm.classList.contains('hidden');
+  const plan = Array.isArray(draft.plan) ? draft.plan : [];
+  const hasTasks = status.hasTasks || plan.length > 0;
+  const isExpanded = hasTasks && expandedThreads.has(draft.id);
+  const hasActiveChild = Boolean(
+    isCurrent
+    && activeAgentThreadReadState.isOpen
+    && activeAgentThreadReadState.convId === draft.id
+    && activeAgentThreadReadState.taskId,
+  );
+  const unreadSummary = (hasTasks && sidebarTreeUnread)
+    ? sidebarTreeUnread.summarizeConversationUnread(draft.id, plan, draft.runId || '')
+    : { total: 0, priorityUnread: 0, completedUnread: 0, unreadTaskCount: 0, hasQuestion: false, hasApproval: false, hasImportantState: false };
 
   entry._row.dataset.group = status.group;
   entry._row.dataset.tone = status.badgeTone || '';
+  entry._row.dataset.hasActiveChild = hasActiveChild ? 'true' : 'false';
+  entry._row.dataset.unreadTotal = String(unreadSummary.total || 0);
   entry._row.classList.toggle('active', isCurrent);
-  entry._itemBtn.setAttribute('aria-current', String(isCurrent));
+  entry._row.classList.toggle('has-active-child', hasActiveChild);
+  entry._itemBtn.setAttribute('aria-current', String(isCurrent && !hasActiveChild));
+  entry._itemBtn.dataset.activeAncestor = hasActiveChild ? 'true' : 'false';
 
   if (isEditing) {
     entry._expandBtn.classList.add('hidden');
@@ -16639,8 +17140,6 @@ function updateSidebarThreadEntry(draft, status) {
     entry._itemBtn.classList.remove('hidden');
     entry._menuBtn.classList.remove('hidden');
 
-    const hasTasks = status.hasTasks;
-    const isExpanded = hasTasks && expandedThreads.has(draft.id);
     const cueKind = getThreadCueKind(status);
     const cueLabel = getThreadCueLabel(cueKind, status);
     entry._row.classList.toggle('has-tasks', Boolean(hasTasks));
@@ -16665,10 +17164,26 @@ function updateSidebarThreadEntry(draft, status) {
     } else {
       setNodeClassIfChanged(entry._badge, 'thread-badge hidden');
     }
+    if (entry._unreadPill) {
+      if (!isExpanded && unreadSummary.total > 0) {
+        const rolledText = unreadSummary.total > 1 ? `${unreadSummary.total} 未读` : '未读';
+        const rolledTone = (unreadSummary.hasQuestion || unreadSummary.hasApproval) ? 'warn' : 'info';
+        setNodeTextIfChanged(entry._unreadPill, rolledText);
+        setNodeClassIfChanged(entry._unreadPill, `thread-unread-pill ${rolledTone}`);
+      } else {
+        setNodeClassIfChanged(entry._unreadPill, 'thread-unread-pill hidden');
+      }
+    }
     if (entry._projTag) {
       setNodeClassIfChanged(entry._projTag, 'thread-proj-tag hidden');
     }
     const titleLines = [status.title];
+    if (hasActiveChild) {
+      titleLines.push('当前正在查看子任务，点击返回主会话');
+    }
+    if (!isExpanded && unreadSummary.total > 0) {
+      titleLines.push(`子任务共有 ${unreadSummary.total} 条未读更新`);
+    }
     if (status.group !== 'recent' && status.subtitle) {
       titleLines.push(status.subtitle);
     }
@@ -16678,17 +17193,18 @@ function updateSidebarThreadEntry(draft, status) {
     entry._itemBtn.title = titleLines.join('\n');
     const ariaParts = [status.title];
     if (cueLabel) ariaParts.push(cueLabel);
+    if (hasActiveChild) ariaParts.push('点击返回主会话');
+    if (!isExpanded && unreadSummary.total > 0) ariaParts.push(`${unreadSummary.total} 条子任务未读`);
     if (status.group !== 'recent' && status.subtitle) ariaParts.push(status.subtitle);
     entry._itemBtn.setAttribute('aria-label', ariaParts.join(' · '));
     setNodeTextIfChanged(entry._sub, status.subtitle);
   }
 
   // Reconcile expanded subtask tree independently of active conversation
-  const plan = Array.isArray(draft.plan) ? draft.plan : [];
-  const isExpanded = plan.length > 0 && expandedThreads.has(draft.id);
-  entry._subList.classList.toggle('hidden', !isExpanded);
+  const showSubList = plan.length > 0 && expandedThreads.has(draft.id);
+  entry._subList.classList.toggle('hidden', !showSubList);
 
-  if (isExpanded) {
+  if (showSubList) {
     const { priority, completed } = window.SuperAgentSidebar.partitionSubtasks(plan);
     const activeIds = new Set(plan.map(t => t.taskId).filter(Boolean));
     for (const [tid, node] of entry._subTaskNodes.entries()) {
@@ -16713,6 +17229,14 @@ function updateSidebarThreadEntry(draft, status) {
     entry._doneToggle.classList.toggle('hidden', !hasDone);
     entry._doneToggle.setAttribute('aria-expanded', String(doneExpanded));
     setNodeTextIfChanged(entry._doneToggleLabel, `已完成 ${doneNodes.length} 项`);
+    if (entry._doneUnread) {
+      if (hasDone && !doneExpanded && unreadSummary.completedUnread > 0) {
+        setNodeTextIfChanged(entry._doneUnread, `${unreadSummary.completedUnread} 未读`);
+        setNodeClassIfChanged(entry._doneUnread, 'subthread-done-unread');
+      } else {
+        setNodeClassIfChanged(entry._doneUnread, 'subthread-done-unread hidden');
+      }
+    }
     entry._doneList.classList.toggle('hidden', !doneExpanded);
     if (hasDone) {
       reconcileContainerChildren(entry._doneList, doneNodes, { preserveFocused: true });
@@ -17027,11 +17551,16 @@ function tryFastSwitchSidebarActive(prevActiveId, nextActiveId, prevDraft, nextD
     return false;
   }
   if (prevEntry) {
-    prevEntry._row.classList.remove('active');
+    prevEntry._row.classList.remove('active', 'has-active-child');
+    prevEntry._row.dataset.hasActiveChild = 'false';
     prevEntry._itemBtn.setAttribute('aria-current', 'false');
+    prevEntry._itemBtn.dataset.activeAncestor = 'false';
   }
   nextEntry._row.classList.add('active');
+  nextEntry._row.classList.remove('has-active-child');
+  nextEntry._row.dataset.hasActiveChild = 'false';
   nextEntry._itemBtn.setAttribute('aria-current', 'true');
+  nextEntry._itemBtn.dataset.activeAncestor = 'false';
   return true;
 }
 
@@ -17105,13 +17634,78 @@ el('threads')?.addEventListener('keydown', e => {
     }
     const threadBtn = target.closest('.thread-item');
     if (threadBtn) {
+      const entryNode = threadBtn.closest('.thread-entry');
       const expandBtn = threadBtn.closest('.thread-row')?.querySelector('.thread-expand-btn:not(.hidden)');
       if (expandBtn) {
         const expanded = expandBtn.getAttribute('aria-expanded') === 'true';
-        if ((e.key === 'ArrowRight' && !expanded) || (e.key === 'ArrowLeft' && expanded)) {
+        if (e.key === 'ArrowRight' && !expanded) {
           e.preventDefault();
           expandBtn.click();
+          return;
         }
+        if (e.key === 'ArrowRight' && expanded) {
+          const firstChild = entryNode?.querySelector('.subthread-list:not(.hidden) .subthread-item, .subthread-list:not(.hidden) .subthread-done-toggle:not(.hidden)');
+          if (firstChild) {
+            e.preventDefault();
+            firstChild.focus({ preventScroll: false });
+          }
+          return;
+        }
+        if (e.key === 'ArrowLeft' && expanded) {
+          e.preventDefault();
+          expandBtn.click();
+          return;
+        }
+      }
+      if (e.key === 'ArrowLeft') {
+        const folderToggle = threadBtn.closest('.project-folder')?.querySelector('.project-folder-toggle');
+        if (folderToggle) {
+          e.preventDefault();
+          folderToggle.focus({ preventScroll: false });
+        }
+      }
+      return;
+    }
+    const doneToggleBtn = target.closest('.subthread-done-toggle');
+    if (doneToggleBtn) {
+      const expanded = doneToggleBtn.getAttribute('aria-expanded') === 'true';
+      if (e.key === 'ArrowRight' && !expanded) {
+        e.preventDefault();
+        doneToggleBtn.click();
+        return;
+      }
+      if (e.key === 'ArrowRight' && expanded) {
+        const firstDone = doneToggleBtn.closest('.subthread-list')?.querySelector('.subthread-done-list:not(.hidden) .subthread-item');
+        if (firstDone) {
+          e.preventDefault();
+          firstDone.focus({ preventScroll: false });
+        }
+        return;
+      }
+      if (e.key === 'ArrowLeft' && expanded) {
+        e.preventDefault();
+        doneToggleBtn.click();
+        return;
+      }
+      if (e.key === 'ArrowLeft') {
+        const parentThread = doneToggleBtn.closest('.thread-entry')?.querySelector('.thread-item');
+        if (parentThread) {
+          e.preventDefault();
+          parentThread.focus({ preventScroll: false });
+        }
+      }
+      return;
+    }
+    const subBtn = target.closest('.subthread-item');
+    if (subBtn && e.key === 'ArrowLeft') {
+      const inDoneList = Boolean(subBtn.closest('.subthread-done-list'));
+      const fallbackDoneToggle = inDoneList
+        ? subBtn.closest('.subthread-list')?.querySelector('.subthread-done-toggle:not(.hidden)')
+        : null;
+      const parentTarget = fallbackDoneToggle || subBtn.closest('.thread-entry')?.querySelector('.thread-item');
+      if (parentTarget) {
+        e.preventDefault();
+        parentTarget.focus({ preventScroll: false });
       }
     }
   }
@@ -17120,6 +17714,9 @@ el('threads')?.addEventListener('keydown', e => {
 function openDraft(draft, opts = {}) {
   if (opts?.fromMessageJumpSeq !== messageJumpSeq) {
     messageJumpSeq += 1;
+  }
+  if (!opts?.keepSubthreadNavPending) {
+    cancelPendingSidebarSubthreadNav();
   }
   flushPersistDrafts();
   let suppressCaretFocusOnSwitch = false;
@@ -17151,12 +17748,17 @@ function openDraft(draft, opts = {}) {
     const prevEntry = prevActiveId && prevActiveId !== draft.id ? sidebarThreadNodes.get(prevActiveId) : null;
     const nextEntry = sidebarThreadNodes.get(draft.id);
     if (prevEntry) {
-      prevEntry._row.classList.remove('active');
+      prevEntry._row.classList.remove('active', 'has-active-child');
+      prevEntry._row.dataset.hasActiveChild = 'false';
       prevEntry._itemBtn.setAttribute('aria-current', 'false');
+      prevEntry._itemBtn.dataset.activeAncestor = 'false';
     }
     if (nextEntry) {
       nextEntry._row.classList.add('active');
+      nextEntry._row.classList.remove('has-active-child');
+      nextEntry._row.dataset.hasActiveChild = 'false';
       nextEntry._itemBtn.setAttribute('aria-current', 'true');
+      nextEntry._itemBtn.dataset.activeAncestor = 'false';
     }
   }
   pendingScrollRestoreConvId = draft.id;
@@ -17220,7 +17822,8 @@ function openDraft(draft, opts = {}) {
   selectedTaskId = targetTaskId;
   agentFilter = 'all';
   pipelineReturnToGrid = null;
-  pendingPipelineScrollTaskId = expandExecPanel && targetTaskId ? targetTaskId : null;
+  const skipPipelineAutoScroll = Boolean(opts?.skipPipelineAutoScroll);
+  pendingPipelineScrollTaskId = (expandExecPanel && targetTaskId && !skipPipelineAutoScroll) ? targetTaskId : null;
   if (expandExecPanel) {
     executionExpandedByConv.set(draft.id, true);
     if (agentViewMode !== 'split') {
@@ -17262,7 +17865,7 @@ function openDraft(draft, opts = {}) {
   renderInspectorRunDetails(null);
   renderApprovals(null);
   restoreWorkspaceScroll(draft.id);
-  if (expandExecPanel && targetTaskId) {
+  if (expandExecPanel && targetTaskId && !skipPipelineAutoScroll) {
     const targetConvId = draft.id;
     requestAnimationFrame(() => {
       if (active !== targetConvId || currentView !== 'workspace') return;
@@ -17782,7 +18385,15 @@ document.addEventListener('keydown', event => {
       event.preventDefault();
       event.stopPropagation();
       event.stopImmediatePropagation();
+      cancelPendingSidebarSubthreadNav();
       agentThreadReader.close({ restoreFocus: true, restoreScroll: true });
+      return;
+    }
+    if (sidebarSubthreadNavPending) {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      cancelPendingSidebarSubthreadNav();
       return;
     }
     if (currentView === 'settings') {
@@ -18418,7 +19029,9 @@ function applyHistoryRecords(records = []) {
     if (Array.isArray(record.approvals)) draft.approvals = record.approvals;
     if (Array.isArray(record.questions)) draft.questions = record.questions;
     if (Array.isArray(record.messages)) draft.messages = record.messages;
-    if (Array.isArray(record.plan)) draft.plan = record.plan;
+    if (Array.isArray(record.plan)) {
+      draft.plan = syncLivePauseStatesIntoTasks(record.plan, record.runId || draft.runId || '');
+    }
     if (typeof record.isReplying === 'boolean') {
       if (record.isReplying) {
         draft.isReplying = true;
@@ -18512,6 +19125,7 @@ async function refreshActiveRun() {
     if (seq !== activeRunRefreshSeq || draft.id !== active || getDisplayedRunId(draft) !== runId) {
       return null;
     }
+    syncLivePauseStatesIntoTasks(detail?.tasks, detail?.runId || runId);
     const wasEmptyHistory = !(draft.messages && draft.messages.length);
     activeRunDetail = detail;
     if (inspectedRunOverride?.conversationId === draft.id && inspectedRunOverride.runId === detail.runId) {
@@ -18604,6 +19218,7 @@ async function flushPendingRunSyncs() {
 
     for (const detail of details) {
       if (!detail?.runId) continue;
+      syncLivePauseStatesIntoTasks(detail.tasks, detail.runId);
 
       if (inspectedRunOverride && inspectedRunOverride.runId === detail.runId) {
         inspectedRunOverride.tasks = detail.tasks || [];
@@ -18904,11 +19519,46 @@ window.desktop.onRuntimeEvent(evt => {
     return;
   }
 
+  recordSidebarTreeUnreadFromLiveEvent(evt);
+
   const activeDraft = currentDraft();
   const activeRunId = getDisplayedRunId(activeDraft);
   if (activeRunId && evt.runId === activeRunId) {
     ingestEvent(evt);
     renderEventLog();
+  }
+
+  if (
+    evt.taskId
+    && (
+      evt.type === 'task.control_pause_requested'
+      || evt.type === 'task.control_paused'
+      || evt.type === 'task.control_resumed'
+      || (evt.type === 'task.updated' && evt.payload?.state && evt.payload.state !== 'RUNNING')
+    )
+  ) {
+    let nextPause = 'none';
+    if (evt.type === 'task.control_pause_requested') nextPause = 'pause_requested';
+    else if (evt.type === 'task.control_paused') nextPause = 'paused';
+    else if (evt.type === 'task.control_resumed') nextPause = evt.payload?.queuedForSlot ? 'resume_waiting_slot' : 'none';
+    applyLiveTaskPauseState(evt.runId, evt.taskId, nextPause, {
+      pausedAt: evt.type === 'task.control_paused' ? (evt.timestamp || new Date().toISOString()) : null,
+    });
+    if (evt.type !== 'task.updated') {
+      if (activeDraft && activeRunId && evt.runId === activeRunId) {
+        renderExecSummaryAndAlerts(activeDraft, getDisplayedRunTasks(activeDraft), activeRunId);
+        if (isExecExpanded(activeDraft)) {
+          renderExpandedExecutionDetails(activeDraft);
+        }
+        agentThreadReader?.syncTaskSnapshot?.();
+      }
+      scheduleSidebarRender();
+      if (evt.runId && (evt.type === 'task.control_paused' || evt.type === 'task.control_resumed')) {
+        pendingRunSyncIds.add(evt.runId);
+        scheduleRunSyncBatch();
+      }
+      return;
+    }
   }
 
   if ((evt.type === 'tool.started' || evt.type === 'tool.finished') && evt.taskId) {

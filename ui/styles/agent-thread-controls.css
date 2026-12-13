@@ -1,0 +1,306 @@
+/* U7 Sub-Agent Targeted Follow-up & Cooperative Pause Controls (scoped to #agent-thread-reader) */
+
+#agent-thread-footer.has-controls {
+  padding: 10px 20px 12px;
+  align-items: stretch;
+  justify-content: center;
+  background: var(--bg-app);
+  border-top: 1px solid var(--border);
+}
+
+#agent-thread-footer .atc-readonly-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+#agent-thread-footer .atc-readonly-row .ico {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+#agent-thread-reader .atc-bar {
+  width: min(100%, var(--reading-w, 780px));
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+#agent-thread-reader .atc-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+#agent-thread-reader .atc-target-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 220px;
+  flex-wrap: wrap;
+}
+
+#agent-thread-reader .atc-target {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  min-width: 0;
+  max-width: 100%;
+}
+
+#agent-thread-reader .atc-target .ico {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+#agent-thread-reader .atc-target-prefix {
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+#agent-thread-reader .atc-target-name {
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 240px;
+}
+
+#agent-thread-reader .atc-mode-badge {
+  font-size: 11px;
+  line-height: 1.25;
+  padding: 2px 7px;
+  border-radius: 99px;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+#agent-thread-reader .atc-mode-badge.tone-warn {
+  border-color: var(--warn-bd);
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+}
+
+#agent-thread-reader .atc-mode-badge.tone-info {
+  border-color: var(--info-bd);
+  background: var(--info-bg);
+  color: var(--info-fg);
+}
+
+#agent-thread-reader .atc-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+#agent-thread-reader .atc-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  white-space: nowrap;
+}
+
+#agent-thread-reader .atc-action-btn .ico,
+#agent-thread-reader .atc-send-btn .ico {
+  width: 13px;
+  height: 13px;
+  flex-shrink: 0;
+}
+
+#agent-thread-reader .atc-receipt {
+  font-size: 12px;
+  line-height: 1.45;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+
+#agent-thread-reader .atc-receipt.is-warn {
+  border-color: var(--warn-bd);
+  background: var(--warn-bg);
+  color: var(--warn-fg);
+}
+
+#agent-thread-reader .atc-receipt.is-success {
+  border-color: var(--success-bd, var(--border));
+  background: var(--success-bg);
+  color: var(--success-fg);
+}
+
+#agent-thread-reader .atc-receipt.is-error {
+  border-color: var(--danger-bd);
+  background: var(--danger-bg);
+  color: var(--danger-fg);
+}
+
+#agent-thread-reader .atc-receipt.hidden {
+  display: none;
+}
+
+#agent-thread-reader .atc-composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 6px 8px 6px 11px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  transition: border-color 0.14s ease;
+}
+
+#agent-thread-reader .atc-composer:focus-within {
+  border-color: var(--focus-ring, var(--brand));
+  box-shadow: 0 0 0 1px var(--focus-ring, var(--brand));
+}
+
+#agent-thread-reader .atc-input {
+  flex: 1;
+  min-width: 0;
+  min-height: 34px;
+  max-height: 96px;
+  padding: 6px 0;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-y: auto;
+  resize: none;
+  outline: none;
+}
+
+#agent-thread-reader .atc-input::placeholder {
+  color: var(--text-muted);
+}
+
+#agent-thread-reader .atc-input:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+#agent-thread-reader .atc-send-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+/* Timeline entries for persisted follow-up instructions & pause/resume boundaries */
+#agent-thread-reader .agent-thread-followup {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  padding: 9px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+#agent-thread-reader .agent-thread-followup[data-followup-status="failed"] {
+  border-color: var(--danger-bd);
+  background: var(--danger-bg);
+}
+
+#agent-thread-reader .agent-thread-followup[data-followup-status="unconfirmed"] {
+  border-color: var(--warn-bd);
+  background: var(--warn-bg);
+}
+
+#agent-thread-reader .agent-thread-followup[data-followup-status="unconfirmed"] .agent-thread-followup-reason {
+  color: var(--warn-fg);
+}
+
+#agent-thread-reader .agent-thread-followup-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+#agent-thread-reader .agent-thread-followup-head .ico {
+  width: 13px;
+  height: 13px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+#agent-thread-reader .agent-thread-followup-label {
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+#agent-thread-reader .agent-thread-followup-body {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
+}
+
+#agent-thread-reader .agent-thread-followup-reason {
+  font-size: 12px;
+  color: var(--danger-fg);
+  line-height: 1.45;
+}
+
+#agent-thread-reader .agent-thread-control-divider {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--border);
+  background: var(--bg-subtle);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+#agent-thread-reader .agent-thread-control-divider .ico {
+  width: 13px;
+  height: 13px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+@media (max-width: 640px) {
+  #agent-thread-footer.has-controls {
+    padding: 8px 12px 10px;
+  }
+
+  #agent-thread-reader .atc-target-name {
+    max-width: 160px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #agent-thread-reader .atc-composer {
+    transition: none;
+  }
+}

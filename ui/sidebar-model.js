@@ -6,6 +6,15 @@
   ]);
 
   const RUNNING_TASK_STATES = new Set(['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED']);
+
+  function resolveTaskPauseState(task) {
+    if (!task || task.state !== 'RUNNING') return 'none';
+    const raw = String(task.pauseState || '').trim();
+    if (raw === 'resume_waiting_slot') return 'resume_waiting_slot';
+    if (task.attemptState === 'PAUSED' || raw === 'paused') return 'paused';
+    if (raw === 'pause_requested') return 'pause_requested';
+    return 'none';
+  }
   const PRIORITY_BUCKETS = Object.freeze({
     WAITING_APPROVAL: 0,
     WAITING_USER_INPUT: 0,
@@ -502,17 +511,32 @@
       };
     }
 
-    // Priority 2: Active ("进行中")
-    if (runningTasks.length > 0) {
+    // Priority 2: Active / Paused
+    const activeRunningTasks = runningTasks.filter(t => {
+      const ps = resolveTaskPauseState(t);
+      return ps !== 'paused' && ps !== 'resume_waiting_slot';
+    });
+    const pausedTasks = runningTasks.filter(t => resolveTaskPauseState(t) === 'paused');
+    const resumeWaitingTasks = runningTasks.filter(t => resolveTaskPauseState(t) === 'resume_waiting_slot');
+
+    if (activeRunningTasks.length > 0) {
       let subtitle;
-      if (runningTasks.length === 1) {
-        const t = runningTasks[0];
+      if (activeRunningTasks.length === 1) {
+        const t = activeRunningTasks[0];
         const actor = t.roleName || t.agent || '';
-        const verb = deriveTaskActionVerb(t);
-        subtitle = actor ? `${actor}${verb}` : verb;
+        const ps = resolveTaskPauseState(t);
+        if (ps === 'pause_requested') {
+          subtitle = actor ? `${actor}已请求暂停` : '已请求暂停';
+        } else {
+          const verb = deriveTaskActionVerb(t);
+          subtitle = actor ? `${actor}${verb}` : verb;
+        }
       } else {
-        const primary = runningTasks.find(t => deriveTaskActionVerb(t) === '正在跑测试') || runningTasks[0];
-        subtitle = `${deriveTaskActionVerb(primary)} · 另有 ${runningTasks.length - 1} 项进行中`;
+        const primary = activeRunningTasks.find(t => deriveTaskActionVerb(t) === '正在跑测试') || activeRunningTasks[0];
+        subtitle = `${deriveTaskActionVerb(primary)} · 另有 ${activeRunningTasks.length - 1} 项进行中`;
+      }
+      if (pausedTasks.length > 0) {
+        subtitle += ` · ${pausedTasks.length} 项已暂停`;
       }
       return {
         group: 'active',
@@ -522,7 +546,45 @@
         badge: '',
         badgeTone: '',
         hasTasks: true,
-        runningCount: runningTasks.length,
+        runningCount: activeRunningTasks.length,
+        pendingApprovalCount: 0,
+      };
+    }
+
+    if (pausedTasks.length > 0) {
+      let subtitle;
+      if (pausedTasks.length === 1) {
+        const t = pausedTasks[0];
+        const actor = t.roleName || t.agent || '任务';
+        subtitle = `${actor}已暂停，等待继续`;
+      } else {
+        subtitle = `${pausedTasks.length} 项任务已暂停，等待继续`;
+      }
+      return {
+        group: 'attention',
+        title,
+        subtitle: withQueueSuffix(subtitle, queuedCount),
+        dot: 'waiting',
+        badge: '已暂停',
+        badgeTone: 'warn',
+        hasTasks: true,
+        runningCount: 0,
+        pendingApprovalCount: 0,
+      };
+    }
+
+    if (resumeWaitingTasks.length > 0) {
+      const t = resumeWaitingTasks[0];
+      const actor = t.roleName || t.agent || '任务';
+      return {
+        group: 'active',
+        title,
+        subtitle: withQueueSuffix(`${actor}等待并发空位继续`, queuedCount),
+        dot: 'waiting',
+        badge: '等空位',
+        badgeTone: 'info',
+        hasTasks: true,
+        runningCount: 0,
         pendingApprovalCount: 0,
       };
     }
@@ -1320,35 +1382,97 @@
     }
 
     // Non-workflow runs & direct replying
-    if (runningTasks.length > 0 || activeTests.length > 0) {
+    const activeRunningTasks = runningTasks.filter(t => {
+      const ps = resolveTaskPauseState(t);
+      return ps !== 'paused' && ps !== 'resume_waiting_slot';
+    });
+    const pausedTasks = runningTasks.filter(t => resolveTaskPauseState(t) === 'paused');
+    const resumeWaitingTasks = runningTasks.filter(t => resolveTaskPauseState(t) === 'resume_waiting_slot');
+
+    if (activeRunningTasks.length > 0 || activeTests.length > 0) {
       let headline;
       let owner;
-      if (activeTests.length > 0 && runningTasks.length === 0) {
+      let pillText = activeTests.length > 0 && activeRunningTasks.length === 0 ? '运行测试中' : '进行中';
+      let pillTone = 'info';
+      if (activeTests.length > 0 && activeRunningTasks.length === 0) {
         owner = '测试';
         headline = `正在运行测试（${trimClause(activeTests[0].command || '项目测试', 26)}）`;
-      } else if (runningTasks.length === 1) {
-        const t = runningTasks[0];
+      } else if (activeRunningTasks.length === 1) {
+        const t = activeRunningTasks[0];
         owner = t.roleName || t.agent || t.agentId || '执行 Agent';
-        headline = formatConcreteTaskPhrase(t, owner);
+        if (resolveTaskPauseState(t) === 'pause_requested') {
+          headline = `${owner} 已请求暂停，本轮结束后生效`;
+          pillText = '已请求暂停';
+          pillTone = 'warn';
+        } else {
+          headline = formatConcreteTaskPhrase(t, owner);
+        }
       } else {
         owner = '并行任务';
-        const first = runningTasks[0];
+        const first = activeRunningTasks[0];
         const firstOwner = first.roleName || first.agent || first.agentId || 'Agent';
-        headline = `${formatConcreteTaskPhrase(first, firstOwner)} 等 ${runningTasks.length} 项进行中`;
+        headline = `${formatConcreteTaskPhrase(first, firstOwner)} 等 ${activeRunningTasks.length} 项进行中`;
+      }
+      if (pausedTasks.length > 0) {
+        headline += ` · ${pausedTasks.length} 项已暂停`;
       }
       if (totalTasks > 1) {
         headline += ` · ${totalTasks} 个任务`;
       }
       return {
         owner,
-        ownerKey: `run:${runningTasks.map(t => t.taskId).join(',')}`,
+        ownerKey: `run:${activeRunningTasks.map(t => t.taskId).join(',')}`,
         roundNo,
         headline,
         dotCls: 'roster-dot running pulse',
-        pillText: activeTests.length > 0 && runningTasks.length === 0 ? '运行测试中' : '进行中',
-        pillTone: 'info',
-        stopLabel: runningTasks.length === 1 ? `停止${owner}` : '停止任务',
+        pillText,
+        pillTone,
+        stopLabel: activeRunningTasks.length === 1 && pausedTasks.length === 0 ? `停止${owner}` : '停止任务',
         stopTitle: `手动停止当前执行（保留队列）`,
+        canStop: true,
+        cta: null,
+        totalTasks,
+      };
+    }
+
+    if (pausedTasks.length > 0) {
+      const first = pausedTasks[0];
+      const owner = first.roleName || first.agent || first.agentId || '执行 Agent';
+      let headline = pausedTasks.length === 1
+        ? `${owner} 已暂停（轮次边界）`
+        : `${pausedTasks.length} 项任务已暂停（轮次边界）`;
+      if (totalTasks > 1) {
+        headline += ` · ${totalTasks} 个任务`;
+      }
+      return {
+        owner,
+        ownerKey: `paused:${pausedTasks.map(t => t.taskId).join(',')}`,
+        roundNo,
+        headline,
+        dotCls: 'roster-dot waiting',
+        pillText: '已暂停',
+        pillTone: 'warn',
+        stopLabel: pausedTasks.length === 1 ? `停止${owner}` : '停止任务',
+        stopTitle: '手动停止当前暂停的任务（保留队列）',
+        canStop: true,
+        cta: null,
+        totalTasks,
+      };
+    }
+
+    if (resumeWaitingTasks.length > 0) {
+      const first = resumeWaitingTasks[0];
+      const owner = first.roleName || first.agent || first.agentId || '执行 Agent';
+      return {
+        owner,
+        ownerKey: `resume-slot:${resumeWaitingTasks.map(t => t.taskId).join(',')}`,
+        roundNo,
+        headline: `${owner} 已请求继续，等待并发空位${totalTasks > 1 ? ` · ${totalTasks} 个任务` : ''}`,
+        dotCls: 'roster-dot queued',
+        pillText: '等待空位',
+        pillTone: 'info',
+        stopLabel: '停止任务',
+        stopTitle: '手动停止当前任务（保留队列）',
         canStop: true,
         cta: null,
         totalTasks,
@@ -1551,6 +1675,416 @@
     };
   }
 
+  const IMPORTANT_UNREAD_STATES = new Set([
+    'FAILED',
+    'INTERRUPTED',
+    'WAITING_APPROVAL',
+    'WAITING_USER_INPUT',
+    'SUCCEEDED',
+  ]);
+  const BURST_BREAK_EVENT_TYPES = new Set([
+    'tool.started',
+    'tool.finished',
+    'task.question_requested',
+    'task.question_answered',
+    'task.question_resolved',
+    'approval.requested',
+    'approval.resolved',
+    'task.updated',
+  ]);
+
+  function makeSubtaskKey(convId, runId, taskId) {
+    return `${String(convId || '')}::${String(runId || '')}::${String(taskId || '')}`;
+  }
+
+  function createSidebarTreeUnreadStore({ maxEntries = 400, maxSeenEvents = 1200 } = {}) {
+    const unreadByKey = new Map();
+    const seenEventIds = new Set();
+
+    const touchSeen = eventId => {
+      if (!eventId) return false;
+      if (seenEventIds.has(eventId)) return true;
+      seenEventIds.add(eventId);
+      if (seenEventIds.size > maxSeenEvents) {
+        const oldest = seenEventIds.values().next().value;
+        if (oldest !== undefined) seenEventIds.delete(oldest);
+      }
+      return false;
+    };
+
+    const getOrCreate = key => {
+      let rec = unreadByKey.get(key);
+      if (rec) {
+        unreadByKey.delete(key);
+        unreadByKey.set(key, rec);
+        return rec;
+      }
+      rec = {
+        replyCount: 0,
+        questionCount: 0,
+        stateCount: 0,
+        total: 0,
+        lastKind: '',
+        lastSeq: 0,
+        lastImportantState: '',
+        inReplyBurst: false,
+        touchedAt: Date.now(),
+      };
+      unreadByKey.set(key, rec);
+      if (unreadByKey.size > maxEntries) {
+        const oldestKey = unreadByKey.keys().next().value;
+        if (oldestKey !== undefined) unreadByKey.delete(oldestKey);
+      }
+      return rec;
+    };
+
+    function recordLiveEvent(evt, { convId = '', runId = '', isReadingAtBottom = false, isReplay = false } = {}) {
+      if (!evt || typeof evt !== 'object' || isReplay) return false;
+      const taskId = typeof evt.taskId === 'string' ? evt.taskId : '';
+      const effectiveRunId = String(evt.runId || runId || '');
+      const effectiveConvId = String(convId || '');
+      if (!taskId || !effectiveConvId) return false;
+
+      if (evt.eventId && touchSeen(String(evt.eventId))) {
+        return false;
+      }
+
+      const key = makeSubtaskKey(effectiveConvId, effectiveRunId, taskId);
+      const type = String(evt.type || '');
+
+      // Explicitly ignore noisy/non-conversational signals (tokens, heartbeats, session, artifacts, queue, pause request)
+      if (
+        type === 'usage.updated'
+        || type === 'heartbeat'
+        || type === 'session.opened'
+        || type === 'artifact.created'
+        || type === 'task.message_queued'
+        || type === 'thought.delta'
+        || type === 'task.control_pause_requested'
+        || type === 'task.control_followup_queued'
+      ) {
+        return false;
+      }
+
+      if (type === 'task.control_resumed' || type === 'task.control_followup_delivered') {
+        const existing = unreadByKey.get(key);
+        if (existing) {
+          existing.inReplyBurst = false;
+          if (type === 'task.control_resumed') {
+            existing.lastImportantState = 'RUNNING';
+          }
+        }
+        return false;
+      }
+
+      if (type === 'task.control_paused') {
+        if (isReadingAtBottom) {
+          const existing = unreadByKey.get(key);
+          if (existing) {
+            existing.inReplyBurst = false;
+            existing.lastImportantState = 'PAUSED';
+          }
+          return false;
+        }
+        const rec = getOrCreate(key);
+        rec.inReplyBurst = false;
+        if (rec.lastImportantState === 'PAUSED') return false;
+        rec.lastImportantState = 'PAUSED';
+        rec.stateCount += 1;
+        rec.total = rec.replyCount + rec.questionCount + rec.stateCount;
+        rec.lastKind = 'paused';
+        if (Number(evt.seq) > rec.lastSeq) rec.lastSeq = Number(evt.seq) || rec.lastSeq;
+        rec.touchedAt = Date.now();
+        return true;
+      }
+
+      if (type === 'task.control_followup_failed') {
+        if (isReadingAtBottom) return false;
+        const rec = getOrCreate(key);
+        rec.inReplyBurst = false;
+        rec.stateCount += 1;
+        rec.total = rec.replyCount + rec.questionCount + rec.stateCount;
+        rec.lastKind = 'failed';
+        if (Number(evt.seq) > rec.lastSeq) rec.lastSeq = Number(evt.seq) || rec.lastSeq;
+        rec.touchedAt = Date.now();
+        return true;
+      }
+
+      if (BURST_BREAK_EVENT_TYPES.has(type)) {
+        const existing = unreadByKey.get(key);
+        if (existing) existing.inReplyBurst = false;
+      }
+
+      if (type === 'tool.started' || type === 'tool.finished' || type === 'permission.auto_approved' || type === 'permission.denied') {
+        return false;
+      }
+
+      if (isReadingAtBottom) {
+        const existing = unreadByKey.get(key);
+        if (existing) {
+          existing.inReplyBurst = false;
+          if (type === 'task.updated' && evt.payload?.state) {
+            existing.lastImportantState = String(evt.payload.state);
+          }
+        }
+        return false;
+      }
+
+      const seqNum = Number(evt.seq) || 0;
+
+      if (type === 'message.delta') {
+        const text = typeof evt.payload?.text === 'string' ? evt.payload.text : '';
+        if (!text.trim()) return false;
+        const rec = getOrCreate(key);
+        if (rec.inReplyBurst) {
+          if (seqNum > rec.lastSeq) rec.lastSeq = seqNum;
+          rec.touchedAt = Date.now();
+          return false;
+        }
+        rec.inReplyBurst = true;
+        rec.replyCount += 1;
+        rec.total = rec.replyCount + rec.questionCount + rec.stateCount;
+        rec.lastKind = rec.questionCount > 0 ? 'question' : 'reply';
+        if (seqNum > rec.lastSeq) rec.lastSeq = seqNum;
+        rec.touchedAt = Date.now();
+        return true;
+      }
+
+      if (type === 'task.question_requested') {
+        const rec = getOrCreate(key);
+        rec.inReplyBurst = false;
+        rec.questionCount += 1;
+        rec.lastImportantState = 'WAITING_USER_INPUT';
+        rec.total = rec.replyCount + rec.questionCount + rec.stateCount;
+        rec.lastKind = 'question';
+        if (seqNum > rec.lastSeq) rec.lastSeq = seqNum;
+        rec.touchedAt = Date.now();
+        return true;
+      }
+
+      if (type === 'approval.requested') {
+        const rec = getOrCreate(key);
+        rec.inReplyBurst = false;
+        rec.stateCount += 1;
+        rec.lastImportantState = 'WAITING_APPROVAL';
+        rec.total = rec.replyCount + rec.questionCount + rec.stateCount;
+        rec.lastKind = 'approval';
+        if (seqNum > rec.lastSeq) rec.lastSeq = seqNum;
+        rec.touchedAt = Date.now();
+        return true;
+      }
+
+      if (type === 'task.updated') {
+        const nextState = String(evt.payload?.state || '');
+        if (!IMPORTANT_UNREAD_STATES.has(nextState)) {
+          const existing = unreadByKey.get(key);
+          if (existing && nextState) {
+            existing.lastImportantState = nextState;
+            existing.inReplyBurst = false;
+          }
+          return false;
+        }
+        const rec = getOrCreate(key);
+        rec.inReplyBurst = false;
+        // Avoid duplicate unread counts for repeated identical states or immediately after question/approval events
+        if (rec.lastImportantState === nextState) return false;
+        rec.lastImportantState = nextState;
+        rec.stateCount += 1;
+        rec.total = rec.replyCount + rec.questionCount + rec.stateCount;
+        rec.lastKind = nextState === 'FAILED' || nextState === 'INTERRUPTED'
+          ? 'failed'
+          : (nextState === 'WAITING_APPROVAL'
+            ? 'approval'
+            : (nextState === 'WAITING_USER_INPUT' ? 'question' : 'done'));
+        if (seqNum > rec.lastSeq) rec.lastSeq = seqNum;
+        rec.touchedAt = Date.now();
+        return true;
+      }
+
+      return false;
+    }
+
+    function getTaskUnread(convId, runId, taskId) {
+      if (!convId || !taskId) {
+        return {
+          total: 0,
+          count: 0,
+          replyCount: 0,
+          questionCount: 0,
+          stateCount: 0,
+          lastKind: '',
+          hasQuestion: false,
+          hasApproval: false,
+          hasImportantState: false,
+        };
+      }
+      const key = makeSubtaskKey(convId, runId, taskId);
+      const rec = unreadByKey.get(key);
+      if (!rec || rec.total <= 0) {
+        return {
+          total: 0,
+          count: 0,
+          replyCount: 0,
+          questionCount: 0,
+          stateCount: 0,
+          lastKind: '',
+          hasQuestion: false,
+          hasApproval: false,
+          hasImportantState: false,
+        };
+      }
+      return {
+        total: rec.total,
+        count: rec.total,
+        replyCount: rec.replyCount,
+        questionCount: rec.questionCount,
+        stateCount: rec.stateCount,
+        lastKind: rec.lastKind,
+        hasQuestion: rec.questionCount > 0 || rec.lastKind === 'question',
+        hasApproval: rec.lastKind === 'approval',
+        hasImportantState: rec.stateCount > 0,
+      };
+    }
+
+    function markTaskRead(convId, runId, taskId, { atBottom = false } = {}) {
+      if (!atBottom || !convId || !taskId) return false;
+      const key = makeSubtaskKey(convId, runId, taskId);
+      const rec = unreadByKey.get(key);
+      if (!rec) return false;
+      const hadUnread = rec.total > 0;
+      rec.replyCount = 0;
+      rec.questionCount = 0;
+      rec.stateCount = 0;
+      rec.total = 0;
+      rec.lastKind = '';
+      rec.inReplyBurst = false;
+      rec.touchedAt = Date.now();
+      return hadUnread;
+    }
+
+    function summarizeConversationUnread(convId, plan = [], fallbackRunId = '') {
+      const list = Array.isArray(plan) ? plan : [];
+      let total = 0;
+      let unreadTasks = 0;
+      let priorityUnread = 0;
+      let completedUnread = 0;
+      let hasQuestion = false;
+      let hasApproval = false;
+      let hasImportantState = false;
+      for (const task of list) {
+        if (!task?.taskId) continue;
+        const info = getTaskUnread(convId, task.runId || fallbackRunId, task.taskId);
+        if (info.total <= 0) continue;
+        total += info.total;
+        unreadTasks += 1;
+        const isDone = task.state === 'SUCCEEDED' || task.state === 'CANCELLED';
+        if (isDone) completedUnread += info.total;
+        else priorityUnread += info.total;
+        if (info.hasQuestion) hasQuestion = true;
+        if (info.hasApproval) hasApproval = true;
+        if (info.hasImportantState) hasImportantState = true;
+      }
+      return { total, unreadTasks, priorityUnread, completedUnread, hasQuestion, hasApproval, hasImportantState };
+    }
+
+    function pruneConversation(convId) {
+      if (!convId) return;
+      const prefix = `${String(convId)}::`;
+      for (const key of [...unreadByKey.keys()]) {
+        if (key.startsWith(prefix)) unreadByKey.delete(key);
+      }
+    }
+
+    function pruneTask(convId, runId, taskId) {
+      if (!convId || !taskId) return;
+      unreadByKey.delete(makeSubtaskKey(convId, runId, taskId));
+    }
+
+    return {
+      recordLiveEvent,
+      getTaskUnread,
+      markTaskRead,
+      summarizeConversationUnread,
+      pruneConversation,
+      pruneTask,
+      clear: () => {
+        unreadByKey.clear();
+        seenEventIds.clear();
+      },
+      size: () => unreadByKey.size,
+    };
+  }
+
+  function deriveSubtaskDisplayMeta(task, { unreadInfo = null, isReading = false } = {}) {
+    const actorLabel = String(task?.roleName || task?.agent || task?.agentId || '子任务').trim();
+    const shortTitle = deriveTaskActionLabel(task);
+    const state = String(task?.state || 'READY');
+    const isDone = state === 'SUCCEEDED' || state === 'CANCELLED';
+
+    let statusTag = '待执行';
+    let statusTone = 'muted';
+    const pauseState = resolveTaskPauseState(task);
+    if (pauseState === 'paused') {
+      statusTag = '已暂停';
+      statusTone = 'warn';
+    } else if (pauseState === 'pause_requested') {
+      statusTag = '已请求暂停';
+      statusTone = 'warn';
+    } else if (pauseState === 'resume_waiting_slot') {
+      statusTag = '等待空位';
+      statusTone = 'info';
+    } else if (state === 'RUNNING' || state === 'WAITING_AGENT') {
+      statusTag = '进行中';
+      statusTone = 'info';
+    } else if (state === 'CANCEL_REQUESTED') {
+      statusTag = '停止中';
+      statusTone = 'warn';
+    } else if (state === 'WAITING_APPROVAL') {
+      statusTag = '待审批';
+      statusTone = 'warn';
+    } else if (state === 'WAITING_USER_INPUT') {
+      const answeredSlot = !task?.pendingQuestion && Boolean(task?.answeredWaitingSlotQuestion);
+      statusTag = answeredSlot ? '等空位' : '待答复';
+      statusTone = answeredSlot ? 'info' : 'warn';
+    } else if (state === 'FAILED') {
+      statusTag = '失败';
+      statusTone = 'danger';
+    } else if (state === 'INTERRUPTED') {
+      statusTag = '已中断';
+      statusTone = 'danger';
+    } else if (state === 'SUCCEEDED') {
+      statusTag = '已完成';
+      statusTone = 'success';
+    } else if (state === 'CANCELLED') {
+      statusTag = '已取消';
+      statusTone = 'muted';
+    } else if (state === 'BLOCKED') {
+      statusTag = '待依赖';
+      statusTone = 'muted';
+    }
+
+    const unreadTotal = Number(unreadInfo?.total || 0);
+    let unreadBadge = '';
+    if (unreadTotal > 0) {
+      if (unreadInfo?.questionCount > 0) unreadBadge = '新提问';
+      else if (unreadTotal > 99) unreadBadge = '99+';
+      else unreadBadge = String(unreadTotal);
+    }
+
+    return {
+      actorLabel,
+      shortTitle,
+      statusTag,
+      statusTone,
+      stateLabel: statusTag,
+      stateTone: statusTone,
+      isDone,
+      isReading: Boolean(isReading),
+      unreadTotal,
+      unreadBadge,
+    };
+  }
+
   root.SuperAgentSidebar = Object.freeze({
     SIDEBAR_GROUPS,
     isBlankUnsentDraft,
@@ -1566,5 +2100,9 @@
     countAttentionThreads,
     groupThreadsByProject,
     getConversationDeleteInfo,
+    makeSubtaskKey,
+    resolveTaskPauseState,
+    createSidebarTreeUnreadStore,
+    deriveSubtaskDisplayMeta,
   });
 })(globalThis);

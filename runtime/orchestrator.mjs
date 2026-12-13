@@ -1,5 +1,17 @@
 import { listAgents } from '../agents.mjs';
-import { dispatch, dispatchParallel, cancel, cancelRun, awaitTasks, resolvePermissionApproval, answerTaskQuestion } from './executor.mjs';
+import {
+  dispatch,
+  dispatchParallel,
+  cancel,
+  cancelRun,
+  awaitTasks,
+  resolvePermissionApproval,
+  answerTaskQuestion,
+  getTaskControlState,
+  queueTaskFollowup,
+  requestTaskPause,
+  resumePausedTask,
+} from './executor.mjs';
 import { inspectRepository, integrateBranches, applyApprovedMerge } from './workspace.mjs';
 import { redactText } from './policy.mjs';
 import { findRoleByCapability } from './roles.mjs';
@@ -264,6 +276,22 @@ export class Orchestrator {
 
   answerTaskQuestion(payload = {}) {
     return answerTaskQuestion(this.store, payload);
+  }
+
+  getTaskControlState(payload = {}) {
+    return getTaskControlState(this.store, payload);
+  }
+
+  queueTaskFollowup(payload = {}) {
+    return queueTaskFollowup(this.store, payload);
+  }
+
+  requestTaskPause(payload = {}) {
+    return requestTaskPause(this.store, payload);
+  }
+
+  resumePausedTask(payload = {}) {
+    return resumePausedTask(this.store, payload);
   }
 
   cancelTask(taskId, options = {}) {
