@@ -1164,13 +1164,30 @@ export class TaskStore {
     return runtimeEvent;
   }
 
-  replayEvents(runId, afterSeq = 0, limit = 200) {
+  replayEvents(runId, afterSeq = 0, limit = 200, options = null) {
     const safeLimit = Math.min(Math.max(1, Number(limit) || 200), 1000);
     const safeAfter = Math.max(0, Number(afterSeq) || 0);
-    const rows = runId
-      ? this.db.prepare('SELECT * FROM sa_events WHERE run_id=? AND seq>? ORDER BY seq ASC LIMIT ?').all(runId, safeAfter, safeLimit)
-      : this.db.prepare('SELECT * FROM sa_events WHERE seq>? ORDER BY seq ASC LIMIT ?').all(safeAfter, safeLimit);
-    const events = rows.map(row => ({
+    const taskId = options && typeof options === 'object' && typeof options.taskId === 'string' && options.taskId.trim()
+      ? options.taskId.trim()
+      : null;
+    const fetchLimit = taskId ? safeLimit + 1 : safeLimit;
+    let rows;
+    if (runId && taskId) {
+      rows = this.db.prepare('SELECT * FROM sa_events WHERE run_id=? AND task=? AND seq>? ORDER BY seq ASC LIMIT ?')
+        .all(runId, taskId, safeAfter, fetchLimit);
+    } else if (taskId) {
+      rows = this.db.prepare('SELECT * FROM sa_events WHERE task=? AND seq>? ORDER BY seq ASC LIMIT ?')
+        .all(taskId, safeAfter, fetchLimit);
+    } else if (runId) {
+      rows = this.db.prepare('SELECT * FROM sa_events WHERE run_id=? AND seq>? ORDER BY seq ASC LIMIT ?')
+        .all(runId, safeAfter, fetchLimit);
+    } else {
+      rows = this.db.prepare('SELECT * FROM sa_events WHERE seq>? ORDER BY seq ASC LIMIT ?')
+        .all(safeAfter, fetchLimit);
+    }
+    const hasMore = Boolean(taskId && rows.length > safeLimit);
+    const slicedRows = hasMore ? rows.slice(0, safeLimit) : rows;
+    const events = slicedRows.map(row => ({
       schemaVersion: 1,
       eventId: row.event_id || `legacy-${row.seq}`,
       runId: row.run_id,
@@ -1183,6 +1200,9 @@ export class TaskStore {
       payload: JSON.parse(row.payload),
     }));
     const cursor = events.length ? events[events.length - 1].seq : safeAfter;
+    if (taskId) {
+      return { events, cursor, hasMore };
+    }
     return { events, cursor };
   }
 
@@ -4862,7 +4882,10 @@ export class TaskStore {
     this.db.prepare(
       'UPDATE sa_tasks SET state=?, result=?, waiting_reason=NULL, version=version+1, updated=CURRENT_TIMESTAMP WHERE id=?'
     ).run(state, safeResult, id);
-    this.event(id, attempt, 'task.updated', { state });
+    const errorSummary = (state !== 'SUCCEEDED' && typeof safeResult === 'string' && safeResult.trim())
+      ? safeResult.trim().slice(0, 600)
+      : undefined;
+    this.event(id, attempt, 'task.updated', errorSummary ? { state, errorSummary } : { state });
     if (state !== 'SUCCEEDED') return true;
 
     const tasks = this.db.prepare('SELECT * FROM sa_tasks WHERE run=(SELECT run FROM sa_tasks WHERE id=?)').all(id);

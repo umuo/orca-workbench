@@ -14,6 +14,7 @@
   <link rel="stylesheet" href="./styles/terminal-pr.css">
   <link rel="stylesheet" href="./styles/automation-analytics.css">
   <link rel="stylesheet" href="./styles/review-context.css">
+  <link rel="stylesheet" href="./styles/agent-thread.css">
   <script src="../node_modules/@highlightjs/cdn-assets/highlight.min.js" defer></script>
   <script src="../node_modules/fuse.js/dist/fuse.min.js" defer></script>
   <script src="./markdown.js" defer></script>
@@ -40,6 +41,7 @@
   <script src="./composer-mentions.js" defer></script>
   <script src="./layout-shell.js" defer></script>
   <script src="./chat-context.js" defer></script>
+  <script src="./agent-thread.js" defer></script>
   <script src="./app.js" defer></script>
 </head>
 <body data-view="workspace">
@@ -601,6 +603,9 @@
           <span id="saved" class="saved-hint" role="status" aria-live="polite"></span>
         </div>
       </div>
+
+      <!-- Wide Read-Only Subtask Agent Thread Reader (U6) -->
+      <section id="agent-thread-reader" class="agent-thread-reader hidden" role="region" aria-label="子任务会话阅读区" aria-hidden="true" tabindex="-1"></section>
     </section>
 
     <!-- View 2: Roles Management -->

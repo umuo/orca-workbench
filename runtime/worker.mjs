@@ -256,6 +256,7 @@ process.once('message', async ({
         if (chunk.type === 'session-update' && chunk.update && typeof chunk.update === 'object') {
           const update = chunk.update;
           if (update.sessionUpdate === 'tool_call') {
+            flush();
             const name = String(update.title || update.kind || 'tool').slice(0, 160);
             const locations = Array.isArray(update.locations)
               ? update.locations.slice(0, 8).map(l => (typeof l?.path === 'string' ? l.path : '')).filter(Boolean)

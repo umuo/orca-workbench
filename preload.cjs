@@ -176,8 +176,8 @@ contextBridge.exposeInMainWorld('desktop', {
   stopWorkflow: (workId, reason) => ipcRenderer.invoke('workflow:stop', { workId, reason }),
   listDuoPresets: () => ipcRenderer.invoke('duo:presets'),
   listWorkflowHandoffs: workId => ipcRenderer.invoke('workflow:handoffs', workId),
-  replayEvents: (runId, afterSeq, limit) =>
-    ipcRenderer.invoke('events:replay', runId, afterSeq, limit),
+  replayEvents: (runId, afterSeq, limit, options) =>
+    ipcRenderer.invoke('events:replay', runId, afterSeq, limit, options),
 
   // Global Command Palette Search & Task Templates (Stages 3 & 4)
   searchWorkspace: payload => ipcRenderer.invoke('search:workspace', payload),

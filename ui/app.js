@@ -30,6 +30,7 @@ let activeEditProjectModal = null;
 let projectCloneInProgress = false;
 let workspaceSyncSeq = 0;
 let pendingApprovalFocus = null;
+let pinnedComposerApprovalTarget = null;
 let pendingDeliveryFocus = null;
 const mountedPluginViews = new Map();
 const pluginViewEventSubscribers = new Set();
@@ -1315,11 +1316,13 @@ let automationPanel = null;
 let analyticsPanel = null;
 let layoutShell = null;
 let chatContext = null;
+let agentThreadReader = null;
 
 function switchView(target, settingsSection = null) {
   const prevView = currentView;
   const wasSettings = prevView === 'settings';
   if (prevView === 'workspace' && target !== 'workspace') {
+    agentThreadReader?.close?.({ restoreFocus: false, restoreScroll: false });
     saveCurrentWorkspaceScroll();
   }
   if (typeof prevView === 'string' && prevView.startsWith('plugin:') && prevView !== target) {
@@ -2222,14 +2225,23 @@ function flushPendingApprovalFocus() {
   const wrap = el('exec-approval-rows');
   if (!wrap || wrap.classList.contains('hidden')) return;
 
-  const { approvalId, taskId } = pendingApprovalFocus;
+  const { approvalId, taskId, strictIdOnly = false, neutralFocus = false } = pendingApprovalFocus;
   const rows = [...wrap.querySelectorAll('.exec-approval-row')];
   if (!rows.length) return;
 
-  const targetRow = (approvalId && rows.find(r => r.dataset.approvalKey === `ap:${approvalId}`))
-    || (taskId && rows.find(r => r.dataset.approvalKey === `task:${taskId}`))
-    || rows.find(r => r.classList.contains('is-pending'))
-    || rows[0];
+  let targetRow = null;
+  if (strictIdOnly) {
+    targetRow = (approvalId && rows.find(r => r.dataset.approvalKey === `ap:${approvalId}`)) || null;
+    if (!targetRow) {
+      pendingApprovalFocus = null;
+      return;
+    }
+  } else {
+    targetRow = (approvalId && rows.find(r => r.dataset.approvalKey === `ap:${approvalId}`))
+      || (taskId && rows.find(r => r.dataset.approvalKey === `task:${taskId}`))
+      || rows.find(r => r.classList.contains('is-pending'))
+      || rows[0];
+  }
   if (!targetRow) return;
 
   pendingApprovalFocus = null;
@@ -2237,6 +2249,14 @@ function flushPendingApprovalFocus() {
   targetRow.classList.add('just-focused');
   setTimeout(() => targetRow.classList.remove('just-focused'), 1400);
   targetRow.scrollIntoView({ block: 'nearest' });
+  if (neutralFocus) {
+    const neutralEl = targetRow.querySelector('.exec-approval-body') || targetRow;
+    if (neutralEl) {
+      if (!neutralEl.hasAttribute('tabindex')) neutralEl.setAttribute('tabindex', '-1');
+      try { neutralEl.focus({ preventScroll: true }); } catch {}
+    }
+    return;
+  }
   const focusBtn = targetRow.querySelector('.exec-inline-btn, .approval-ev-pill, button');
   if (focusBtn && typeof focusBtn.focus === 'function') {
     focusBtn.focus({ preventScroll: true });
@@ -4859,6 +4879,9 @@ async function submitApprovalDecision(ap, decision, buttons = [], rowNode = null
   }
   try {
     const res = await window.desktop.resolveApproval(ap.id, decision, ap.actionDigest);
+    if (pinnedComposerApprovalTarget?.approvalId === ap.id) {
+      pinnedComposerApprovalTarget = null;
+    }
     if (ap.isDirect && ap.conversationId) {
       const prev = pendingDirectApprovalsByConv.get(ap.conversationId) || [];
       const next = prev.filter(item => item.id !== ap.id);
@@ -5960,6 +5983,21 @@ async function handleRetryButtonClick(retryBtn, taskId, version, draft = null) {
   }
 }
 
+function openSubtaskThread(item, { returnFocusEl = null, sourceMode = agentViewMode } = {}) {
+  if (!item?.taskId || !agentThreadReader) return false;
+  const draft = currentDraft();
+  const runId = item.runId || getDisplayedRunId(draft) || '';
+  if (!runId) return false;
+  return agentThreadReader.open({
+    convId: draft?.id || '',
+    runId,
+    taskId: item.taskId,
+    returnFocusEl,
+    sourceMode,
+    timelineScrollEl: el('timeline-scroll'),
+  });
+}
+
 function reconcileTaskActions(actions, item, draft, runDetail = null, { includeInspectBtn = false, isHistorical = false } = {}) {
   if (!actions) return actions;
   const effectiveRunDetail = (runDetail?.runId === item?.runId ? runDetail : null)
@@ -6049,6 +6087,16 @@ function reconcileTaskActions(actions, item, draft, runDetail = null, { includeI
   }
 
   if (includeInspectBtn && item?.taskId) {
+    specs.push({
+      key: 'open-agent-thread',
+      cls: 'btn-secondary small task-open-thread-btn',
+      label: '完整会话',
+      handler: btn => {
+        const curItem = btn._u1Item;
+        if (!curItem?.taskId) return;
+        openSubtaskThread(curItem, { returnFocusEl: btn, sourceMode: 'grid' });
+      },
+    });
     specs.push({
       key: 'inspect-pipeline',
       cls: 'text-btn task-inspect-btn',
@@ -6469,7 +6517,7 @@ function renderAgentDetail(item, allTasks, draft) {
   }
 
   // Concise status & timing strip (no raw session/branch clutter here)
-  const stripSig = JSON.stringify([status.key, status.label, status.tone, item.startedAt || '', item.endedAt || '', item.latestTool || '']);
+  const stripSig = JSON.stringify([status.key, status.label, status.tone, item.taskId || '', item.startedAt || '', item.endedAt || '', item.latestTool || '']);
   if (refs.statusStrip.dataset.sig !== stripSig) {
     refs.statusStrip.dataset.sig = stripSig;
     const stripNodes = [];
@@ -6496,6 +6544,22 @@ function renderAgentDetail(item, allTasks, draft) {
       toolSpan.className = 'pipeline-tool-chip';
       toolSpan.textContent = `正在调用：${item.latestTool}`;
       stripNodes.push(toolSpan);
+    }
+    if (item.taskId) {
+      const openThreadBtn = document.createElement('button');
+      openThreadBtn.type = 'button';
+      openThreadBtn.className = 'text-btn pipeline-open-thread-btn';
+      openThreadBtn.dataset.action = 'open-agent-thread';
+      openThreadBtn.title = '在宽幅阅读区查看此子任务的完整公开回复与工具轨迹';
+      openThreadBtn.append(document.createTextNode('查看完整会话'), makePipelineSvg('arrowRight'));
+      openThreadBtn.addEventListener('click', e => {
+        e.stopPropagation();
+        const curItem = container._u1Item;
+        if (curItem?.taskId) {
+          openSubtaskThread(curItem, { returnFocusEl: openThreadBtn, sourceMode: 'split' });
+        }
+      });
+      stripNodes.push(openThreadBtn);
     }
     refs.statusStrip.replaceChildren(...stripNodes);
     refs.statusStrip.classList.toggle('hidden', stripNodes.length === 0);
@@ -9101,6 +9165,10 @@ function renderComposerApprovalBar(draft, tasks = [], runId = null) {
   const bar = el('composer-approval-bar');
   if (!bar) return;
   if (!draft) {
+    pinnedComposerApprovalTarget = null;
+    bar.dataset.approvalId = '';
+    bar.dataset.taskId = '';
+    bar.dataset.runId = '';
     bar.classList.add('hidden');
     if (bar.childNodes.length) bar.replaceChildren();
     return;
@@ -9116,20 +9184,42 @@ function renderComposerApprovalBar(draft, tasks = [], runId = null) {
     pending.push(ap);
   }
   if (!pending.length) {
+    pinnedComposerApprovalTarget = null;
+    bar.dataset.approvalId = '';
+    bar.dataset.taskId = '';
+    bar.dataset.runId = '';
     bar.classList.add('hidden');
     if (bar.childNodes.length) bar.replaceChildren();
     return;
   }
 
-  const ap = pending[0];
+  let ap = pending[0];
+  if (pinnedComposerApprovalTarget) {
+    const sameConv = pinnedComposerApprovalTarget.conversationId === draft.id;
+    const sameRun = !pinnedComposerApprovalTarget.runId || !runId || pinnedComposerApprovalTarget.runId === runId;
+    const matched = sameConv && sameRun
+      ? pending.find(item => item.id === pinnedComposerApprovalTarget.approvalId) || null
+      : null;
+    if (matched) {
+      ap = matched;
+    } else {
+      // Target approval expired, resolved, or conversation/run changed -> clear pin and fall back cleanly
+      pinnedComposerApprovalTarget = null;
+    }
+  }
   const isMergeAp = ap.kind === 'git_merge' || ap.kind === 'merge';
   const isAcpPerm = ap.kind === 'acp_permission' || ap.isDirect;
   const isRedline = Boolean(ap.payload?.hardRedline);
 
+  bar.dataset.approvalId = ap.id || '';
+  bar.dataset.taskId = ap.taskId || ap.payload?.taskId || '';
+  bar.dataset.runId = ap.runId || runId || '';
+  if (!bar.hasAttribute('tabindex')) bar.setAttribute('tabindex', '-1');
   bar.classList.toggle('is-redline', isRedline);
 
   const left = document.createElement('div');
   left.className = 'cab-info';
+  left.tabIndex = -1;
   const badge = document.createElement('span');
   badge.className = 'cab-badge' + (isRedline ? ' redline' : '');
   badge.textContent = isRedline ? '安全红线拦截' : (isMergeAp ? '合并确认' : '需要审批');
@@ -12443,6 +12533,7 @@ function renderDuoProgressBar(draft, runDetailForBar) {
   if (expanded) {
     renderExpandedExecutionDetails(draft);
   }
+  agentThreadReader?.syncTaskSnapshot?.();
   pinBottomIfNeeded();
 }
 
@@ -13664,6 +13755,8 @@ function renderExpandedExecutionDetails(draft) {
 el('btn-return-latest-run')?.addEventListener('click', () => {
   const draft = currentDraft();
   if (!draft) return;
+  agentThreadReader?.close?.({ restoreFocus: false, restoreScroll: false });
+  pinnedComposerApprovalTarget = null;
   inspectedRunOverride = null;
   activeRunDetail = null;
   selectedTaskId = null;
@@ -17040,6 +17133,10 @@ function openDraft(draft, opts = {}) {
   const targetTaskId = opts?.targetTaskId || null;
   const expandExecPanel = Boolean(opts?.expandExecPanel);
   saveCurrentWorkspaceScroll();
+  agentThreadReader?.close?.({ restoreFocus: false, restoreScroll: false });
+  if (pinnedComposerApprovalTarget && pinnedComposerApprovalTarget.conversationId !== draft.id) {
+    pinnedComposerApprovalTarget = null;
+  }
   chatContext?.closeFindBar?.({ clear: false });
   if (saveStatusOwnerConvId && saveStatusOwnerConvId !== draft.id) {
     showSaveStatus('');
@@ -17617,6 +17714,10 @@ window.addEventListener('keydown', event => {
 document.addEventListener('keydown', event => {
   if (isImeComposing(event)) return;
   if (hasOtherModalOpen() || isCommandPaletteOpen()) return;
+  if (agentThreadReader?.isOpen?.() && event.shiftKey && event.key === 'Tab' && !event.metaKey && !event.ctrlKey && !event.altKey) {
+    event.stopImmediatePropagation();
+    return;
+  }
 
   const inTerminal = isTerminalTarget(event.target);
 
@@ -17677,6 +17778,13 @@ document.addEventListener('keydown', event => {
       layoutShell.closeThreadFilter({ clear: true });
       return;
     }
+    if (agentThreadReader?.isOpen?.()) {
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation();
+      agentThreadReader.close({ restoreFocus: true, restoreScroll: true });
+      return;
+    }
     if (currentView === 'settings') {
       event.preventDefault();
       event.stopPropagation();
@@ -17711,6 +17819,7 @@ function ingestEvent(evt) {
   seenEventIds.add(evt.eventId);
   eventStream.push(evt);
   if (evt.seq > eventCursor) eventCursor = evt.seq;
+  agentThreadReader?.ingestLiveEvent?.(evt);
 
   const curDraft = currentDraft();
   const curConvId = curDraft?.id || '';
@@ -19658,7 +19767,134 @@ chatContext = window.createChatContextTools({
   },
 });
 
+agentThreadReader = typeof window.createAgentThreadReader === 'function'
+  ? window.createAgentThreadReader({
+    el,
+    desktop: window.desktop,
+    getContext: () => {
+      const draft = currentDraft();
+      const displayedRunId = getDisplayedRunId(draft) || '';
+      const runDetail = (activeRunDetail && activeRunDetail.runId === displayedRunId) ? activeRunDetail : null;
+      return {
+        draft,
+        displayedRunId,
+        runDetail,
+        isHistorical: isViewingHistoricalRun(draft),
+        projectRoot: projectInfo?.rootPath || draft?.projectRoot || '',
+      };
+    },
+    onAnswerQuestion: async (questionId, answer) => {
+      if (!questionId || !answer) return;
+      await window.desktop.answerTaskQuestion({ questionId, answer });
+      await refreshActiveRun();
+    },
+    onNavigateToApproval: (ap, item, targetCtx = null) => {
+      const draft = currentDraft();
+      if (!draft || !ap?.id) return;
+      const displayedRunId = getDisplayedRunId(draft) || '';
+      const expectedConvId = targetCtx?.convId || draft.id;
+      const expectedRunId = targetCtx?.runId || ap.runId || item?.runId || displayedRunId;
+      if (expectedConvId !== draft.id || (expectedRunId && displayedRunId && expectedRunId !== displayedRunId)) {
+        pinnedComposerApprovalTarget = null;
+        pendingApprovalFocus = null;
+        return;
+      }
+
+      // Verify the exact target approval is still pending for this (conversation, run) before navigating
+      const runDetail = activeRunDetail?.runId === displayedRunId ? activeRunDetail : null;
+      const liveRunPending = (runDetail?.approvals || []).find(
+        a => a && a.id === ap.id && a.decision === 'pending',
+      ) || null;
+      const liveDirectPending = (pendingDirectApprovalsByConv.get(draft.id) || []).find(
+        a => a && a.id === ap.id && (!a.decision || a.decision === 'pending'),
+      ) || null;
+      const verifiedAp = liveRunPending || liveDirectPending;
+      if (!verifiedAp) {
+        if (pinnedComposerApprovalTarget?.approvalId === ap.id) pinnedComposerApprovalTarget = null;
+        pendingApprovalFocus = null;
+        showSaveStatus('该审批已过期或已处理', { duration: 2000 });
+        return;
+      }
+
+      const isAcpTarget = verifiedAp.kind === 'acp_permission' || verifiedAp.isDirect;
+      if (isAcpTarget) {
+        pinnedComposerApprovalTarget = {
+          conversationId: draft.id,
+          runId: displayedRunId,
+          approvalId: verifiedAp.id,
+        };
+        displayPlan(draft, { skipAnimation: true });
+        const bar = el('composer-approval-bar');
+        if (bar && !bar.classList.contains('hidden') && bar.dataset.approvalId === verifiedAp.id) {
+          bar.scrollIntoView({ block: 'nearest' });
+          const neutralTarget = bar.querySelector('.cab-info') || bar;
+          if (neutralTarget) {
+            if (!neutralTarget.hasAttribute('tabindex')) neutralTarget.setAttribute('tabindex', '-1');
+            try { neutralTarget.focus({ preventScroll: true }); } catch {}
+          }
+        }
+        return;
+      }
+
+      pendingApprovalFocus = {
+        conversationId: draft.id,
+        runId: displayedRunId,
+        approvalId: verifiedAp.id,
+        taskId: item?.taskId || verifiedAp.taskId || null,
+        strictIdOnly: true,
+        neutralFocus: true,
+      };
+      displayPlan(draft, { skipAnimation: true });
+      flushPendingApprovalFocus();
+      const wrap = el('exec-approval-rows');
+      const matchedRow = wrap && !wrap.classList.contains('hidden')
+        ? wrap.querySelector(`.exec-approval-row[data-approval-key="${CSS.escape(`ap:${verifiedAp.id}`)}"]`)
+        : null;
+      if (!matchedRow) {
+        pendingApprovalFocus = null;
+      }
+    },
+    onNavigateToTaskActions: item => {
+      const draft = currentDraft();
+      if (!draft || !item?.taskId) return;
+      if (!isExecExpanded(draft)) {
+        executionExpandedByConv.set(draft.id, true);
+        applyExecExpandedState(draft, true, { animate: false, preserveAnchor: false });
+      }
+      displayPlan(draft, { skipAnimation: true });
+      const escId = CSS.escape(item.taskId);
+      if (agentViewMode === 'grid') {
+        const card = el('plan')?.querySelector(`.task-card[data-task-id="${escId}"]`);
+        if (card) {
+          if (!card.hasAttribute('tabindex')) card.setAttribute('tabindex', '-1');
+          card.scrollIntoView({ block: 'nearest' });
+          try { card.focus({ preventScroll: true }); } catch {}
+        }
+      } else {
+        selectAgentTask(item.taskId, true, false);
+        const row = el('agents-roster')?.querySelector(`[data-task-id="${escId}"]`);
+        if (row) {
+          if (!row.hasAttribute('tabindex')) row.setAttribute('tabindex', '-1');
+          row.scrollIntoView({ block: 'nearest' });
+          try { row.focus({ preventScroll: true }); } catch {}
+        }
+      }
+    },
+    onViewDiff: (item, diffArt) => {
+      if (!item || !diffArt) return;
+      showInspector(true);
+      switchInspectorTab('changes');
+      renderUnifiedDiff(`${item.planKey || item.id || 'task'} (${diffArt.metadata?.branch || 'worktree'})`, diffArt.content);
+    },
+    formatElapsed,
+    deriveTaskVisualStatus,
+    formatTaskDisplayName,
+    copyToClipboard,
+  })
+  : null;
+
 document.addEventListener('orca:send-to-terminal', async e => {
+  if (e.target?.closest?.('#agent-thread-reader')) return;
   const command = typeof e?.detail?.command === 'string' ? e.detail.command : '';
   if (!command.trim()) return;
   showInspector(true);

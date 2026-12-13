@@ -2589,7 +2589,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       if (typeof workId !== 'string' || !workId.trim()) return [];
       return store.listHandoffsForWork(workId.trim(), { includeArtifacts: true });
     });
-    handle('events:replay', (runId, afterSeq, limit) => store.replayEvents(runId, afterSeq, limit));
+    handle('events:replay', (runId, afterSeq, limit, options) => store.replayEvents(runId, afterSeq, limit, options));
 
     const windowStateFile = path.join(userDataDir, 'window-state.json');
     const savedBounds = await loadWindowState(windowStateFile);
