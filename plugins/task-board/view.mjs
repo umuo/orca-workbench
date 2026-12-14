@@ -5,6 +5,7 @@ import {
   applyLiveControlEventToSnapshot,
   applyLiveToolEventToSnapshot,
   buildBoardViewModel,
+  deriveQuotaWaitCopy,
   formatActorText,
   formatDurationMs,
   formatRelativeTime,
@@ -177,6 +178,15 @@ function savePrefs(prefs) {
 function computeCardTimeBadge(cardModel, nowMs) {
   if (cardModel.column === 'running') {
     if (cardModel.isTickingRunning === false) {
+      if (cardModel.quotaWait) {
+        const qCopy = deriveQuotaWaitCopy(cardModel.quotaWait, nowMs);
+        return {
+          text: qCopy?.timeBadgeText || '等待额度',
+          tone: 'waiting',
+          pulse: false,
+          title: cardModel.actionText || qCopy?.actionText || '等待 Codex 额度恢复',
+        };
+      }
       const waitLabel = cardModel.isAnsweredWaitingSlot
         ? '等执行槽位'
         : (cardModel.pauseState === 'resume_waiting_slot' ? '排队继续' : '等待空位');
@@ -905,6 +915,7 @@ export async function mount(container, hostApi) {
     };
     if (prog?.waitingInput > 0) addChip(`${prog.waitingInput} 待答复`, 'warn');
     if (prog?.paused > 0) addChip(`${prog.paused} 已暂停`, 'warn');
+    if (prog?.quotaWaiting > 0) addChip(`${prog.quotaWaiting} 等额度`, 'info');
     if (ev?.hasDiff) addChip('Diff', 'neutral');
     if (ev?.hasTest) {
       addChip(ev.testOk === true ? '测试 ✓' : (ev.testOk === false ? '测试 ✗' : '已测试'), ev.testOk === true ? 'success' : (ev.testOk === false ? 'danger' : 'neutral'));
@@ -1417,6 +1428,7 @@ export async function mount(container, hostApi) {
     card.dataset.state = cardModel.state || '';
     card.dataset.attentionCategory = cardModel.attentionCategory || '';
     card.dataset.pauseState = cardModel.pauseState || 'none';
+    card.dataset.quotaStatus = cardModel.quotaWait?.status || 'none';
     card.dataset.cancelled = cardModel.isCancelled ? 'true' : 'false';
     card.dataset.approval = cardModel.isHumanApproval ? 'human' : (cardModel.isAgentReview ? 'agent-review' : '');
     card.dataset.acceptance = cardModel.isHumanAcceptance ? 'pending' : (cardModel.acceptanceStatus || '');
@@ -2518,6 +2530,9 @@ export async function mount(container, hostApi) {
       'task.control_pause_requested',
       'task.control_paused',
       'task.control_resumed',
+      'task.quota_waiting',
+      'task.quota_resuming',
+      'task.quota_wait_cleared',
       'approval.requested',
       'approval.resolved',
       'delivery.updated',
@@ -4213,6 +4228,9 @@ export async function mount(container, hostApi) {
       'task.control_resumed',
       'task.question_requested',
       'task.question_answered',
+      'task.quota_waiting',
+      'task.quota_resuming',
+      'task.quota_wait_cleared',
     ].includes(evt.type)) {
       handleDrawerLiveEvent(evt);
       if (lastSnapshot && applyLiveControlEventToSnapshot(lastSnapshot, evt)) {
@@ -4241,6 +4259,9 @@ export async function mount(container, hostApi) {
       'task.control_pause_requested',
       'task.control_paused',
       'task.control_resumed',
+      'task.quota_waiting',
+      'task.quota_resuming',
+      'task.quota_wait_cleared',
       'approval.requested',
       'approval.resolved',
       'delivery.updated',

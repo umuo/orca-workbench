@@ -13,8 +13,80 @@ export const ATTENTION_CATEGORIES = Object.freeze([
   { id: 'acceptance', label: '待验收' },
 ]);
 
+const QUOTA_WAIT_STATUSES = new Set(['waiting', 'waiting_slot', 'resuming']);
+
+export function resolveTaskQuotaWait(task) {
+  if (!task || task.state !== 'RUNNING') return null;
+  const raw = task.quotaWait;
+  if (!raw || typeof raw !== 'object') return null;
+  if (raw.provider !== 'codex') return null;
+  const status = typeof raw.status === 'string' && QUOTA_WAIT_STATUSES.has(raw.status) ? raw.status : null;
+  if (!status) return null;
+  const resetAtStr = typeof raw.resetAt === 'string' ? raw.resetAt.trim() : '';
+  const resetAtMs = resetAtStr ? parseSqliteUtc(resetAtStr) : null;
+  if (!Number.isFinite(resetAtMs)) return null;
+  return {
+    provider: 'codex',
+    resetAt: resetAtStr,
+    resetAtMs,
+    status,
+  };
+}
+
+export function formatQuotaResetLocalTime(resetAt, nowMs = Date.now()) {
+  const ms = parseSqliteUtc(resetAt);
+  if (!Number.isFinite(ms)) return '恢复时间未知';
+  const target = new Date(ms);
+  const now = new Date(nowMs);
+  const hh = String(target.getHours()).padStart(2, '0');
+  const mm = String(target.getMinutes()).padStart(2, '0');
+  const sameDay =
+    target.getFullYear() === now.getFullYear() &&
+    target.getMonth() === now.getMonth() &&
+    target.getDate() === now.getDate();
+  if (sameDay) return `今天 ${hh}:${mm}`;
+  const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+  const isTomorrow =
+    target.getFullYear() === tomorrow.getFullYear() &&
+    target.getMonth() === tomorrow.getMonth() &&
+    target.getDate() === tomorrow.getDate();
+  if (isTomorrow) return `明天 ${hh}:${mm}`;
+  return `${target.getMonth() + 1}月${target.getDate()}日 ${hh}:${mm}`;
+}
+
+export function deriveQuotaWaitCopy(quotaWait, nowMs = Date.now()) {
+  if (!quotaWait) return null;
+  const localTime = formatQuotaResetLocalTime(quotaWait.resetAt, nowMs);
+  if (quotaWait.status === 'waiting_slot') {
+    return {
+      badgeText: '等并发空位',
+      badgeTone: 'info',
+      timeBadgeText: '排队继续',
+      actionText: `Codex 额度已到恢复时间（${localTime}），正在等待并发空位后继续`,
+      localTime,
+    };
+  }
+  if (quotaWait.status === 'resuming') {
+    return {
+      badgeText: '尝试继续',
+      badgeTone: 'info',
+      timeBadgeText: '恢复中',
+      actionText: `Codex 额度已恢复（${localTime}），正在尝试沿原会话继续执行`,
+      localTime,
+    };
+  }
+  return {
+    badgeText: '等待额度',
+    badgeTone: 'info',
+    timeBadgeText: `${localTime} 恢复`,
+    actionText: `等待 Codex 额度恢复，预计 ${localTime} 后沿原会话自动继续`,
+    localTime,
+  };
+}
+
 export function resolveTaskPauseState(task) {
   if (!task || task.state !== 'RUNNING') return 'none';
+  if (resolveTaskQuotaWait(task)) return 'none';
   const raw = String(task.pauseState || '').trim();
   if (raw === 'resume_waiting_slot') return 'resume_waiting_slot';
   if (task.attemptState === 'PAUSED' || raw === 'paused') return 'paused';
@@ -158,6 +230,9 @@ export function applyLiveControlEventToSnapshot(snapshot, evt) {
     'task.control_resumed',
     'task.question_requested',
     'task.question_answered',
+    'task.quota_waiting',
+    'task.quota_resuming',
+    'task.quota_wait_cleared',
   ].includes(type)) {
     return false;
   }
@@ -189,6 +264,7 @@ export function applyLiveControlEventToSnapshot(snapshot, evt) {
       if (t.state === 'RUNNING') {
         t.attemptState = 'PAUSED';
         t.pauseState = 'paused';
+        t.quotaWait = null;
         t.waitingReason = evt.payload?.waitingReason || t.waitingReason || '已在轮次边界暂停，等待继续执行';
         t.updated = ts;
         return true;
@@ -255,6 +331,56 @@ export function applyLiveControlEventToSnapshot(snapshot, evt) {
       }
       // Missing queuedForSlot without explicit waiting-slot hint: leave for authoritative snapshot refresh
       return false;
+    }
+    if (type === 'task.quota_waiting') {
+      if (t.state !== 'RUNNING') return false;
+      const resetAt = typeof evt.payload?.resetAt === 'string' && evt.payload.resetAt.trim()
+        ? evt.payload.resetAt.trim()
+        : (t.quotaWait?.resetAt || '');
+      if (!resetAt || parseSqliteUtc(resetAt) === null) return false;
+      const nextStatus = evt.payload?.status === 'waiting_slot' ? 'waiting_slot' : 'waiting';
+      t.attemptState = 'PAUSED';
+      t.pauseState = 'none';
+      t.quotaWait = {
+        provider: 'codex',
+        resetAt,
+        status: nextStatus,
+      };
+      const copy = deriveQuotaWaitCopy(t.quotaWait);
+      t.waitingReason = evt.payload?.waitingReason || copy?.actionText || t.waitingReason || null;
+      t.updated = ts;
+      return true;
+    }
+    if (type === 'task.quota_resuming') {
+      if (t.state !== 'RUNNING') return false;
+      const resetAt = typeof evt.payload?.resetAt === 'string' && evt.payload.resetAt.trim()
+        ? evt.payload.resetAt.trim()
+        : (t.quotaWait?.resetAt || '');
+      if (!resetAt || parseSqliteUtc(resetAt) === null) return false;
+      t.attemptState = 'RUNNING';
+      t.pauseState = 'none';
+      t.quotaWait = {
+        provider: 'codex',
+        resetAt,
+        status: 'resuming',
+      };
+      const copy = deriveQuotaWaitCopy(t.quotaWait);
+      t.waitingReason = evt.payload?.waitingReason || copy?.actionText || t.waitingReason || null;
+      t.updated = ts;
+      return true;
+    }
+    if (type === 'task.quota_wait_cleared') {
+      if (!t.quotaWait) return false;
+      t.quotaWait = null;
+      const outcome = String(evt.payload?.outcome || '');
+      if (outcome === 'resumed') {
+        if (t.attemptState === 'PAUSED') t.attemptState = 'RUNNING';
+        if (t.waitingReason && (t.waitingReason.includes('额度') || t.waitingReason.includes('空位'))) {
+          t.waitingReason = null;
+        }
+      }
+      t.updated = ts;
+      return true;
     }
     return false;
   };
@@ -371,6 +497,7 @@ function deriveWaitingSummary(waitingItems, tasks) {
   if (testItem) return testItem.label;
   const activeTask = tasks.find(t => {
     if (!['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED'].includes(t.state)) return false;
+    if (resolveTaskQuotaWait(t)) return false;
     const ps = resolveTaskPauseState(t);
     return ps !== 'paused' && ps !== 'resume_waiting_slot';
   });
@@ -379,6 +506,11 @@ function deriveWaitingSummary(waitingItems, tasks) {
       return '已请求暂停，当前轮次结束后生效';
     }
     return deriveRunningAction(activeTask);
+  }
+  const quotaTask = tasks.find(t => Boolean(resolveTaskQuotaWait(t)));
+  if (quotaTask) {
+    const copy = deriveQuotaWaitCopy(resolveTaskQuotaWait(quotaTask));
+    if (copy?.actionText) return copy.actionText;
   }
   const slotTask = tasks.find(t => isTaskAnsweredWaitingSlot(t));
   if (slotTask) return oneLine(slotTask.waitingReason || '已收到答复，等待并发空位后继续', 90);
@@ -393,6 +525,7 @@ function computeSubtaskProgress(tasks) {
   let succeeded = 0;
   let cancelled = 0;
   let running = 0;
+  let quotaWaiting = 0;
   let paused = 0;
   let waitingInput = 0;
   let failed = 0;
@@ -404,10 +537,15 @@ function computeSubtaskProgress(tasks) {
     } else if (st === 'CANCELLED') {
       cancelled += 1;
     } else if (st === 'RUNNING') {
-      const ps = resolveTaskPauseState(t);
-      if (ps === 'paused') paused += 1;
-      else if (ps === 'resume_waiting_slot') pending += 1;
-      else running += 1;
+      const qw = resolveTaskQuotaWait(t);
+      if (qw && (qw.status === 'waiting' || qw.status === 'waiting_slot')) {
+        quotaWaiting += 1;
+      } else {
+        const ps = resolveTaskPauseState(t);
+        if (ps === 'paused') paused += 1;
+        else if (ps === 'resume_waiting_slot') pending += 1;
+        else running += 1;
+      }
     } else if (st === 'WAITING_AGENT' || st === 'CANCEL_REQUESTED') {
       running += 1;
     } else if (st === 'WAITING_USER_INPUT') {
@@ -429,6 +567,7 @@ function computeSubtaskProgress(tasks) {
     pct: total > 0 ? Math.round((succeeded / total) * 100) : 0,
   };
   if (cancelled > 0) out.cancelled = cancelled;
+  if (quotaWaiting > 0) out.quotaWaiting = quotaWaiting;
   if (paused > 0) out.paused = paused;
   if (waitingInput > 0) out.waitingInput = waitingInput;
   return out;
@@ -584,6 +723,8 @@ export function classifyWorkCard(work) {
     isAnsweredWaitingSlot: false,
     isPaused: false,
     pauseState: 'none',
+    quotaWait: null,
+    quotaWaitingCount: 0,
     isCancelled: false,
     isTickingRunning: false,
     attentionCategory: null,
@@ -731,6 +872,33 @@ export function classifyWorkCard(work) {
       };
     }
 
+    const duoQuotaTasks = roundTasks
+      .map(t => ({ task: t, qw: resolveTaskQuotaWait(t) }))
+      .filter(item => Boolean(item.qw));
+    const duoActiveNonQuota = roundTasks.some(t =>
+      ['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED'].includes(t.state)
+      && !resolveTaskQuotaWait(t)
+      && resolveTaskPauseState(t) !== 'paused'
+      && resolveTaskPauseState(t) !== 'resume_waiting_slot'
+    );
+    if (duoQuotaTasks.length > 0 && !duoActiveNonQuota) {
+      const primaryQw = duoQuotaTasks[0].qw;
+      const qCopy = deriveQuotaWaitCopy(primaryQw);
+      return {
+        ...wfBase,
+        column: 'running',
+        priorityScore: primaryQw.status === 'resuming' ? 295 : 275,
+        badgeText: `第 ${wfRound} 轮 · ${qCopy.badgeText}`,
+        badgeTone: 'info',
+        quotaWait: { provider: primaryQw.provider, resetAt: primaryQw.resetAt, status: primaryQw.status },
+        quotaWaitingCount: duoQuotaTasks.filter(x => x.qw.status !== 'resuming').length,
+        isTickingRunning: false,
+        actionText: qCopy.actionText,
+        isAgentReview: false,
+        isRework: wf.phase === 'reworking',
+      };
+    }
+
     const isLeadReviewStage = ['lead_reviewing', 'verifying', 'handoff_ready'].includes(wf.phase);
     const isLeadPlanStage = wf.phase === 'lead_planning' || wf.phase === 'starting';
     const isReworkingStage = wf.phase === 'reworking';
@@ -852,23 +1020,30 @@ export function classifyWorkCard(work) {
     };
   }
 
-  // 3. Running tests or active/paused/slot-waiting subtasks
+  // 3. Running tests or active/paused/quota-waiting/slot-waiting subtasks
   const hasActiveTests = activeTests.length > 0;
   const pausedTasks = roundTasks.filter(t => resolveTaskPauseState(t) === 'paused');
   const pauseRequestedTasks = roundTasks.filter(t => resolveTaskPauseState(t) === 'pause_requested');
   const resumeWaitingTasks = roundTasks.filter(t => resolveTaskPauseState(t) === 'resume_waiting_slot');
   const answeredSlotTasks = roundTasks.filter(t => isTaskAnsweredWaitingSlot(t));
+  const quotaEntries = roundTasks
+    .map(t => ({ task: t, qw: resolveTaskQuotaWait(t) }))
+    .filter(item => Boolean(item.qw));
+  const quotaWaitingEntries = quotaEntries.filter(item => item.qw.status === 'waiting' || item.qw.status === 'waiting_slot');
+  const quotaResumingEntries = quotaEntries.filter(item => item.qw.status === 'resuming');
   const activeRunningTasks = roundTasks.filter(t => {
     if (!['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED'].includes(t.state)) return false;
+    if (resolveTaskQuotaWait(t)) return false;
     const ps = resolveTaskPauseState(t);
     return ps !== 'paused' && ps !== 'resume_waiting_slot';
   });
   const hasRunningTask = activeRunningTasks.length > 0;
+  const hasQuotaTask = quotaEntries.length > 0;
   const hasPendingTask = roundTasks.some(t => ['CREATED', 'READY', 'BLOCKED'].includes(t.state));
   const hasDoneTask = roundTasks.some(t => t.state === 'SUCCEEDED');
 
-  // If no actively running tasks/tests, but there is a genuinely PAUSED task -> attention (paused)
-  if (!hasActiveTests && !hasRunningTask && pausedTasks.length > 0) {
+  // If no actively running tasks/tests/quota-wait tasks, but there is a genuinely PAUSED task -> attention (paused)
+  if (!hasActiveTests && !hasRunningTask && !hasQuotaTask && pausedTasks.length > 0) {
     const pTask = pausedTasks[0];
     return {
       ...baseCard,
@@ -891,10 +1066,13 @@ export function classifyWorkCard(work) {
     };
   }
 
-  if (hasActiveTests || hasRunningTask || answeredSlotTasks.length > 0 || resumeWaitingTasks.length > 0 || (hasPendingTask && hasDoneTask)) {
+  if (hasActiveTests || hasRunningTask || hasQuotaTask || answeredSlotTasks.length > 0 || resumeWaitingTasks.length > 0 || (hasPendingTask && hasDoneTask)) {
     const isPauseReqOnly = !hasActiveTests && hasRunningTask && activeRunningTasks.every(t => resolveTaskPauseState(t) === 'pause_requested');
-    const isAnsweredSlotOnly = !hasActiveTests && !hasRunningTask && answeredSlotTasks.length > 0;
-    const isResumeSlotOnly = !hasActiveTests && !hasRunningTask && !isAnsweredSlotOnly && resumeWaitingTasks.length > 0;
+    const isQuotaOnly = !hasActiveTests && !hasRunningTask && hasQuotaTask;
+    const primaryQuotaEntry = quotaResumingEntries[0] || quotaWaitingEntries[0] || null;
+    const primaryQuotaCopy = primaryQuotaEntry ? deriveQuotaWaitCopy(primaryQuotaEntry.qw) : null;
+    const isAnsweredSlotOnly = !hasActiveTests && !hasRunningTask && !hasQuotaTask && answeredSlotTasks.length > 0;
+    const isResumeSlotOnly = !hasActiveTests && !hasRunningTask && !hasQuotaTask && !isAnsweredSlotOnly && resumeWaitingTasks.length > 0;
     const hasRepairActive = activeRunningTasks.some(t => t.kind === 'repair');
     const hasReviewActive = activeRunningTasks.some(t => t.kind === 'review');
 
@@ -903,6 +1081,9 @@ export function classifyWorkCard(work) {
     if (isPauseReqOnly) {
       badgeText = roundCount > 1 ? `第 ${latestRoundNo} 轮 · 已请求暂停` : '已请求暂停';
       badgeTone = 'warn';
+    } else if (isQuotaOnly && primaryQuotaCopy) {
+      badgeText = roundCount > 1 ? `第 ${latestRoundNo} 轮 · ${primaryQuotaCopy.badgeText}` : primaryQuotaCopy.badgeText;
+      badgeTone = 'info';
     } else if (isAnsweredSlotOnly) {
       badgeText = roundCount > 1 ? `第 ${latestRoundNo} 轮 · 已答复等空位` : '已答复 · 等空位';
     } else if (isResumeSlotOnly) {
@@ -917,18 +1098,31 @@ export function classifyWorkCard(work) {
       badgeText = roundCount > 1 ? `第 ${latestRoundNo} 轮` : '';
     }
 
-    let actionText = deriveWaitingSummary(waitingItems, roundTasks);
-    if (pausedTasks.length > 0 && hasRunningTask) {
+    let actionText = isQuotaOnly && primaryQuotaCopy
+      ? primaryQuotaCopy.actionText
+      : deriveWaitingSummary(waitingItems, roundTasks);
+    if (!isQuotaOnly && quotaWaitingEntries.length > 0 && (hasRunningTask || hasActiveTests)) {
+      const hasSlot = quotaWaitingEntries.some(e => e.qw.status === 'waiting_slot');
+      const note = hasSlot
+        ? `${quotaWaitingEntries.length} 项等待并发空位`
+        : `${quotaWaitingEntries.length} 项等待 Codex 额度`;
+      actionText = actionText ? `${actionText} · ${note}` : note;
+    }
+    if (pausedTasks.length > 0 && (hasRunningTask || hasQuotaTask)) {
       actionText = actionText ? `${actionText} · ${pausedTasks.length} 项已暂停` : `${pausedTasks.length} 项子任务已暂停`;
     }
 
     return {
       ...baseCard,
       column: 'running',
-      priorityScore: 300,
+      priorityScore: isQuotaOnly ? (primaryQuotaEntry?.qw.status === 'resuming' ? 295 : 275) : 300,
       badgeText,
       badgeTone,
       pauseState: isPauseReqOnly ? 'pause_requested' : (isResumeSlotOnly ? 'resume_waiting_slot' : 'none'),
+      quotaWait: isQuotaOnly && primaryQuotaEntry
+        ? { provider: primaryQuotaEntry.qw.provider, resetAt: primaryQuotaEntry.qw.resetAt, status: primaryQuotaEntry.qw.status }
+        : null,
+      quotaWaitingCount: quotaWaitingEntries.length,
       isAnsweredWaitingSlot: isAnsweredSlotOnly,
       isTickingRunning: Boolean(hasActiveTests || hasRunningTask),
       isAgentReview: hasReviewActive,
@@ -1122,6 +1316,8 @@ export function classifyTaskCard(task, planKeyMap = null) {
     isAnsweredWaitingSlot: false,
     isPaused: false,
     pauseState: 'none',
+    quotaWait: null,
+    quotaWaitingCount: 0,
     isCancelled: false,
     isTickingRunning: false,
     attentionCategory: null,
@@ -1197,6 +1393,26 @@ export function classifyTaskCard(task, planKeyMap = null) {
   }
 
   if (state === 'RUNNING' || state === 'WAITING_AGENT' || state === 'CANCEL_REQUESTED') {
+    const quotaWait = resolveTaskQuotaWait(task);
+    if (quotaWait) {
+      const qCopy = deriveQuotaWaitCopy(quotaWait);
+      return {
+        ...baseCard,
+        column: 'running',
+        pauseState: 'none',
+        quotaWait: { provider: quotaWait.provider, resetAt: quotaWait.resetAt, status: quotaWait.status },
+        quotaWaitingCount: quotaWait.status === 'resuming' ? 0 : 1,
+        isTickingRunning: false,
+        priorityScore: quotaWait.status === 'resuming' ? 295 : 275,
+        badgeText: qCopy.badgeText,
+        badgeTone: qCopy.badgeTone,
+        isHumanApproval: false,
+        isAgentReview: isReview,
+        isFailure: false,
+        pendingApprovalId: null,
+        actionText: qCopy.actionText,
+      };
+    }
     const pauseState = resolveTaskPauseState(task);
     if (pauseState === 'paused') {
       return {

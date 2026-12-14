@@ -4,6 +4,12 @@ import { ORCHESTRATION_REVIEW_VERDICT_INSTRUCTION } from './review-outcome.mjs';
 export const TASK_FOLLOWUP_MAX_LENGTH = 4000;
 export const MAX_TASK_FOLLOWUP_ROUNDS = 12;
 
+export const QUOTA_EVENT_TYPES = Object.freeze([
+  'task.quota_waiting',
+  'task.quota_resuming',
+  'task.quota_wait_cleared',
+]);
+
 export const CONTROL_EVENT_TYPES = Object.freeze([
   'task.control_followup_queued',
   'task.control_followup_delivered',
@@ -11,6 +17,7 @@ export const CONTROL_EVENT_TYPES = Object.freeze([
   'task.control_pause_requested',
   'task.control_paused',
   'task.control_resumed',
+  ...QUOTA_EVENT_TYPES,
 ]);
 
 /**

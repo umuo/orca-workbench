@@ -358,6 +358,7 @@
       const isPaused = liveState.pauseState === 'paused';
       const isPauseRequested = liveState.pauseState === 'pause_requested';
       const isWaitingSlot = liveState.pauseState === 'resume_waiting_slot';
+      const quotaWait = root.SuperAgentSidebar?.sanitizeQuotaWait?.(liveState.quotaWait) || null;
       const hasPending = Boolean(liveState.pendingFollowup);
       const canSend = Boolean(liveState.canSendFollowup && !busy);
       const hasText = Boolean(barRefs.input.value.trim());
@@ -366,7 +367,11 @@
       barRefs.sendBtn.disabled = !canSend || !hasText;
 
       // Short single-line placeholders (target name & timing are already visible in .atc-head)
-      if (hasPending) {
+      if (quotaWait) {
+        barRefs.input.placeholder = quotaWait.status === 'resuming'
+          ? '正在尝试续跑，暂不可提交补充…'
+          : '等待 Codex 额度重置期间暂不可提交…';
+      } else if (hasPending) {
         barRefs.input.placeholder = '已有补充待本轮结束后送达…';
       } else if (isWaitingSlot) {
         barRefs.input.placeholder = '等待并发空位继续…';
@@ -412,7 +417,13 @@
 
       // Honest mode badge
       barRefs.modeBadge.className = 'atc-mode-badge';
-      if (isWaitingSlot) {
+      if (quotaWait) {
+        const pres = root.SuperAgentSidebar?.buildQuotaWaitPresentation?.(quotaWait);
+        barRefs.modeBadge.classList.add(pres?.badgeTone === 'info' ? 'tone-info' : 'tone-warn');
+        barRefs.modeBadge.textContent = pres?.status === 'waiting_slot'
+          ? '等待并发空位继续'
+          : (pres?.status === 'resuming' ? '正在原会话尝试继续' : '等待 Codex 额度恢复');
+      } else if (isWaitingSlot) {
         barRefs.modeBadge.classList.add('tone-info');
         barRefs.modeBadge.textContent = '等待并发空位继续';
       } else if (isPaused) {
@@ -793,6 +804,7 @@
         || evt.type === 'approval.requested'
         || evt.type === 'approval.resolved'
         || String(evt.type || '').startsWith('task.control_')
+        || String(evt.type || '').startsWith('task.quota_')
       ) {
         void fetchControlStateForTarget({
           key: currentKey,

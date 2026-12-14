@@ -38,6 +38,14 @@ import {
   resolveAutopilotEnabled,
   selectPermissionOptionId,
 } from './permission-policy.mjs';
+import {
+  buildCodexQuotaManualError,
+  buildQuotaWaitState,
+  formatQuotaWaitingReason,
+  isVerifiableCodexAcpProfile,
+  resolveWorkerQuotaWaitBufferMs,
+  waitForCodexReset,
+} from './quota-worker.mjs';
 
 /**
  * Resolve the starting Git commit for a `workspace-write` task from its upstream `dependsOn`
@@ -154,6 +162,7 @@ const pendingPermissionApprovals = new Map();
 const pendingTaskQuestions = new Map();
 const queuedAnsweredResumes = new Map();
 const queuedControlResumes = new Map();
+const queuedQuotaResumes = new Map();
 const slotDrainSubscribedStores = new WeakSet();
 export const sessionPermissionGrants = new SessionPermissionGrants();
 
@@ -168,7 +177,8 @@ const SETTLED_CONTROL_RUN_STATUSES = new Set([
 export function getActiveWorkerCount() {
   let count = 0;
   for (const w of workers.values()) {
-    if (!w.waitingUserQuestion && !w.pausedAtBoundary) count += 1;
+    const quotaParked = Boolean(w.quotaWait && w.quotaWait.status !== 'resuming');
+    if (!w.waitingUserQuestion && !w.pausedAtBoundary && !quotaParked) count += 1;
   }
   return count;
 }
@@ -186,6 +196,9 @@ export function shutdownAllWorkers() {
     count += 1;
     worker.stopping = true;
     worker.forceKilled = true;
+    try { worker.quotaWait?.abortController?.abort(); } catch {}
+    worker.quotaWait = null;
+    worker.queuedForQuotaSlot = false;
     clearTimeout(worker.grace);
     try { worker.child.send({ type: 'cancel' }); } catch {}
     try { process.kill(-worker.child.pid, 'SIGKILL'); } catch {
@@ -197,6 +210,7 @@ export function shutdownAllWorkers() {
   pendingTaskQuestions.clear();
   queuedAnsweredResumes.clear();
   queuedControlResumes.clear();
+  queuedQuotaResumes.clear();
   if (count > 0) {
     logger.info('executor', `Shutdown terminated ${count} active worker(s)`);
   }
@@ -278,7 +292,98 @@ function failPendingFollowup(store, worker, reason, { unconfirmed = false } = {}
   return true;
 }
 
-function deliverTurnBoundaryDecision(store, worker, { requestId, action, directive = null }) {
+function hasPendingApprovalsForTask(store, taskId) {
+  for (const bridge of pendingPermissionApprovals.values()) {
+    if (bridge.taskId === taskId) return true;
+  }
+  try {
+    const row = store?.db?.prepare("SELECT 1 FROM sa_approvals WHERE task=? AND status='PENDING' LIMIT 1").get(taskId);
+    return Boolean(row);
+  } catch {
+    return false;
+  }
+}
+
+function clearWorkerQuotaWaitState(store, worker, {
+  outcome = 'cleared',
+  reason = null,
+  clearWaitingReason = false,
+  emitEvent = true,
+} = {}) {
+  if (!worker) return false;
+  const active = worker.quotaWait;
+  queuedQuotaResumes.delete(worker.taskId);
+  worker.quotaWait = null;
+  worker.queuedForQuotaSlot = false;
+  if (active?.abortController && !active.abortController.signal.aborted) {
+    try { active.abortController.abort(); } catch {}
+  }
+  try {
+    store?.clearTaskQuotaWait?.(worker.taskId, worker.attempt, { clearWaitingReason });
+  } catch {}
+  if (active && emitEvent) {
+    try {
+      store?.event?.(
+        worker.taskId,
+        worker.attempt,
+        'task.quota_wait_cleared',
+        {
+          provider: 'codex',
+          resetAt: active.resetAt ?? null,
+          outcome,
+          reason: reason ? redactText(String(reason)) : null,
+          sessionRef: worker.sessionRef ?? null,
+        },
+        { runId: worker.runId },
+      );
+    } catch {}
+  }
+  return Boolean(active);
+}
+
+function deliverQuotaWaitDecision(store, worker, {
+  requestId,
+  action,
+  reason = '',
+  directive = null,
+  manualResume = false,
+}) {
+  try {
+    worker.child.send({
+      type: 'quota_wait_decision',
+      requestId,
+      action,
+      reason,
+      manualResume,
+      ...(directive ? { directiveId: directive.directiveId, instruction: directive.text } : {}),
+    });
+    return true;
+  } catch {
+    if (directive) {
+      failPendingFollowup(store, worker, '原执行进程连接已断开，补充要求未送达（不会自动重发）。');
+    }
+    const lostMsg = buildCodexQuotaManualError('connection_lost').message;
+    clearWorkerQuotaWaitState(store, worker, {
+      outcome: 'interrupted',
+      reason: lostMsg,
+      clearWaitingReason: true,
+    });
+    try {
+      store.complete(worker.taskId, worker.attempt, 'INTERRUPTED', lostMsg);
+    } catch {}
+    return false;
+  }
+}
+
+function deliverTurnBoundaryDecision(store, worker, { requestId, action, directive = null, isQuotaParked = false }) {
+  if (isQuotaParked) {
+    return deliverQuotaWaitDecision(store, worker, {
+      requestId,
+      action: action === 'cancel' ? 'cancel' : 'continue',
+      directive,
+      manualResume: true,
+    });
+  }
   try {
     worker.child.send({
       type: 'turn_boundary_decision',
@@ -301,6 +406,163 @@ function deliverTurnBoundaryDecision(store, worker, { requestId, action, directi
     } catch {}
     return false;
   }
+}
+
+function convertQuotaWaitToManualPause(store, worker, { pauseRequestId = null } = {}) {
+  const qWait = worker?.quotaWait;
+  if (!qWait) return null;
+  const reqId = pauseRequestId || worker.pauseRequestId || randomUUID();
+  worker.pauseRequested = false;
+  worker.pauseRequestId = null;
+  clearWorkerQuotaWaitState(store, worker, {
+    outcome: 'manual_pause',
+    reason: '已手动暂停，已取消 Codex 额度恢复自动续跑。',
+    clearWaitingReason: false,
+    emitEvent: true,
+  });
+  worker.pausedAtBoundary = {
+    requestId: qWait.requestId,
+    turnNo: qWait.turnNo || worker.turnNo || 1,
+    session: worker.sessionRef ?? null,
+    isQuotaParked: true,
+  };
+  try {
+    store.db
+      .prepare('UPDATE sa_tasks SET waiting_reason=?, updated_at=? WHERE id=?')
+      .run('已手动暂停（已取消 Codex 额度恢复自动续跑），等待手动继续', Date.now(), worker.taskId);
+  } catch {}
+  try {
+    store.event(
+      worker.taskId,
+      worker.attempt,
+      'task.control_paused',
+      {
+        requestId: reqId,
+        turnNo: worker.pausedAtBoundary.turnNo,
+        status: 'paused',
+        fromQuotaWait: true,
+        sessionRef: worker.sessionRef ?? null,
+      },
+      { runId: worker.runId },
+    );
+  } catch {}
+  return reqId;
+}
+
+function drainQueuedQuotaResumes(store) {
+  if (!store || queuedQuotaResumes.size === 0) return 0;
+  let resumedCount = 0;
+  for (const [taskId, entry] of [...queuedQuotaResumes.entries()]) {
+    if (entry.store !== store) continue;
+    const worker = workers.get(taskId);
+    const workerAlive = Boolean(
+      worker &&
+      !worker.stopping &&
+      worker.attempt === entry.attemptId &&
+      worker.quotaWait &&
+      worker.quotaWait.requestId === entry.requestId &&
+      worker.quotaWait.status === 'waiting_slot' &&
+      worker.child?.connected,
+    );
+    if (!workerAlive) {
+      queuedQuotaResumes.delete(taskId);
+      if (worker) worker.queuedForQuotaSlot = false;
+      continue;
+    }
+
+    if (worker.pauseRequested) {
+      queuedQuotaResumes.delete(taskId);
+      convertQuotaWaitToManualPause(store, worker);
+      continue;
+    }
+    if (worker.pausedAtBoundary || hasPendingApprovalsForTask(store, taskId)) {
+      continue;
+    }
+
+    let liveRun = null;
+    let liveTask = null;
+    try {
+      liveRun = store.db.prepare('SELECT status FROM sa_runs WHERE id=?').get(entry.runId);
+      liveTask = store.get(taskId);
+    } catch {
+      queuedQuotaResumes.delete(taskId);
+      continue;
+    }
+    if (
+      !liveRun ||
+      SETTLED_CONTROL_RUN_STATUSES.has(liveRun.status) ||
+      !liveTask ||
+      liveTask.state !== 'RUNNING' ||
+      liveTask.attemptState !== 'PAUSED'
+    ) {
+      queuedQuotaResumes.delete(taskId);
+      clearWorkerQuotaWaitState(store, worker, {
+        outcome: 'aborted',
+        reason: '任务或运行状态已变更，已取消 Codex 额度自动续跑。',
+        clearWaitingReason: false,
+      });
+      continue;
+    }
+
+    let claim;
+    try {
+      claim = store.claimSlotForPausedTask({
+        taskId,
+        attemptId: entry.attemptId,
+        maxConcurrency: entry.maxConcurrency,
+        forFinishOnly: false,
+      });
+    } catch {
+      queuedQuotaResumes.delete(taskId);
+      continue;
+    }
+
+    if (claim?.stale) {
+      queuedQuotaResumes.delete(taskId);
+      clearWorkerQuotaWaitState(store, worker, {
+        outcome: 'stale',
+        reason: '任务暂停状态已过期，已停止 Codex 额度自动续跑。',
+        clearWaitingReason: false,
+      });
+      continue;
+    }
+    if (!claim?.claimed) {
+      // Concurrency cap is still full; preserve FIFO order and wait for next slot release.
+      break;
+    }
+
+    queuedQuotaResumes.delete(taskId);
+    worker.queuedForQuotaSlot = false;
+    worker.quotaWait.status = 'resuming';
+    const resumingState = buildQuotaWaitState(entry.resetAtMs, 'resuming');
+    const resumingReason = formatQuotaWaitingReason(entry.resetAtMs, 'resuming');
+    try {
+      store.setTaskQuotaWait(taskId, entry.attemptId, resumingState, { waitingReason: resumingReason });
+      store.event(
+        taskId,
+        entry.attemptId,
+        'task.quota_resuming',
+        {
+          provider: 'codex',
+          resetAt: resumingState.resetAt,
+          status: 'resuming',
+          requestId: entry.requestId,
+          turnNo: entry.turnNo,
+          resumedFromSlotQueue: true,
+          sessionRef: worker.sessionRef ?? null,
+        },
+        { runId: entry.runId },
+      );
+    } catch {}
+    worker.resumeTimer?.();
+    if (deliverQuotaWaitDecision(store, worker, {
+      requestId: entry.requestId,
+      action: 'continue',
+    })) {
+      resumedCount += 1;
+    }
+  }
+  return resumedCount;
 }
 
 function drainQueuedControlResumes(store) {
@@ -386,10 +648,12 @@ function drainQueuedControlResumes(store) {
       );
     } catch {}
 
+    const isQuotaParked = Boolean(boundary.isQuotaParked);
     if (deliverTurnBoundaryDecision(store, worker, {
       requestId: boundary.requestId,
-      action: directive ? 'followup' : 'finish',
+      action: directive ? 'followup' : (isQuotaParked ? 'continue' : 'finish'),
       directive,
+      isQuotaParked,
     })) {
       resumedCount += 1;
     }
@@ -460,6 +724,7 @@ export function drainQueuedAnsweredResumes(store) {
     }
   }
   resumedCount += drainQueuedControlResumes(store);
+  resumedCount += drainQueuedQuotaResumes(store);
   return resumedCount;
 }
 
@@ -469,10 +734,11 @@ function ensureSlotDrainListener(store) {
   store.subscribe(evt => {
     const isSlotReleaseEvent = Boolean(
       (evt?.type === 'task.updated' && ['SUCCEEDED', 'FAILED', 'INTERRUPTED', 'CANCELLED', 'WAITING_USER_INPUT'].includes(evt.payload?.state))
-      || evt?.type === 'task.control_paused',
+      || evt?.type === 'task.control_paused'
+      || (evt?.type === 'task.quota_waiting' && evt.payload?.status === 'waiting'),
     );
     if (!isSlotReleaseEvent) return;
-    if (queuedAnsweredResumes.size === 0 && queuedControlResumes.size === 0) return;
+    if (queuedAnsweredResumes.size === 0 && queuedControlResumes.size === 0 && queuedQuotaResumes.size === 0) return;
     queueMicrotask(() => {
       try { drainQueuedAnsweredResumes(store); } catch {}
     });
@@ -692,6 +958,7 @@ function formatWorkerControlStateDto({
       canCancelPauseRequest: false,
       canResume: false,
       pendingFollowup: null,
+      quotaWait: task?.quotaWait ?? null,
       lastReceipt: worker?.lastReceipt ? { ...worker.lastReceipt } : null,
     };
   }
@@ -710,6 +977,9 @@ function formatWorkerControlStateDto({
         turnNo: worker.queuedFollowup.turnNo,
       }
     : null;
+  const activeQuotaWait = worker.quotaWait
+    ? buildQuotaWaitState(worker.quotaWait.resetAtMs, worker.quotaWait.status)
+    : (task.quotaWait ?? null);
 
   return {
     supported: true,
@@ -727,11 +997,12 @@ function formatWorkerControlStateDto({
     followupRounds: worker.followupRounds || 0,
     maxFollowupRounds: MAX_TASK_FOLLOWUP_ROUNDS,
     pauseState,
-    canSendFollowup: !pendingFollowup && !worker.queuedForControlSlot && (worker.followupRounds || 0) < MAX_TASK_FOLLOWUP_ROUNDS,
+    canSendFollowup: !pendingFollowup && !worker.queuedForControlSlot && !activeQuotaWait && (worker.followupRounds || 0) < MAX_TASK_FOLLOWUP_ROUNDS,
     canPause: pauseState === 'none',
     canCancelPauseRequest: pauseState === 'pause_requested',
     canResume: pauseState === 'paused',
     pendingFollowup,
+    quotaWait: activeQuotaWait,
     lastReceipt: worker.lastReceipt ? { ...worker.lastReceipt } : null,
   };
 }
@@ -1036,9 +1307,10 @@ function resumeParkedWorker(store, {
   const directive = worker.queuedFollowup && worker.queuedFollowup.status === 'queued'
     ? worker.queuedFollowup
     : null;
+  const isQuotaParked = Boolean(boundary.isQuotaParked);
   const effMaxConcurrency = maxConcurrency ?? store.policy?.maxConcurrency;
 
-  if (!directive) {
+  if (!directive && !isQuotaParked) {
     // Resume WITHOUT new input -> finish cleanly at current turn boundary with ZERO extra paid prompt.
     const claim = store.claimSlotForPausedTask({
       taskId,
@@ -1087,7 +1359,8 @@ function resumeParkedWorker(store, {
     };
   }
 
-  // Resume WITH follow-up -> strictly enforce global concurrency slot limit.
+  // Resume WITH follow-up (or from a quota-parked pause) -> strictly enforce global concurrency slot limit.
+  const resumeMode = directive ? 'followup' : 'continue';
   const claim = store.claimSlotForPausedTask({
     taskId,
     attemptId,
@@ -1101,15 +1374,17 @@ function resumeParkedWorker(store, {
   }
   if (!claim?.claimed) {
     worker.queuedForControlSlot = true;
-    directive.status = 'queued_for_slot';
-    worker.lastReceipt = {
-      directiveId: directive.directiveId,
-      status: 'queued_for_slot',
-      textPreview: directive.preview,
-      turnNo: boundary.turnNo,
-      reason: null,
-      updatedAt: new Date().toISOString(),
-    };
+    if (directive) {
+      directive.status = 'queued_for_slot';
+      worker.lastReceipt = {
+        directiveId: directive.directiveId,
+        status: 'queued_for_slot',
+        textPreview: directive.preview,
+        turnNo: boundary.turnNo,
+        reason: null,
+        updatedAt: new Date().toISOString(),
+      };
+    }
     ensureSlotDrainListener(store);
     queuedControlResumes.set(taskId, {
       store,
@@ -1126,8 +1401,8 @@ function resumeParkedWorker(store, {
       {
         requestId: randomUUID(),
         turnNo: boundary.turnNo,
-        mode: 'followup',
-        directiveId: directive.directiveId,
+        mode: resumeMode,
+        directiveId: directive?.directiveId ?? null,
         queuedForSlot: true,
         sessionRef: worker.sessionRef ?? null,
       },
@@ -1137,10 +1412,10 @@ function resumeParkedWorker(store, {
     const stillQueued = queuedControlResumes.has(taskId);
     return {
       ok: true,
-      mode: 'followup',
-      directiveId: directive.directiveId,
+      mode: resumeMode,
+      directiveId: directive?.directiveId ?? null,
       queuedForSlot: stillQueued,
-      status: stillQueued ? 'queued_for_slot' : (directive.status || 'delivering'),
+      status: stillQueued ? 'queued_for_slot' : (directive?.status || 'delivering'),
       controlState: getTaskControlState(store, { conversationId, runId, taskId }),
     };
   }
@@ -1148,15 +1423,17 @@ function resumeParkedWorker(store, {
   worker.pausedAtBoundary = null;
   worker.queuedForControlSlot = false;
   worker.resumeTimer?.();
-  directive.status = 'delivering';
-  worker.lastReceipt = {
-    directiveId: directive.directiveId,
-    status: 'delivering',
-    textPreview: directive.preview,
-    turnNo: boundary.turnNo,
-    reason: null,
-    updatedAt: new Date().toISOString(),
-  };
+  if (directive) {
+    directive.status = 'delivering';
+    worker.lastReceipt = {
+      directiveId: directive.directiveId,
+      status: 'delivering',
+      textPreview: directive.preview,
+      turnNo: boundary.turnNo,
+      reason: null,
+      updatedAt: new Date().toISOString(),
+    };
+  }
   store.event(
     taskId,
     attemptId,
@@ -1164,8 +1441,8 @@ function resumeParkedWorker(store, {
     {
       requestId: randomUUID(),
       turnNo: boundary.turnNo,
-      mode: 'followup',
-      directiveId: directive.directiveId,
+      mode: resumeMode,
+      directiveId: directive?.directiveId ?? null,
       queuedForSlot: false,
       sessionRef: worker.sessionRef ?? null,
     },
@@ -1173,8 +1450,9 @@ function resumeParkedWorker(store, {
   );
   if (!deliverTurnBoundaryDecision(store, worker, {
     requestId: boundary.requestId,
-    action: 'followup',
+    action: directive ? 'followup' : 'continue',
     directive,
+    isQuotaParked,
   })) {
     const err = new Error('原执行进程连接已断开，补充要求未送达，任务已标记为中断待核查。');
     err.code = 'TASK_CONTROL_DELIVERY_FAILED';
@@ -1182,8 +1460,8 @@ function resumeParkedWorker(store, {
   }
   return {
     ok: true,
-    mode: 'followup',
-    directiveId: directive.directiveId,
+    mode: resumeMode,
+    directiveId: directive?.directiveId ?? null,
     queuedForSlot: false,
     status: 'delivering',
     controlState: getTaskControlState(store, { conversationId, runId, taskId }),
@@ -1224,6 +1502,11 @@ export function queueTaskFollowup(store, {
   if (worker.queuedForControlSlot) {
     const err = new Error('该任务已请求继续并正在等待并发空位，请稍候。');
     err.code = 'TASK_CONTROL_RESUME_PENDING';
+    throw err;
+  }
+  if (worker.quotaWait) {
+    const err = new Error('当前任务正在等待 Codex 额度恢复，请先暂停或等待自动续跑后再补充要求。');
+    err.code = 'TASK_CONTROL_QUOTA_WAITING';
     throw err;
   }
   if (worker.queuedFollowup) {
@@ -1348,6 +1631,23 @@ export function requestTaskPause(store, {
   }
 
   const requestId = randomUUID();
+  if (worker.quotaWait && ['waiting', 'waiting_slot'].includes(worker.quotaWait.status)) {
+    convertQuotaWaitToManualPause(store, worker, { pauseRequestId: requestId });
+    const out = {
+      ok: true,
+      deduplicated: false,
+      requestId,
+      pauseState: 'paused',
+      controlState: getTaskControlState(store, {
+        conversationId: target.conversationId,
+        runId: target.runId,
+        taskId: target.taskId,
+      }),
+    };
+    recordWorkerIdempotentResult(worker, clientRequestId, out);
+    return out;
+  }
+
   worker.pauseRequested = true;
   worker.pauseRequestId = requestId;
   store.event(
@@ -1600,6 +1900,11 @@ export function cancel(store, id, options = {}) {
   if (worker.stopping) return { accepted: true, state: 'CANCEL_REQUESTED' };
   clearPendingPermissionsForTask(store, id);
   queuedControlResumes.delete(id);
+  clearWorkerQuotaWaitState(store, worker, {
+    outcome: 'cancelled',
+    reason: '任务已取消，已停止 Codex 额度等待。',
+    clearWaitingReason: true,
+  });
   worker.pauseRequested = false;
   worker.pauseRequestId = null;
   worker.pausedAtBoundary = null;
@@ -1819,6 +2124,34 @@ export async function dispatch(store, id, options = {}) {
       stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
     });
 
+    const hasApiKeyEnv = Boolean(
+      (typeof profile.environment?.OPENAI_API_KEY === 'string' && profile.environment.OPENAI_API_KEY.trim())
+      || (typeof profile.environment?.CODEX_API_KEY === 'string' && profile.environment.CODEX_API_KEY.trim())
+      || (typeof launchProfile.environment?.OPENAI_API_KEY === 'string' && launchProfile.environment.OPENAI_API_KEY.trim())
+      || (typeof launchProfile.environment?.CODEX_API_KEY === 'string' && launchProfile.environment.CODEX_API_KEY.trim()),
+    );
+    const workerProfile = {
+      id: profile.id,
+      name: profile.name,
+      driverKind: launchProfile.driverKind ?? profile.driverKind ?? null,
+      authType: launchProfile.authType ?? profile.authType ?? null,
+      authMode: hasApiKeyEnv ? 'api_key' : (launchProfile.authMode ?? profile.authMode ?? null),
+      accountType: launchProfile.accountType ?? profile.accountType ?? null,
+      authMethod: launchProfile.authMethod ?? profile.authMethod ?? null,
+      billingMode: launchProfile.billingMode ?? profile.billingMode ?? null,
+      command: profile.command,
+      args: profile.args,
+      selectedModel: launchProfile.selectedModel || null,
+      selectedConfig: launchProfile.selectedConfig || {},
+    };
+    const allowQuotaWait = Boolean(
+      isOrchestrationTask
+      && isVerifiableCodexAcpProfile(profile)
+      && isVerifiableCodexAcpProfile(launchProfile)
+      && isVerifiableCodexAcpProfile(workerProfile),
+    );
+    const effMaxConcurrency = options.maxConcurrency ?? store.policy?.maxConcurrency;
+
     const startedAtMs = Date.now();
     const worker = {
       child,
@@ -1827,6 +2160,8 @@ export async function dispatch(store, id, options = {}) {
       runId: task.runId,
       conversationId: runRow?.conversation ?? null,
       allowTaskControl: isOrchestrationTask,
+      allowQuotaWait,
+      maxConcurrency: effMaxConcurrency,
       sessionRef: null,
       turnNo: 1,
       followupRounds: 0,
@@ -1835,6 +2170,8 @@ export async function dispatch(store, id, options = {}) {
       pausedAtBoundary: null,
       queuedForControlSlot: false,
       queuedFollowup: null,
+      quotaWait: null,
+      queuedForQuotaSlot: false,
       lastReceipt: null,
       handledClientRequestIds: new Map(),
       stopping: false,
@@ -1920,7 +2257,7 @@ export async function dispatch(store, id, options = {}) {
 
     child.on('message', message => {
       if (!message || typeof message !== 'object') return;
-      if (['session', 'activity', 'tool', 'heartbeat', 'permission_auto_approved', 'permission_denied', 'followup_ack'].includes(message.type)) {
+      if (['session', 'activity', 'tool', 'heartbeat', 'permission_auto_approved', 'permission_denied', 'followup_ack', 'quota_resumed_ack'].includes(message.type)) {
         resetIdleTimer();
       }
       try {
@@ -2181,12 +2518,297 @@ export async function dispatch(store, id, options = {}) {
           }
         } else if (message.type === 'followup_rejected') {
           failPendingFollowup(store, worker, message.reason || '补充要求未送达。', { unconfirmed: false });
+        } else if (message.type === 'quota_resumed_ack') {
+          const evidence = typeof message.evidence === 'string' && message.evidence.trim()
+            ? message.evidence.trim()
+            : 'first_chunk';
+          const nextTurnNo = Number(message.turnNo) || ((worker.turnNo || 1) + 1);
+          worker.turnNo = nextTurnNo;
+          if (worker.quotaWait) {
+            clearWorkerQuotaWaitState(store, worker, {
+              outcome: 'resumed',
+              reason: `已沿原会话恢复继续（${evidence}）`,
+              clearWaitingReason: true,
+              emitEvent: true,
+            });
+          }
+        } else if (message.type === 'quota_wait_request') {
+          const reqId = typeof message.requestId === 'string' ? message.requestId.trim() : '';
+          const resetAtMs = Number(message.resetAtMs);
+          const qTurnNo = Number(message.turnNo) || worker.turnNo || 1;
+          worker.turnNo = qTurnNo;
+          const liveRun = store.db.prepare('SELECT workflow_mode, status FROM sa_runs WHERE id=?').get(task.runId);
+          let liveTask = null;
+          try { liveTask = store.get(id); } catch {}
+          const validQuotaWait = Boolean(
+            allowQuotaWait &&
+            workers.get(id) === worker &&
+            !worker.stopping &&
+            !timedOut &&
+            !worker.waitingUserQuestion &&
+            !worker.pausedAtBoundary &&
+            !worker.quotaWait &&
+            reqId &&
+            Number.isFinite(resetAtMs) &&
+            liveRun?.workflow_mode === WORKFLOW_MODE_ORCHESTRATION &&
+            !SETTLED_CONTROL_RUN_STATUSES.has(liveRun.status) &&
+            liveTask?.state === 'RUNNING' &&
+            !hasPendingApprovalsForTask(store, id),
+          );
+          if (!validQuotaWait) {
+            deliverQuotaWaitDecision(store, worker, {
+              requestId: reqId || message.requestId,
+              action: 'abort',
+              reason: '当前任务状态不满足 Codex 额度自动等待条件，已停止自动续跑，请手动核查后再决定是否继续。',
+            });
+            return;
+          }
+
+          worker.pauseTimer?.();
+
+          // Respect manual pause requested before quota exhaustion arrived: never auto-resume!
+          if (worker.pauseRequested) {
+            const pReqId = worker.pauseRequestId || randomUUID();
+            worker.pauseRequested = false;
+            worker.pauseRequestId = null;
+            const pausedRes = store.pauseAttempt({
+              taskId: id,
+              attemptId: attempt,
+              waitingReason: '已手动暂停（已取消 Codex 额度恢复自动续跑），等待手动继续',
+            });
+            if (pausedRes?.paused) {
+              worker.pausedAtBoundary = {
+                requestId: reqId,
+                turnNo: qTurnNo,
+                session: message.session ?? worker.sessionRef ?? null,
+                isQuotaParked: true,
+              };
+              store.event(
+                id,
+                attempt,
+                'task.control_paused',
+                {
+                  requestId: pReqId,
+                  turnNo: qTurnNo,
+                  status: 'paused',
+                  fromQuotaWait: true,
+                  sessionRef: message.session ?? worker.sessionRef ?? null,
+                },
+                { runId: task.runId },
+              );
+              queueMicrotask(() => {
+                try { drainQueuedAnsweredResumes(store); } catch {}
+              });
+            } else {
+              worker.resumeTimer?.();
+              deliverQuotaWaitDecision(store, worker, {
+                requestId: reqId,
+                action: 'abort',
+                reason: '任务状态已变更，无法暂停等待。',
+              });
+            }
+            return;
+          }
+
+          const waitState = buildQuotaWaitState(resetAtMs, 'waiting');
+          const waitingReason = formatQuotaWaitingReason(resetAtMs, 'waiting');
+          const pausedRes = store.pauseAttempt({
+            taskId: id,
+            attemptId: attempt,
+            waitingReason,
+          });
+          if (!pausedRes?.paused || !waitState) {
+            worker.resumeTimer?.();
+            deliverQuotaWaitDecision(store, worker, {
+              requestId: reqId,
+              action: 'abort',
+              reason: '无法释放并发空位以进入 Codex 额度等待，已停止自动续跑。',
+            });
+            return;
+          }
+
+          const abortController = new AbortController();
+          worker.quotaWait = {
+            requestId: reqId,
+            resetAtMs,
+            resetAt: waitState.resetAt,
+            status: 'waiting',
+            turnNo: qTurnNo,
+            abortController,
+          };
+          worker.queuedForQuotaSlot = false;
+          store.setTaskQuotaWait(id, attempt, waitState, { waitingReason });
+          store.event(
+            id,
+            attempt,
+            'task.quota_waiting',
+            {
+              provider: 'codex',
+              resetAt: waitState.resetAt,
+              status: 'waiting',
+              requestId: reqId,
+              turnNo: qTurnNo,
+              sessionRef: message.session ?? worker.sessionRef ?? null,
+            },
+            { runId: task.runId },
+          );
+          // Releasing the global concurrency slot lets other drivers/queued tasks proceed immediately.
+          queueMicrotask(() => {
+            try { drainQueuedAnsweredResumes(store); } catch {}
+          });
+
+          const bufferMs = resolveWorkerQuotaWaitBufferMs(options.quotaWaitBufferMs);
+          void waitForCodexReset(resetAtMs, {
+            signal: abortController.signal,
+            bufferMs,
+            ...(typeof options.quotaWaitNowFn === 'function' ? { nowFn: options.quotaWaitNowFn } : {}),
+            ...(Number.isFinite(options.quotaWaitMaxChunkMs) ? { maxChunkMs: options.quotaWaitMaxChunkMs } : {}),
+          }).then(() => {
+            if (
+              abortController.signal.aborted ||
+              workers.get(id) !== worker ||
+              worker.stopping ||
+              timedOut ||
+              !worker.child?.connected ||
+              worker.quotaWait?.requestId !== reqId
+            ) {
+              return;
+            }
+            if (worker.pauseRequested) {
+              convertQuotaWaitToManualPause(store, worker);
+              return;
+            }
+            if (worker.pausedAtBoundary || hasPendingApprovalsForTask(store, id)) {
+              return;
+            }
+            let currentRun = null;
+            let currentTask = null;
+            try {
+              currentRun = store.db.prepare('SELECT status FROM sa_runs WHERE id=?').get(task.runId);
+              currentTask = store.get(id);
+            } catch {
+              return;
+            }
+            if (
+              !currentRun ||
+              SETTLED_CONTROL_RUN_STATUSES.has(currentRun.status) ||
+              !currentTask ||
+              currentTask.state !== 'RUNNING' ||
+              currentTask.attemptState !== 'PAUSED'
+            ) {
+              clearWorkerQuotaWaitState(store, worker, {
+                outcome: 'aborted',
+                reason: '等待结束后任务状态已变化，已停止 Codex 额度自动续跑。',
+                clearWaitingReason: false,
+              });
+              return;
+            }
+
+            const claim = store.claimSlotForPausedTask({
+              taskId: id,
+              attemptId: attempt,
+              maxConcurrency: worker.maxConcurrency,
+              forFinishOnly: false,
+            });
+            if (claim?.stale) {
+              clearWorkerQuotaWaitState(store, worker, {
+                outcome: 'stale',
+                reason: '任务暂停状态已过期，已停止 Codex 额度自动续跑。',
+                clearWaitingReason: false,
+              });
+              return;
+            }
+            if (!claim?.claimed) {
+              worker.quotaWait.status = 'waiting_slot';
+              worker.queuedForQuotaSlot = true;
+              const slotState = buildQuotaWaitState(resetAtMs, 'waiting_slot');
+              const slotReason = formatQuotaWaitingReason(resetAtMs, 'waiting_slot');
+              store.setTaskQuotaWait(id, attempt, slotState, { waitingReason: slotReason });
+              store.event(
+                id,
+                attempt,
+                'task.quota_waiting',
+                {
+                  provider: 'codex',
+                  resetAt: slotState.resetAt,
+                  status: 'waiting_slot',
+                  requestId: reqId,
+                  turnNo: qTurnNo,
+                  queuedForSlot: true,
+                  sessionRef: worker.sessionRef ?? null,
+                },
+                { runId: task.runId },
+              );
+              ensureSlotDrainListener(store);
+              queuedQuotaResumes.set(id, {
+                store,
+                taskId: id,
+                runId: task.runId,
+                attemptId: attempt,
+                requestId: reqId,
+                resetAtMs,
+                turnNo: qTurnNo,
+                maxConcurrency: worker.maxConcurrency,
+              });
+              // Re-check immediately in case a slot was released concurrently.
+              try { drainQueuedAnsweredResumes(store); } catch {}
+              return;
+            }
+
+            worker.quotaWait.status = 'resuming';
+            worker.queuedForQuotaSlot = false;
+            const resumingState = buildQuotaWaitState(resetAtMs, 'resuming');
+            const resumingReason = formatQuotaWaitingReason(resetAtMs, 'resuming');
+            store.setTaskQuotaWait(id, attempt, resumingState, { waitingReason: resumingReason });
+            store.event(
+              id,
+              attempt,
+              'task.quota_resuming',
+              {
+                provider: 'codex',
+                resetAt: resumingState.resetAt,
+                status: 'resuming',
+                requestId: reqId,
+                turnNo: qTurnNo,
+                resumedFromSlotQueue: false,
+                sessionRef: worker.sessionRef ?? null,
+              },
+              { runId: task.runId },
+            );
+            worker.resumeTimer?.();
+            deliverQuotaWaitDecision(store, worker, {
+              requestId: reqId,
+              action: 'continue',
+            });
+          }).catch(waitErr => {
+            if (
+              abortController.signal.aborted ||
+              workers.get(id) !== worker ||
+              worker.stopping ||
+              timedOut ||
+              worker.quotaWait?.requestId !== reqId
+            ) {
+              return;
+            }
+            const errMsg = redactText(waitErr?.message || '等待 Codex 额度恢复失败，请手动核查后继续。');
+            clearWorkerQuotaWaitState(store, worker, {
+              outcome: 'failed',
+              reason: errMsg,
+              clearWaitingReason: true,
+            });
+            worker.resumeTimer?.();
+            deliverQuotaWaitDecision(store, worker, {
+              requestId: reqId,
+              action: 'abort',
+              reason: errMsg,
+            });
+          });
         } else {
           reply = message;
         }
       } catch {
         // Task/conversation may have been deleted concurrently while worker was winding down
-        if (!['session', 'activity', 'tool', 'permission_request', 'permission_auto_approved', 'permission_denied', 'user_question', 'turn_boundary', 'followup_ack', 'followup_rejected'].includes(message.type)) {
+        if (!['session', 'activity', 'tool', 'permission_request', 'permission_auto_approved', 'permission_denied', 'user_question', 'turn_boundary', 'followup_ack', 'followup_rejected', 'quota_wait_request', 'quota_resumed_ack'].includes(message.type)) {
           reply = message;
         }
       }
@@ -2202,10 +2824,18 @@ export async function dispatch(store, id, options = {}) {
         const wasQueuedForSlot = Boolean(worker.queuedForSlot);
         const wasPausedAtBoundary = Boolean(worker.pausedAtBoundary);
         const wasQueuedForControlSlot = Boolean(worker.queuedForControlSlot);
+        const wasQuotaWaiting = Boolean(worker.quotaWait && worker.quotaWait.status !== 'resuming');
+        const wasQuotaResuming = Boolean(worker.quotaWait && worker.quotaWait.status === 'resuming');
         const wasUnconfirmedDelivering = Boolean(worker.queuedFollowup && worker.queuedFollowup.status === 'delivering');
         const lostQuestionId = worker.activeQuestionId || null;
         workers.delete(id);
         queuedControlResumes.delete(id);
+        queuedQuotaResumes.delete(id);
+        if (worker.quotaWait?.abortController && !worker.quotaWait.abortController.signal.aborted) {
+          try { worker.quotaWait.abortController.abort(); } catch {}
+        }
+        worker.quotaWait = null;
+        worker.queuedForQuotaSlot = false;
         clearPendingPermissionsForTask(store, id);
         if (worker.queuedFollowup) {
           const failReason = worker.stopping
@@ -2260,7 +2890,27 @@ export async function dispatch(store, id, options = {}) {
             store.db.prepare('UPDATE sa_attempts SET session=? WHERE id=?').run(reply.session, attempt);
           }
 
-          const ok = !timedOut && !worker.stopping && !wasWaitingUserQuestion && !wasPausedAtBoundary && !wasUnconfirmedDelivering && code === 0 && reply?.type === 'result' && typeof reply.text === 'string';
+          if (wasQuotaWaiting || wasQuotaResuming) {
+            try {
+              store.clearTaskQuotaWait(id, attempt, { clearWaitingReason: false });
+              store.event(
+                id,
+                attempt,
+                'task.quota_wait_cleared',
+                {
+                  provider: 'codex',
+                  outcome: worker.stopping ? 'cancelled' : 'interrupted',
+                  reason: worker.stopping
+                    ? '任务已取消，已终止 Codex 额度等待。'
+                    : (reply?.error || buildCodexQuotaManualError('connection_lost').message),
+                  sessionRef: reply?.session ?? worker.sessionRef ?? null,
+                },
+                { runId: task.runId },
+              );
+            } catch {}
+          }
+
+          const ok = !timedOut && !worker.stopping && !wasWaitingUserQuestion && !wasPausedAtBoundary && !wasQuotaWaiting && !wasUnconfirmedDelivering && code === 0 && reply?.type === 'result' && typeof reply.text === 'string';
           let finalState;
           let finalResult;
           if (worker.stopping) {
@@ -2274,6 +2924,9 @@ export async function dispatch(store, id, options = {}) {
             finalResult = reply?.error
               ? `补充要求交接后执行进程在收到 ACP 确认前退出：${reply.error}（送达未确认，未自动重发）。`
               : '补充要求交接后执行进程在收到 ACP 确认前断开（送达未确认，未自动重发）。';
+          } else if (wasQuotaWaiting || (wasQuotaResuming && reply?.type === 'process_lost')) {
+            finalState = 'INTERRUPTED';
+            finalResult = reply?.error || buildCodexQuotaManualError('connection_lost').message;
           } else if (wasQueuedForControlSlot || wasPausedAtBoundary) {
             finalState = 'INTERRUPTED';
             finalResult = reply?.error
@@ -2284,11 +2937,14 @@ export async function dispatch(store, id, options = {}) {
             finalResult = reply?.error
               ? `已收到答复但原执行进程在等待并发空位期间退出：${reply.error}（已标记为中断待核查，未自动重执行）。`
               : '已收到答复但原执行进程在等待并发空位期间退出，已标记为中断待核查（未自动重执行）。';
-          } else if (wasWaitingUserQuestion || reply?.type === 'process_lost') {
+          } else if (wasWaitingUserQuestion) {
             finalState = 'INTERRUPTED';
             finalResult = reply?.error
               ? `执行进程在等待用户答复期间退出：${reply.error}（已标记为中断待核查，未自动重执行）。`
               : '执行进程在等待用户答复期间退出，已标记为中断待核查（未自动重执行）。';
+          } else if (reply?.type === 'process_lost') {
+            finalState = 'INTERRUPTED';
+            finalResult = reply?.error || '执行进程意外断开，已标记为中断待核查（未自动重执行）。';
           } else if (ok) {
             finalState = 'SUCCEEDED';
             finalResult = reply.text;
@@ -2411,14 +3067,7 @@ export async function dispatch(store, id, options = {}) {
     });
 
     child.send({
-      profile: {
-        id: profile.id,
-        name: profile.name,
-        command: profile.command,
-        args: profile.args,
-        selectedModel: launchProfile.selectedModel || null,
-        selectedConfig: launchProfile.selectedConfig || {},
-      },
+      profile: workerProfile,
       cwd,
       context,
       mode: effectiveMode,
@@ -2433,6 +3082,7 @@ export async function dispatch(store, id, options = {}) {
       autoApprovePermissions: options.autoApprovePermissions === true,
       allowUserQuestions: isOrchestrationTask,
       allowTaskControl: isOrchestrationTask,
+      allowQuotaWait,
     });
 
     return {
@@ -2476,7 +3126,17 @@ export function awaitTasks(store, taskIds, { timeoutMs = 300000, maxTotalMs } = 
   function allSettled() {
     return [...targets].every(id => {
       const t = store.get(id);
+      if (t.quotaWait) return false;
       return TERMINAL_OR_WAITING.has(t.state) || t.attemptState === 'PAUSED';
+    });
+  }
+  function hasActiveQuotaWait() {
+    return [...targets].some(id => {
+      try {
+        return Boolean(store.get(id).quotaWait);
+      } catch {
+        return false;
+      }
     });
   }
   if (allSettled()) {
@@ -2486,6 +3146,10 @@ export function awaitTasks(store, taskIds, { timeoutMs = 300000, maxTotalMs } = 
   return new Promise((resolve, reject) => {
     let idleTimer = null;
     let totalTimer = null;
+    let remainingCeilingMs = ceilingMs;
+    let totalStartedAt = null;
+    let timersPausedForQuota = false;
+
     const cleanup = () => {
       if (idleTimer) {
         clearTimeout(idleTimer);
@@ -2504,6 +3168,10 @@ export function awaitTasks(store, taskIds, { timeoutMs = 300000, maxTotalMs } = 
       reject(err);
     };
     const onIdleCheck = () => {
+      if (hasActiveQuotaWait()) {
+        pauseAwaitTimers();
+        return;
+      }
       const now = Date.now();
       let maxRemaining = 0;
       for (const tid of targets) {
@@ -2520,19 +3188,58 @@ export function awaitTasks(store, taskIds, { timeoutMs = 300000, maxTotalMs } = 
       onTimeout();
     };
     const resetIdle = () => {
+      if (timersPausedForQuota) return;
       if (idleTimer) clearTimeout(idleTimer);
       idleTimer = timeoutMs > 0 ? setTimeout(onIdleCheck, timeoutMs) : null;
     };
+    const pauseAwaitTimers = () => {
+      if (timersPausedForQuota) return;
+      timersPausedForQuota = true;
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      if (totalTimer) {
+        clearTimeout(totalTimer);
+        totalTimer = null;
+        if (totalStartedAt !== null) {
+          remainingCeilingMs = Math.max(1000, remainingCeilingMs - (Date.now() - totalStartedAt));
+          totalStartedAt = null;
+        }
+      }
+    };
+    const resumeAwaitTimers = () => {
+      timersPausedForQuota = false;
+      resetIdle();
+      if (!totalTimer && remainingCeilingMs > 0) {
+        totalStartedAt = Date.now();
+        totalTimer = setTimeout(onTimeout, remainingCeilingMs);
+      }
+    };
     const unsubscribe = store.subscribe(evt => {
       if (!evt?.taskId || !targets.has(evt.taskId)) return;
-      if ((evt.type === 'task.updated' || evt.type === 'task.control_paused') && allSettled()) {
+      if (
+        (evt.type === 'task.updated' || evt.type === 'task.control_paused' || evt.type === 'task.quota_wait_cleared')
+        && allSettled()
+      ) {
         cleanup();
         resolve([...targets].map(id => store.get(id)));
         return;
       }
+      if (hasActiveQuotaWait()) {
+        pauseAwaitTimers();
+        return;
+      }
+      if (timersPausedForQuota) {
+        resumeAwaitTimers();
+        return;
+      }
       resetIdle();
     });
-    resetIdle();
-    totalTimer = ceilingMs > 0 ? setTimeout(onTimeout, ceilingMs) : null;
+    if (hasActiveQuotaWait()) {
+      pauseAwaitTimers();
+    } else {
+      resumeAwaitTimers();
+    }
   });
 }

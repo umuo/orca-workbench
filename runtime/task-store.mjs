@@ -6,6 +6,7 @@ import { DEFAULT_ROLES, ROLE_ID_PATTERN, buildRoleExport, buildRoleSnapshot, nor
 import { DEFAULT_POLICY, computeActionDigest, computeSha256, redactSecrets, redactText } from './policy.mjs';
 import { WORKFLOW_MODE_ORCHESTRATION } from './orchestration-directive.mjs';
 import { TASK_QUESTION_ANSWER_MAX_LENGTH } from './task-question-protocol.mjs';
+import { sanitizeQuotaWaitState } from './quota-worker.mjs';
 import { resolveApprovalEvidence, resolveDeliveryEvidence } from './approval-evidence.mjs';
 import {
   RUNTIME_MODES,
@@ -471,6 +472,7 @@ export class TaskStore {
     this.#ensureColumn('sa_tasks', 'max_retries', 'INTEGER NOT NULL DEFAULT 2');
     this.#ensureColumn('sa_tasks', 'version', 'INTEGER NOT NULL DEFAULT 1');
     this.#ensureColumn('sa_tasks', 'waiting_reason', 'TEXT');
+    this.#ensureColumn('sa_tasks', 'quota_wait_json', 'TEXT');
     this.#ensureColumn('sa_tasks', 'created', 'TEXT');
     this.#ensureColumn('sa_tasks', 'updated', 'TEXT');
 
@@ -776,20 +778,24 @@ export class TaskStore {
 
       this.db.prepare("UPDATE sa_requests SET state='INTERRUPTED' WHERE state='PLANNING'").run();
       const inFlight = this.db
-        .prepare("SELECT id,task,state FROM sa_attempts WHERE state IN ('RUNNING','CANCEL_REQUESTED','WAITING_AGENT','WAITING_USER_INPUT','PAUSED')")
+        .prepare("SELECT a.id,a.task,a.state,t.quota_wait_json FROM sa_attempts a JOIN sa_tasks t ON t.id=a.task WHERE a.state IN ('RUNNING','CANCEL_REQUESTED','WAITING_AGENT','WAITING_USER_INPUT','PAUSED')")
         .all();
       for (const row of inFlight) {
         const convRow = this.db
           .prepare('SELECT r.conversation AS conversation FROM sa_tasks t JOIN sa_runs r ON r.id=t.run WHERE t.id=?')
           .get(row.task);
         if (convRow?.conversation) interruptedConvs.add(convRow.conversation);
+        const hadQuotaWait = Boolean(row.quota_wait_json);
         const interruptMsg = row.state === 'WAITING_USER_INPUT'
           ? '应用重启导致等待答复的原执行进程退出，提问已失效；请核查后决定是否重试（不会自动重执行）。'
           : (row.state === 'PAUSED'
-            ? '应用重启导致已暂停的原执行进程退出，请核查后决定是否重试（不会自动重执行）。'
+            ? (hadQuotaWait
+              ? '应用重启导致等待 Codex 额度恢复的原执行进程退出，已停止自动续跑；请核查后手动决定是否重试（不会自动重执行）。'
+              : '应用重启导致已暂停的原执行进程退出，请核查后决定是否重试（不会自动重执行）。')
             : '应用中断，请核查执行结果后再决定是否重试。');
         this.finish(row.task, row.id, 'INTERRUPTED', interruptMsg);
       }
+      this.db.prepare("UPDATE sa_tasks SET quota_wait_json=NULL WHERE quota_wait_json IS NOT NULL").run();
 
       const orphanedWaitingTasks = this.db
         .prepare("SELECT t.id, r.conversation AS conversation FROM sa_tasks t JOIN sa_runs r ON r.id=t.run WHERE t.state='WAITING_USER_INPUT'")
@@ -1631,10 +1637,14 @@ export class TaskStore {
       if (t.state === 'WAITING_APPROVAL' && approvalTaskIds.has(t.taskId)) continue;
       if (t.state === 'WAITING_USER_INPUT' && questionTaskIds.has(t.taskId)) continue;
       const actor = t.roleName ? `@${t.roleName}` : (t.agent || t.agentId || 'Orca');
-      const statusLabel = t.latestTool
-        ? `工具 ${t.latestTool}`
-        : t.state === 'RUNNING'
-          ? '执行中'
+      const statusLabel = t.state === 'RUNNING' && t.quotaWait
+        ? (t.quotaWait.status === 'waiting_slot'
+          ? '等待并发空位'
+          : (t.quotaWait.status === 'resuming' ? '尝试继续执行' : '等待 Codex 额度'))
+        : t.latestTool
+          ? `工具 ${t.latestTool}`
+          : t.state === 'RUNNING'
+            ? '执行中'
           : t.state === 'WAITING_AGENT'
             ? '等待 Agent 响应'
             : t.state === 'WAITING_USER_INPUT'
@@ -4254,6 +4264,9 @@ export class TaskStore {
           pauseState = 'pause_requested';
         }
       }
+      const quotaWait = r.state === 'RUNNING'
+        ? sanitizeQuotaWaitState(this.#safeJsonParse(r.quota_wait_json, null))
+        : null;
       const tObj = {
         ...spec,
         taskId: r.id,
@@ -4279,6 +4292,7 @@ export class TaskStore {
             }
           : null,
         answeredWaitingSlot,
+        quotaWait,
         result: r.result,
         sessionRef: attempt?.session ?? null,
         attemptId: attempt?.id ?? null,
@@ -4576,6 +4590,7 @@ export class TaskStore {
           attemptNo: t.attemptNo ?? 0,
           attemptState: t.attemptState ?? null,
           pauseState: t.pauseState ?? 'none',
+          quotaWait: t.quotaWait ?? null,
           latestTool: t.latestTool ?? null,
           startedAt: t.startedAt ?? null,
           endedAt: t.endedAt ?? null,
@@ -4658,6 +4673,7 @@ export class TaskStore {
           attemptNo: task.attemptNo ?? 0,
           attemptState: task.attemptState ?? null,
           pauseState: task.pauseState ?? 'none',
+          quotaWait: task.quotaWait ?? null,
           latestTool: task.latestTool ?? null,
           activeTests,
           result: task.result ? String(task.result).slice(0, 600) : null,
@@ -4774,6 +4790,9 @@ export class TaskStore {
       ? this.#formatTaskQuestionRow(latestAnsweredQuestionRow)
       : null;
     const spec = JSON.parse(row.spec);
+    const quotaWait = row.state === 'RUNNING'
+      ? sanitizeQuotaWaitState(this.#safeJsonParse(row.quota_wait_json, null))
+      : null;
     return {
       ...spec,
       taskId: id,
@@ -4792,6 +4811,7 @@ export class TaskStore {
       waitingReason: row.waiting_reason ?? null,
       pendingQuestion,
       answeredWaitingSlotQuestion,
+      quotaWait,
       result: row.result,
       sessionRef: latestAttempt?.session ?? null,
       attemptId: latestAttempt?.id ?? null,
@@ -4824,14 +4844,75 @@ export class TaskStore {
       const row = this.db.prepare('SELECT state, version FROM sa_tasks WHERE id=?').get(taskId);
       if (!row) throw new Error('Task not found');
       assertTransition(row.state, nextState);
-      this.db.prepare(
-        'UPDATE sa_tasks SET state=?, waiting_reason=?, version=version+1, updated=CURRENT_TIMESTAMP WHERE id=?'
-      ).run(nextState, details.waitingReason ?? null, taskId);
+      if (nextState !== 'RUNNING') {
+        this.db.prepare(
+          'UPDATE sa_tasks SET state=?, waiting_reason=?, quota_wait_json=NULL, version=version+1, updated=CURRENT_TIMESTAMP WHERE id=?'
+        ).run(nextState, details.waitingReason ?? null, taskId);
+      } else {
+        this.db.prepare(
+          'UPDATE sa_tasks SET state=?, waiting_reason=?, version=version+1, updated=CURRENT_TIMESTAMP WHERE id=?'
+        ).run(nextState, details.waitingReason ?? null, taskId);
+      }
       this.event(taskId, details.attemptId ?? null, 'task.updated', {
         state: nextState,
         waitingReason: details.waitingReason ?? null,
       });
       return this.get(taskId);
+    });
+  }
+
+  setTaskQuotaWait(taskId, attemptId, quotaWait, { waitingReason = undefined } = {}) {
+    if (!taskId || typeof attemptId !== 'string' || !attemptId.trim()) return null;
+    const clean = sanitizeQuotaWaitState(quotaWait);
+    if (!clean) return this.clearTaskQuotaWait(taskId, attemptId);
+    const nowIso = new Date().toISOString();
+    return this.transaction(() => {
+      const taskRow = this.db.prepare('SELECT id, state FROM sa_tasks WHERE id=?').get(taskId);
+      if (!taskRow || taskRow.state !== 'RUNNING') return null;
+      const latestAtt = this.db
+        .prepare('SELECT id, state FROM sa_attempts WHERE task=? ORDER BY attempt_no DESC, rowid DESC LIMIT 1')
+        .get(taskId);
+      if (!latestAtt || latestAtt.id !== attemptId || !['RUNNING', 'PAUSED'].includes(latestAtt.state)) {
+        return null;
+      }
+      const serialized = JSON.stringify(clean);
+      if (waitingReason !== undefined) {
+        const safeReason = waitingReason === null ? null : redactText(String(waitingReason)).trim();
+        this.db.prepare(
+          "UPDATE sa_tasks SET quota_wait_json=?, waiting_reason=?, version=version+1, updated=? WHERE id=? AND state='RUNNING'"
+        ).run(serialized, safeReason, nowIso, taskId);
+      } else {
+        this.db.prepare(
+          "UPDATE sa_tasks SET quota_wait_json=?, version=version+1, updated=? WHERE id=? AND state='RUNNING'"
+        ).run(serialized, nowIso, taskId);
+      }
+      return clean;
+    });
+  }
+
+  clearTaskQuotaWait(taskId, attemptId = null, { clearWaitingReason = false } = {}) {
+    if (!taskId) return false;
+    if (attemptId !== null && attemptId !== undefined && (typeof attemptId !== 'string' || !attemptId.trim())) {
+      return false;
+    }
+    const nowIso = new Date().toISOString();
+    return this.transaction(() => {
+      const row = this.db.prepare('SELECT id, quota_wait_json FROM sa_tasks WHERE id=?').get(taskId);
+      if (!row || !row.quota_wait_json) return false;
+      if (attemptId !== null && attemptId !== undefined) {
+        const latestAtt = this.db
+          .prepare('SELECT id FROM sa_attempts WHERE task=? ORDER BY attempt_no DESC, rowid DESC LIMIT 1')
+          .get(taskId);
+        if (!latestAtt || latestAtt.id !== attemptId) return false;
+      }
+      if (clearWaitingReason) {
+        this.db.prepare('UPDATE sa_tasks SET quota_wait_json=NULL, waiting_reason=NULL, version=version+1, updated=? WHERE id=?')
+          .run(nowIso, taskId);
+      } else {
+        this.db.prepare('UPDATE sa_tasks SET quota_wait_json=NULL, version=version+1, updated=? WHERE id=?')
+          .run(nowIso, taskId);
+      }
+      return true;
     });
   }
 
@@ -4890,7 +4971,7 @@ export class TaskStore {
       const attemptNo = this.db.prepare('SELECT count(*) AS n FROM sa_attempts WHERE task=?').get(id).n + 1;
       const attemptId = randomUUID();
       const nowIso = new Date().toISOString();
-      this.db.prepare("UPDATE sa_tasks SET state='RUNNING', result=NULL, waiting_reason=NULL, version=version+1, updated=? WHERE id=?").run(nowIso, id);
+      this.db.prepare("UPDATE sa_tasks SET state='RUNNING', result=NULL, waiting_reason=NULL, quota_wait_json=NULL, version=version+1, updated=? WHERE id=?").run(nowIso, id);
       this.db.prepare("INSERT INTO sa_attempts(id,task,attempt_no,state,idempotency_key,started) VALUES(?,?,?,'RUNNING',?,?)")
         .run(attemptId, id, attemptNo, idempotencyKey, nowIso);
       this.event(id, attemptId, 'task.updated', { state: 'RUNNING', attemptNo });
@@ -4923,7 +5004,7 @@ export class TaskStore {
       }
       assertTransition(task.state, 'READY');
       this.db.prepare(
-        "UPDATE sa_tasks SET state='READY', retry_count=retry_count+1, version=version+1, waiting_reason=NULL, updated=CURRENT_TIMESTAMP WHERE id=?"
+        "UPDATE sa_tasks SET state='READY', retry_count=retry_count+1, version=version+1, waiting_reason=NULL, quota_wait_json=NULL, updated=CURRENT_TIMESTAMP WHERE id=?"
       ).run(id);
       this.event(id, null, 'task.updated', {
         state: 'READY',
@@ -4940,7 +5021,7 @@ export class TaskStore {
       if (!row) throw new Error('Task not found');
       if (row.state === 'CANCEL_REQUESTED') return this.get(taskId);
       assertTransition(row.state, 'CANCEL_REQUESTED');
-      this.db.prepare("UPDATE sa_tasks SET state='CANCEL_REQUESTED', waiting_reason='等待外部 Agent 确认取消', version=version+1, updated=CURRENT_TIMESTAMP WHERE id=?").run(taskId);
+      this.db.prepare("UPDATE sa_tasks SET state='CANCEL_REQUESTED', waiting_reason='等待外部 Agent 确认取消', quota_wait_json=NULL, version=version+1, updated=CURRENT_TIMESTAMP WHERE id=?").run(taskId);
       if (attemptId) {
         this.db.prepare("UPDATE sa_attempts SET state='CANCEL_REQUESTED' WHERE id=? AND task=?").run(attemptId, taskId);
       }
@@ -4955,7 +5036,7 @@ export class TaskStore {
       const cancelledIds = [];
       for (const t of tasks) {
         assertTransition(t.state, 'CANCELLED');
-        this.db.prepare("UPDATE sa_tasks SET state='CANCELLED', waiting_reason=NULL, version=version+1, updated=CURRENT_TIMESTAMP WHERE id=?").run(t.id);
+        this.db.prepare("UPDATE sa_tasks SET state='CANCELLED', waiting_reason=NULL, quota_wait_json=NULL, version=version+1, updated=CURRENT_TIMESTAMP WHERE id=?").run(t.id);
         this.event(t.id, null, 'task.updated', { state: 'CANCELLED', reason: 'run_cancelled' });
         cancelledIds.push(t.id);
       }
@@ -4972,7 +5053,7 @@ export class TaskStore {
     if (!changed.changes) return false;
     const safeResult = typeof result === 'string' ? redactSecrets(result) : result;
     this.db.prepare(
-      'UPDATE sa_tasks SET state=?, result=?, waiting_reason=NULL, version=version+1, updated=CURRENT_TIMESTAMP WHERE id=?'
+      'UPDATE sa_tasks SET state=?, result=?, waiting_reason=NULL, quota_wait_json=NULL, version=version+1, updated=CURRENT_TIMESTAMP WHERE id=?'
     ).run(state, safeResult, id);
     const errorSummary = (state !== 'SUCCEEDED' && typeof safeResult === 'string' && safeResult.trim())
       ? safeResult.trim().slice(0, 600)

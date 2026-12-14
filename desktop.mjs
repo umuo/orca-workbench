@@ -477,15 +477,173 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       });
     }
 
-    function emitConversationStream(conversationId, payload, runId = null) {
-      if (!conversationId || !payload || !activeDirectConversations.has(conversationId) || !mainWin || mainWin.isDestroyed()) return;
+    let mainQuotaWaitSeq = 0;
+    const activeMainQuotaWaitsByConv = new Map();
+
+    function computeMainWaitAffectsRunTasks(conversationId, runId = null, scopeKind = 'turn') {
+      if (scopeKind === 'workflow') return true;
+      const ACTIVE_TASK_STATES = new Set([
+        'RUNNING', 'READY', 'BLOCKED', 'WAITING_AGENT', 'WAITING_USER_INPUT', 'WAITING_APPROVAL', 'CANCEL_REQUESTED',
+      ]);
+      const targetRunId = runId || (() => {
+        try {
+          return store.db.prepare('SELECT latest_run_id FROM sa_conversations WHERE id=?').get(conversationId)?.latest_run_id || null;
+        } catch {
+          return null;
+        }
+      })();
+      if (!targetRunId) return false;
+      try {
+        return store.tasks(targetRunId).some(t => t && ACTIVE_TASK_STATES.has(t.state));
+      } catch {
+        return false;
+      }
+    }
+
+    function isMainQuotaWaitStillLive(entry) {
+      if (!entry || !entry.conversationId || !entry.waitId) return false;
+      if (entry.scopeKind === 'workflow') {
+        return Boolean(entry.runId && orchestrator.activeWorkflows.has(entry.runId));
+      }
+      if (!activeDirectConversations.has(entry.conversationId)) return false;
+      if (entry.turnId) {
+        try {
+          const exec = turnQueue.getExecutionState(entry.conversationId);
+          if (exec?.activeTurnId !== entry.turnId) return false;
+        } catch {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    function trackAndDecorateMainQuotaPayload(conversationId, payload, runId = null, ownerCtx = {}) {
+      if (!payload || payload.kind !== 'stage' || !('quotaWait' in payload)) {
+        return { payload, suppress: false };
+      }
+      const turnId = typeof ownerCtx?.turnId === 'string' && ownerCtx.turnId.trim() ? ownerCtx.turnId.trim() : null;
+      const scopeKind = ownerCtx?.scopeKind === 'workflow' ? 'workflow' : 'turn';
+      const existing = activeMainQuotaWaitsByConv.get(conversationId) || null;
+      const rawQw = payload.quotaWait;
+
+      if (rawQw && typeof rawQw === 'object' && rawQw.provider === 'codex' && ['waiting', 'waiting_slot', 'resuming'].includes(rawQw.status)) {
+        const sameOwner = Boolean(
+          existing
+          && existing.scopeKind === scopeKind
+          && (existing.turnId || null) === (turnId || null)
+          && (existing.runId || null) === (runId || null),
+        );
+        const seq = sameOwner ? existing.seq : (++mainQuotaWaitSeq);
+        const waitId = sameOwner ? existing.waitId : `mqw-${seq}-${randomUUID().slice(0, 8)}`;
+        const affectsRunTasks = computeMainWaitAffectsRunTasks(conversationId, runId, scopeKind);
+        const record = {
+          waitId,
+          seq,
+          conversationId,
+          runId: runId || null,
+          turnId,
+          scopeKind,
+          provider: 'codex',
+          resetAt: rawQw.resetAt ?? null,
+          status: rawQw.status,
+          label: typeof payload.label === 'string' ? payload.label : '',
+          affectsRunTasks,
+          createdAt: sameOwner ? existing.createdAt : Date.now(),
+        };
+        activeMainQuotaWaitsByConv.set(conversationId, record);
+        return {
+          suppress: false,
+          payload: {
+            ...payload,
+            quotaWait: {
+              provider: record.provider,
+              resetAt: record.resetAt,
+              status: record.status,
+              waitId: record.waitId,
+              seq: record.seq,
+              turnId: record.turnId,
+              runId: record.runId,
+              scopeKind: record.scopeKind,
+              affectsRunTasks: record.affectsRunTasks,
+            },
+          },
+        };
+      }
+
+      // quotaWait === null clear: never allow a stale turn/workflow to clear a newer wait!
+      if (existing && turnId && existing.turnId && existing.turnId !== turnId) {
+        return { payload: null, suppress: true };
+      }
+      const clearedWaitId = existing?.waitId || null;
+      const clearedTurnId = turnId || existing?.turnId || null;
+      if (existing) activeMainQuotaWaitsByConv.delete(conversationId);
+      return {
+        suppress: false,
+        payload: {
+          ...payload,
+          quotaWait: null,
+          clearedWaitId,
+          turnId: clearedTurnId,
+        },
+      };
+    }
+
+    function clearMainQuotaWaitForOwner(conversationId, { turnId = null, runId = null, stage = 'quota_wait_cleared' } = {}) {
+      if (!conversationId) return;
+      const existing = activeMainQuotaWaitsByConv.get(conversationId) || null;
+      if (!existing) return;
+      if (turnId && existing.turnId && existing.turnId !== turnId) return;
+      activeMainQuotaWaitsByConv.delete(conversationId);
+      if (mainWin && !mainWin.isDestroyed()) {
+        mainWin.webContents.send('runtime:event', {
+          schemaVersion: 1,
+          eventId: randomUUID(),
+          type: 'conversation.stream',
+          conversationId,
+          runId: runId ?? existing.runId ?? null,
+          kind: 'stage',
+          stage,
+          label: '',
+          quotaWait: null,
+          clearedWaitId: existing.waitId,
+          turnId: existing.turnId,
+          timestamp: new Date().toISOString(),
+        });
+      }
+    }
+
+    function emitConversationStream(conversationId, payload, runId = null, ownerCtx = {}) {
+      if (!conversationId || !payload || !mainWin || mainWin.isDestroyed()) return;
+      const isQuotaClear = payload.kind === 'stage' && payload.quotaWait === null;
+      if (!activeDirectConversations.has(conversationId) && !isQuotaClear) return;
+      const decorated = trackAndDecorateMainQuotaPayload(conversationId, payload, runId, ownerCtx);
+      if (decorated.suppress || !decorated.payload) return;
       mainWin.webContents.send('runtime:event', {
         schemaVersion: 1,
         eventId: randomUUID(),
         type: 'conversation.stream',
         conversationId,
         runId,
-        ...payload,
+        ...decorated.payload,
+        timestamp: new Date().toISOString(),
+      });
+    }
+
+    function emitSupervisorQuotaStream(conversationId, payload, runId = null, ownerCtx = {}) {
+      if (!conversationId || !payload || !mainWin || mainWin.isDestroyed()) return;
+      if (payload.kind !== 'stage' || !('quotaWait' in payload)) return;
+      const decorated = trackAndDecorateMainQuotaPayload(conversationId, payload, runId, {
+        ...ownerCtx,
+        scopeKind: 'workflow',
+      });
+      if (decorated.suppress || !decorated.payload) return;
+      mainWin.webContents.send('runtime:event', {
+        schemaVersion: 1,
+        eventId: randomUUID(),
+        type: 'conversation.stream',
+        conversationId,
+        runId,
+        ...decorated.payload,
         timestamp: new Date().toISOString(),
       });
     }
@@ -1790,10 +1948,100 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
     handle('queue:promote_to_steer', payload => turnQueue.promoteQueuedToSteer(payload || {}));
     handle('conversations:steer', payload => turnQueue.steerConversation(payload || {}));
     handle('conversations:stop', conversationId => {
+      clearMainQuotaWaitForOwner(conversationId, { stage: 'quota_wait_cancelled' });
       orchestrationAutoSupervisor.onConversationStopped(conversationId);
       clearPendingDirectApprovalsForConversation(conversationId);
       evictWarmAcpSession(conversationId);
       return turnQueue.stopConversation(conversationId);
+    });
+
+    handle('quota:main_wait_state', () => {
+      const live = [];
+      for (const [convId, entry] of [...activeMainQuotaWaitsByConv.entries()]) {
+        if (!isMainQuotaWaitStillLive(entry)) {
+          activeMainQuotaWaitsByConv.delete(convId);
+          continue;
+        }
+        live.push({
+          conversationId: entry.conversationId,
+          runId: entry.runId,
+          turnId: entry.turnId,
+          scopeKind: entry.scopeKind,
+          waitId: entry.waitId,
+          seq: entry.seq,
+          provider: entry.provider,
+          resetAt: entry.resetAt,
+          status: entry.status,
+          label: entry.label,
+          affectsRunTasks: computeMainWaitAffectsRunTasks(entry.conversationId, entry.runId, entry.scopeKind),
+        });
+      }
+      return live;
+    });
+
+    handle('conversations:cancel_quota_wait', payload => {
+      if (!payload || typeof payload !== 'object') {
+        const err = new Error('无效的主会话额度取消参数。');
+        err.code = 'MAIN_QUOTA_WAIT_INVALID';
+        throw err;
+      }
+      const conversationId = typeof payload.conversationId === 'string' ? payload.conversationId.trim() : '';
+      const waitId = typeof payload.waitId === 'string' ? payload.waitId.trim() : '';
+      const expectedRunId = typeof payload.runId === 'string' && payload.runId.trim() ? payload.runId.trim() : null;
+      const expectedTurnId = typeof payload.turnId === 'string' && payload.turnId.trim() ? payload.turnId.trim() : null;
+      if (!conversationId || !waitId) {
+        const err = new Error('缺少必需的会话或等待标识，已拒绝取消操作。');
+        err.code = 'MAIN_QUOTA_WAIT_INVALID';
+        throw err;
+      }
+
+      const active = activeMainQuotaWaitsByConv.get(conversationId) || null;
+      if (!active) {
+        const err = new Error('当前主会话额度等待已结束或已失效，已拦截过期取消操作，未停止其他任务。');
+        err.code = 'MAIN_QUOTA_WAIT_STALE';
+        throw err;
+      }
+      if (active.waitId !== waitId) {
+        const err = new Error('该对话已进入新的等待或执行轮次，已拦截过期取消操作，未误停当前任务。');
+        err.code = 'MAIN_QUOTA_WAIT_STALE';
+        throw err;
+      }
+      if (expectedTurnId && active.turnId && active.turnId !== expectedTurnId) {
+        const err = new Error('原执行轮次已切换，已拦截过期取消操作，未误停当前任务。');
+        err.code = 'MAIN_QUOTA_WAIT_STALE';
+        throw err;
+      }
+      if (expectedRunId && active.runId && active.runId !== expectedRunId) {
+        const err = new Error('原所属运行轮次已变化，已拦截过期取消操作，未误停当前任务。');
+        err.code = 'MAIN_QUOTA_WAIT_STALE';
+        throw err;
+      }
+      if (!isMainQuotaWaitStillLive(active)) {
+        clearMainQuotaWaitForOwner(conversationId, { turnId: active.turnId, runId: active.runId });
+        const err = new Error('原额度等待对应的会话已结束或已恢复执行，已拦截过期取消操作。');
+        err.code = 'MAIN_QUOTA_WAIT_STALE';
+        throw err;
+      }
+
+      const affectsRunTasks = computeMainWaitAffectsRunTasks(conversationId, active.runId, active.scopeKind);
+      clearMainQuotaWaitForOwner(conversationId, {
+        turnId: active.turnId,
+        runId: active.runId,
+        stage: 'quota_wait_cancelled',
+      });
+      orchestrationAutoSupervisor.onConversationStopped(conversationId);
+      clearPendingDirectApprovalsForConversation(conversationId);
+      evictWarmAcpSession(conversationId);
+      const stopRes = turnQueue.stopConversation(conversationId);
+      return {
+        ...stopRes,
+        stopped: true,
+        waitId: active.waitId,
+        conversationId,
+        runId: active.runId,
+        turnId: active.turnId,
+        affectsRunTasks,
+      };
     });
 
     function launchSupervisorLoop(runId, teamIds, opts = {}) {
@@ -1844,6 +2092,10 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       }
       orchestrator.activeWorkflows.add(runId);
       turnQueue.onWorkflowStarted(runId);
+      const wfTurnId = `wf-loop-${runId}-${randomUUID().slice(0, 8)}`;
+      const supervisorConvId = (() => {
+        try { return store.getRun(runId)?.conversationId || null; } catch { return null; }
+      })();
       void (async () => {
         try {
           const model = await settings.resolve();
@@ -1858,6 +2110,11 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
             timeoutMs: currentSettings.taskTimeoutSec * 1000,
             autopilotMode: opts.autopilotMode,
             onRegisterLive: live => turnQueue.attachWorkflowLiveSession(runId, live),
+            onProgress: evt => {
+              if (supervisorConvId && evt && evt.kind === 'stage' && 'quotaWait' in evt) {
+                emitSupervisorQuotaStream(supervisorConvId, evt, runId, { turnId: wfTurnId, scopeKind: 'workflow' });
+              }
+            },
           });
         } catch (err) {
           if (err?.code === 'TURN_CANCELLED') return;
@@ -1874,6 +2131,9 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
             }
           } catch {}
         } finally {
+          if (supervisorConvId) {
+            clearMainQuotaWaitForOwner(supervisorConvId, { turnId: wfTurnId, runId });
+          }
           orchestrator.activeWorkflows.delete(runId);
           turnQueue.onWorkflowSettled(runId);
         }
@@ -2052,7 +2312,12 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
             if (evt && ['tool', 'permission'].includes(evt.kind)) {
               directWorkLogEvents.push({ ...evt, ts: Date.now() });
             }
-            if (run.conversationId) emitConversationStream(run.conversationId, evt, runId);
+            if (run.conversationId) {
+              emitConversationStream(run.conversationId, evt, runId, {
+                turnId: turnHandle?.turnId || null,
+                scopeKind: 'turn',
+              });
+            }
           },
         });
 
@@ -2104,6 +2369,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
         throw err;
       } finally {
         if (run.conversationId) {
+          clearMainQuotaWaitForOwner(run.conversationId, { turnId: turnHandle?.turnId || null, runId });
           clearPendingDirectApprovalsForConversation(run.conversationId);
           activeDirectConversations.delete(run.conversationId);
           emitConversationReplying(run.conversationId, false, runId);
@@ -2297,7 +2563,10 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
             if (evt && ['tool', 'permission'].includes(evt.kind)) {
               directWorkLogEvents.push({ ...evt, ts: Date.now() });
             }
-            emitConversationStream(effectiveConversation, evt, emittedRunId);
+            emitConversationStream(effectiveConversation, evt, emittedRunId, {
+              turnId: turnHandle.turnId,
+              scopeKind: 'turn',
+            });
           },
         });
 
@@ -2405,6 +2674,7 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
         }
         throw new Error(err?.message || 'PLANNING_FAILED');
       } finally {
+        clearMainQuotaWaitForOwner(effectiveConversation, { turnId: turnHandle.turnId, runId: emittedRunId });
         clearPendingDirectApprovalsForConversation(effectiveConversation);
         activeDirectConversations.delete(effectiveConversation);
         emitConversationReplying(effectiveConversation, false, emittedRunId);
@@ -2439,7 +2709,66 @@ if (!isE2E && !app.requestSingleInstanceLock()) {
       const results = await orchestrator.dispatchAllReady(runId);
       return Array.isArray(results) ? results.map(({ done: _done, ...rest }) => rest) : [];
     });
-    handle('tasks:cancel', id => orchestrator.cancelTask(id));
+    handle('tasks:cancel', payload => {
+      if (typeof payload === 'string') {
+        return orchestrator.cancelTask(payload);
+      }
+      if (!payload || typeof payload !== 'object') {
+        const err = new Error('无效的子任务停止参数。');
+        err.code = 'TASK_CANCEL_INVALID';
+        throw err;
+      }
+      const taskId = typeof payload.taskId === 'string' ? payload.taskId.trim() : '';
+      const runId = typeof payload.runId === 'string' ? payload.runId.trim() : '';
+      const attemptId = typeof payload.attemptId === 'string' ? payload.attemptId.trim() : '';
+      if (!taskId || (payload.requireQuotaWait && (!runId || !attemptId))) {
+        const err = new Error('缺少必需的子任务定位标识（taskId/runId/attemptId），已拒绝取消操作。');
+        err.code = 'TASK_CANCEL_INVALID';
+        throw err;
+      }
+      const task = store.get(taskId);
+      if (!task) {
+        const err = new Error('未找到目标子任务，已拦截过期操作。');
+        err.code = 'QUOTA_WAIT_STALE';
+        throw err;
+      }
+      if (runId && task.runId !== runId) {
+        const err = new Error('子任务所属轮次已变化，已拦截过期操作。');
+        err.code = 'QUOTA_WAIT_STALE';
+        throw err;
+      }
+      if (task.state !== 'RUNNING') {
+        const err = new Error('该子任务已结束或不再处于运行中，无需重复停止。');
+        err.code = 'QUOTA_WAIT_STALE';
+        throw err;
+      }
+      if (attemptId && task.attemptId !== attemptId) {
+        const err = new Error('该子任务已进入新执行轮次，已拦截过期取消操作，避免误停当前任务。');
+        err.code = 'QUOTA_WAIT_STALE';
+        throw err;
+      }
+      if (payload.requireQuotaWait) {
+        const ctrl = typeof orchestrator.getTaskControlState === 'function'
+          ? orchestrator.getTaskControlState({
+              conversationId: typeof payload.conversationId === 'string' ? payload.conversationId : '',
+              runId: task.runId,
+              taskId,
+            })
+          : null;
+        if (!ctrl || ctrl.supported !== true || (ctrl.attemptId && ctrl.attemptId !== attemptId)) {
+          const err = new Error('原执行进程已不存在或已退出，无法取消孤儿任务的额度等待，请人工核查任务状态。');
+          err.code = 'QUOTA_WAIT_ORPHAN';
+          throw err;
+        }
+        const activeQuotaWait = ctrl.quotaWait ?? null;
+        if (!activeQuotaWait || !['waiting', 'waiting_slot', 'resuming'].includes(activeQuotaWait.status)) {
+          const err = new Error('该子任务的 Codex 额度等待已结束，已拦截过期取消操作。');
+          err.code = 'QUOTA_WAIT_STALE';
+          throw err;
+        }
+      }
+      return orchestrator.cancelTask(taskId);
+    });
     handle('tasks:retry', async (id, expectedVersion, opts = {}) => {
       const task = orchestrator.retryTask(id, {
         expectedVersion: Number.isInteger(expectedVersion) ? expectedVersion : undefined,

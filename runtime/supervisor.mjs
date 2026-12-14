@@ -339,6 +339,7 @@ export async function handleUserTurn({
   timeoutMs = 120000,
   onRegisterLive = null,
   onProgress = null,
+  quotaWaitOptions = null,
 }) {
   const parsedOrch = parseSlashOrchestrationInput(goal, { orchestrationMode: Boolean(orchestrationMode) });
   if (parsedOrch.isOrchestration && parsedOrch.emptyGoal) {
@@ -404,6 +405,7 @@ export async function handleUserTurn({
       timeoutMs,
       onRegisterLive,
       onProgress,
+      quotaWaitOptions,
     });
   }
 
@@ -640,6 +642,8 @@ export async function superviseRun({
   interactionMode = undefined,
   onRegisterLive = null,
   onReworkCreated = null,
+  onProgress = null,
+  quotaWaitOptions = null,
 }) {
   if (!model) throw new Error('SUPERVISOR_MODEL_REQUIRED');
   const allAgents = agents ?? await listAgents();
@@ -681,6 +685,8 @@ export async function superviseRun({
       interactionMode,
       onRegisterLive,
       onReworkCreated,
+      onProgress,
+      quotaWaitOptions,
     });
   }
 

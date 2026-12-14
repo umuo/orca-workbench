@@ -145,6 +145,8 @@ contextBridge.exposeInMainWorld('desktop', {
   promoteQueuedToSteer: payload => ipcRenderer.invoke('queue:promote_to_steer', payload),
   steerConversation: payload => ipcRenderer.invoke('conversations:steer', payload),
   stopConversation: conversationId => ipcRenderer.invoke('conversations:stop', conversationId),
+  getMainQuotaWaitStates: () => ipcRenderer.invoke('quota:main_wait_state'),
+  cancelMainQuotaWait: payload => ipcRenderer.invoke('conversations:cancel_quota_wait', payload),
 
   // Task operations
   dispatch: (id, idempotencyKey) => ipcRenderer.invoke('tasks:dispatch', id, idempotencyKey),

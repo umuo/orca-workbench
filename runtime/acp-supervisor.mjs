@@ -31,6 +31,17 @@ import {
   canRunMarkCompleted,
   evaluatePendingOrchestrationReviews,
 } from './review-outcome.mjs';
+import {
+  CODEX_CONTINUE_PROMPT,
+  DEFAULT_CODEX_RESET_BUFFER_MS,
+  DEFAULT_WAIT_CHUNK_MS,
+  MAX_SESSION_INFO_UPDATES,
+  buildCodexQuotaManualError,
+  buildQuotaWaitState,
+  detectCodexQuotaWait,
+  formatCodexResetTimeLabel,
+  waitForCodexReset,
+} from './codex-quota-wait.mjs';
 
 export function isAcpSupervisorModel(model) {
   return Boolean(model && typeof model === 'object' && model.transport === 'acp' && model.agentProfile);
@@ -261,6 +272,7 @@ export async function withAcpSupervisorSession(
     onPermissionRequest = null,
     onRegisterLive = null,
     onProgress = null,
+    quotaWaitOptions = null,
   } = {},
 ) {
   if (!profile?.command || !profile.canExecute) {
@@ -268,6 +280,14 @@ export async function withAcpSupervisorSession(
     err.code = 'ACP_SUPERVISOR_UNAVAILABLE';
     throw err;
   }
+
+  const nowFn = typeof quotaWaitOptions?.nowFn === 'function' ? quotaWaitOptions.nowFn : Date.now;
+  const quotaResetBufferMs = Number.isFinite(quotaWaitOptions?.bufferMs)
+    ? quotaWaitOptions.bufferMs
+    : DEFAULT_CODEX_RESET_BUFFER_MS;
+  const quotaWaitChunkMs = Number.isFinite(quotaWaitOptions?.maxChunkMs)
+    ? quotaWaitOptions.maxChunkMs
+    : DEFAULT_WAIT_CHUNK_MS;
 
   const effRuntimeMode = normalizeRuntimeMode(runtimeMode, DEFAULT_RUNTIME_MODE);
   const effInteractionMode = normalizeInteractionMode(interactionMode, DEFAULT_INTERACTION_MODE);
@@ -323,6 +343,13 @@ export async function withAcpSupervisorSession(
       manuallyAborted: false,
       timer: null,
       pausedForApproval: false,
+      pausedForQuota: false,
+      quotaWaitActive: false,
+      quotaWaitAbortController: null,
+      quotaExhaustedDetected: false,
+      quotaContinueUsed: false,
+      promptSessionInfoUpdates: [],
+      nowFn,
       watchdogReject: null,
       abortReject: null,
       exitReject: null,
@@ -341,6 +368,17 @@ export async function withAcpSupervisorSession(
       try { cb(payload); } catch {}
     };
 
+    const clearQuotaWaitProgress = (stage = 'quota_wait_cleared', label = '') => {
+      if (!turnState.quotaWaitActive) return;
+      turnState.quotaWaitActive = false;
+      emitProgress({
+        kind: 'stage',
+        stage,
+        label,
+        quotaWait: null,
+      });
+    };
+
     const fireTimeout = () => {
       if (entry?.sessionId && entry?.connection) {
         void entry.connection.cancel({ sessionId: entry.sessionId }).catch(() => {});
@@ -354,7 +392,7 @@ export async function withAcpSupervisorSession(
     const resetWatchdog = () => {
       if (turnState.timer) clearTimeout(turnState.timer);
       turnState.timer = null;
-      if (!turnState.pausedForApproval && turnState.watchdogReject && timeoutMs > 0) {
+      if (!turnState.pausedForApproval && !turnState.pausedForQuota && turnState.watchdogReject && timeoutMs > 0) {
         turnState.timer = setTimeout(fireTimeout, timeoutMs);
       }
     };
@@ -370,9 +408,21 @@ export async function withAcpSupervisorSession(
       resetWatchdog();
     };
 
+    const pauseWatchdogForQuota = () => {
+      turnState.pausedForQuota = true;
+      if (turnState.timer) clearTimeout(turnState.timer);
+      turnState.timer = null;
+    };
+
+    const resumeWatchdogForQuota = () => {
+      turnState.pausedForQuota = false;
+      resetWatchdog();
+    };
+
     turnState.resetWatchdog = resetWatchdog;
     turnState.pauseWatchdog = pauseWatchdog;
     turnState.resumeWatchdog = resumeWatchdog;
+    turnState.clearQuotaWaitProgress = clearQuotaWaitProgress;
 
     let unregisterLive = null;
     let sessionErrMsg = '';
@@ -415,9 +465,20 @@ export async function withAcpSupervisorSession(
           }
         });
         child.once('error', err => {
-          const reject = entry.turnState?.exitReject;
+          const ts = entry.turnState;
+          const reject = ts?.exitReject;
           if (warmAcpSessions.get(scopeKey) === entry) warmAcpSessions.delete(scopeKey);
           entry.destroyed = true;
+          if (ts?.quotaWaitActive) {
+            const lostErr = buildCodexQuotaManualError('connection_lost', {
+              nowMs: ts.nowFn?.() ?? Date.now(),
+              detail: err?.message || '',
+            });
+            ts.quotaWaitAbortController?.abort(lostErr);
+            ts.clearQuotaWaitProgress?.('quota_wait_cleared', '');
+            reject?.(lostErr);
+            return;
+          }
           reject?.(err);
         });
         child.once('exit', code => {
@@ -433,7 +494,19 @@ export async function withAcpSupervisorSession(
           if (ts.manuallyAborted) {
             const err = new Error('用户手动停止当前任务');
             err.code = 'TURN_CANCELLED';
+            ts.quotaWaitAbortController?.abort(err);
+            ts.clearQuotaWaitProgress?.('quota_wait_cleared', '');
             ts.exitReject(err);
+            return;
+          }
+          if (ts.quotaWaitActive) {
+            const lostErr = buildCodexQuotaManualError('connection_lost', {
+              nowMs: ts.nowFn?.() ?? Date.now(),
+              detail: `进程退出 (code=${code})`,
+            });
+            ts.quotaWaitAbortController?.abort(lostErr);
+            ts.clearQuotaWaitProgress?.('quota_wait_cleared', '');
+            ts.exitReject(lostErr);
             return;
           }
           ts.exitReject(new Error(`ACP 主 Agent 提前退出 (code=${code})`));
@@ -452,6 +525,16 @@ export async function withAcpSupervisorSession(
                 if (typeof ts.onProgress !== 'function') return;
                 try { ts.onProgress(p); } catch {}
               };
+
+              if (update.sessionUpdate === 'session_info_update') {
+                if (Array.isArray(ts.promptSessionInfoUpdates)) {
+                  ts.promptSessionInfoUpdates.push(update);
+                  if (ts.promptSessionInfoUpdates.length > MAX_SESSION_INFO_UPDATES) {
+                    ts.promptSessionInfoUpdates.shift();
+                  }
+                }
+                return;
+              }
 
               if (update.sessionUpdate === 'agent_message_chunk' && update.content?.type === 'text') {
                 ts.receivedChunks++;
@@ -610,13 +693,15 @@ export async function withAcpSupervisorSession(
       const abortFn = () => {
         if (turnState.manuallyAborted) return;
         turnState.manuallyAborted = true;
+        const err = new Error('用户手动停止当前任务');
+        err.code = 'TURN_CANCELLED';
+        turnState.quotaWaitAbortController?.abort(err);
+        clearQuotaWaitProgress('quota_wait_cancelled', '已停止等待 Codex 额度恢复');
         if (entry?.sessionId && entry?.connection) {
           void entry.connection.cancel({ sessionId: entry.sessionId }).catch(() => {});
         }
         if (warmAcpSessions.get(scopeKey) === entry) warmAcpSessions.delete(scopeKey);
         killWarmEntry(entry);
-        const err = new Error('用户手动停止当前任务');
-        err.code = 'TURN_CANCELLED';
         turnState.abortReject?.(err);
       };
 
@@ -666,6 +751,7 @@ export async function withAcpSupervisorSession(
 
         const prompt = async text => {
           let out = '';
+          let lastChunkText = '';
           let lastPreviewText = '';
           let lastPreviewAction = null;
           turnState.receivedChunks = 0;
@@ -673,6 +759,7 @@ export async function withAcpSupervisorSession(
           resetWatchdog();
           emitProgress({ kind: 'stage', stage: 'awaiting_prompt_response', label: `${profile.name} 正在思考…` });
           turnState.activeChunkSink = chunk => {
+            lastChunkText = chunk;
             out += chunk;
             if (turnState.rawMarkdownStream) {
               const trimmedStart = out.trimStart();
@@ -699,11 +786,311 @@ export async function withAcpSupervisorSession(
               });
             }
           };
+
+          const verifyLiveSameSession = (snapshot) => {
+            if (turnState.manuallyAborted) return 'aborted';
+            if (!entry || entry.destroyed || !entry.child || entry.child.exitCode !== null || entry.child.killed) {
+              return 'connection_lost';
+            }
+            if (
+              entry.child !== snapshot.child ||
+              entry.connection !== snapshot.connection ||
+              entry.sessionId !== snapshot.sessionId ||
+              entry.fingerprint !== snapshot.fingerprint
+            ) {
+              return 'stale_session';
+            }
+            return null;
+          };
+
+          const stripTrailingQuotaErrorChunk = (failureSignal) => {
+            if (!lastChunkText) return;
+            const errStrings = [
+              failureSignal?.data?.message,
+              failureSignal?.data?.additionalDetails,
+              failureSignal?.message,
+              failureSignal?._meta?.jetbrains?.air?.sessionFailure?.details,
+              failureSignal?._meta?.jetbrains?.air?.sessionFailure?.title,
+            ].filter(s => typeof s === 'string' && s.trim());
+            const trimmedChunk = lastChunkText.trim();
+            const isQuotaErrorChunk =
+              /you(?:'|’)?ve\s+hit\s+your\s+usage\s+limit|usage\s+limit\s+(?:exceeded|reached)|usagelimitexceeded/i.test(trimmedChunk) ||
+              errStrings.some(s => trimmedChunk.includes(s.trim()) || s.trim().includes(trimmedChunk));
+            if (isQuotaErrorChunk && out.endsWith(lastChunkText)) {
+              out = out.slice(0, out.length - lastChunkText.length);
+              lastChunkText = '';
+              lastPreviewText = '';
+              lastPreviewAction = null;
+              if (!out.trim()) {
+                emitProgress({ kind: 'reset' });
+              }
+            }
+          };
+
+          const buildTypedSessionFailureError = (promptRes, { afterQuotaWait = false } = {}) => {
+            const sf = promptRes?._meta?.jetbrains?.air?.sessionFailure;
+            if (!sf || typeof sf !== 'object') return null;
+            if (String(sf.severity || '').toLowerCase() !== 'error') return null;
+
+            const category = String(sf.category || '').toLowerCase();
+            const actions = Array.isArray(sf.actions) ? sf.actions.map(a => String(a || '').toLowerCase()) : [];
+            const rawDetail = [sf.title, sf.details]
+              .filter(s => typeof s === 'string' && s.trim())
+              .join(' — ');
+            const safeDetail = rawDetail ? redactText(rawDetail).slice(0, 240) : '';
+
+            const isAuth =
+              category === 'access' ||
+              actions.includes('login') ||
+              /\b(unauthorized|auth_required|authentication|login|sign\s*in|401|403)\b/i.test(rawDetail);
+            const isRateLimit =
+              (category === 'limit' && actions.includes('retry')) ||
+              /\b(rate[\s_-]*limit|too\s+many\s+requests|429)\b/i.test(rawDetail);
+            const isContextOrBudget =
+              actions.includes('new_session') ||
+              /\b(context\s+window|session\s+budget|context_exhausted|budget_exhausted)\b/i.test(rawDetail);
+
+            let baseMsg;
+            let code;
+            if (isAuth) {
+              code = 'ACP_SESSION_AUTH_FAILED';
+              baseMsg = afterQuotaWait
+                ? '已到重置时间但续跑失败：登录状态或认证已失效，已停止自动继续且不会重发请求。请重新登录后手动核查当前状态。'
+                : 'ACP 会话登录状态或认证已失效，已停止执行且不会自动重试。请重新登录后再试。';
+            } else if (isRateLimit) {
+              code = 'ACP_SESSION_RATE_LIMITED';
+              baseMsg = afterQuotaWait
+                ? '已到重置时间但续跑触发接口频率限制（429），已停止自动继续且不会重发请求。请稍后手动核查状态。'
+                : 'ACP 请求触发频率限制（429），已停止执行且不会自动重试。请稍后再试。';
+            } else if (isContextOrBudget) {
+              code = 'ACP_SESSION_LIMIT_EXCEEDED';
+              baseMsg = afterQuotaWait
+                ? '已到重置时间但续跑因上下文或预算上限失败，已停止自动继续。请手动核查当前状态后决定是否新开会话。'
+                : 'ACP 会话达到上下文或预算上限，已停止执行。请手动核查后再试。';
+            } else {
+              code = 'ACP_SESSION_TERMINAL_FAILURE';
+              baseMsg = afterQuotaWait
+                ? '已到重置时间但原会话续跑返回失败，已停止自动继续且不会重发请求。请手动核查当前状态。'
+                : 'ACP 会话返回终止错误，已停止执行。请手动核查错误详情后再试。';
+            }
+
+            const err = new Error(safeDetail ? `${baseMsg}（详情：${safeDetail}）` : baseMsg);
+            err.code = code;
+            err.noColdRetry = true;
+            err.sessionFailureCategory = category || null;
+            err.afterQuotaWait = Boolean(afterQuotaWait);
+            return err;
+          };
+
           try {
-            await entry.connection.prompt({
+            const sessionSnapshot = {
+              child: entry.child,
+              connection: entry.connection,
               sessionId: entry.sessionId,
-              prompt: [{ type: 'text', text: `${ACP_COMPLIANCE_SYSTEM_NOTICE}\n\n${text}` }],
-            });
+              fingerprint: entry.fingerprint,
+            };
+            turnState.promptSessionInfoUpdates = [];
+
+            let promptRes = null;
+            let promptErr = null;
+            try {
+              promptRes = await entry.connection.prompt({
+                sessionId: entry.sessionId,
+                prompt: [{ type: 'text', text: `${ACP_COMPLIANCE_SYSTEM_NOTICE}\n\n${text}` }],
+              });
+            } catch (err) {
+              promptErr = err;
+            }
+
+            const failureSignal = promptErr || (
+              promptRes &&
+              typeof promptRes === 'object' &&
+              promptRes._meta?.jetbrains?.air?.sessionFailure
+                ? promptRes
+                : null
+            );
+
+            if (failureSignal) {
+              const quotaHit = detectCodexQuotaWait(failureSignal, {
+                profile,
+                updates: turnState.promptSessionInfoUpdates,
+                nowMs: nowFn(),
+              });
+
+              if (!quotaHit) {
+                if (promptErr) throw promptErr;
+                const typedErr = buildTypedSessionFailureError(promptRes, { afterQuotaWait: false });
+                if (typedErr) {
+                  clearQuotaWaitProgress();
+                  throw typedErr;
+                }
+              } else {
+                turnState.quotaExhaustedDetected = true;
+
+                if (!Number.isFinite(quotaHit.resetAtMs)) {
+                  clearQuotaWaitProgress();
+                  throw buildCodexQuotaManualError('unknown_reset_time', {
+                    nowMs: nowFn(),
+                  });
+                }
+
+                if (turnState.quotaContinueUsed) {
+                  clearQuotaWaitProgress();
+                  throw buildCodexQuotaManualError('second_exhaustion', {
+                    resetAtMs: quotaHit.resetAtMs,
+                    nowMs: nowFn(),
+                  });
+                }
+
+                const preWaitInvalid = verifyLiveSameSession(sessionSnapshot);
+                if (preWaitInvalid === 'aborted') {
+                  const err = new Error('用户手动停止当前任务');
+                  err.code = 'TURN_CANCELLED';
+                  throw err;
+                }
+                if (preWaitInvalid) {
+                  clearQuotaWaitProgress();
+                  throw buildCodexQuotaManualError(preWaitInvalid, {
+                    resetAtMs: quotaHit.resetAtMs,
+                    nowMs: nowFn(),
+                  });
+                }
+
+                stripTrailingQuotaErrorChunk(failureSignal);
+
+                const resetLabel = formatCodexResetTimeLabel(quotaHit.resetAtMs, { nowMs: nowFn() });
+                const waitingState = buildQuotaWaitState(quotaHit.resetAtMs, 'waiting');
+                turnState.stage = 'quota_wait';
+                turnState.quotaWaitActive = true;
+                pauseWatchdogForQuota();
+                emitProgress({
+                  kind: 'stage',
+                  stage: 'quota_wait',
+                  label: `Codex 额度已达上限，将于 ${resetLabel} 后自动继续…`,
+                  quotaWait: waitingState,
+                });
+
+                logger.info('acp-supervisor', 'Codex quota exhausted; waiting for reset in live session', {
+                  agentId: profile.id,
+                  sessionId: entry.sessionId,
+                  modelId: targetModel,
+                  resetAt: waitingState?.resetAt ?? null,
+                });
+
+                const waitAc = new AbortController();
+                turnState.quotaWaitAbortController = waitAc;
+                try {
+                  await waitForCodexReset(quotaHit.resetAtMs, {
+                    signal: waitAc.signal,
+                    nowFn,
+                    bufferMs: quotaResetBufferMs,
+                    maxChunkMs: quotaWaitChunkMs,
+                  });
+                } catch (waitErr) {
+                  clearQuotaWaitProgress();
+                  if (turnState.manuallyAborted || waitErr?.code === 'TURN_CANCELLED') {
+                    const err = new Error('用户手动停止当前任务');
+                    err.code = 'TURN_CANCELLED';
+                    throw err;
+                  }
+                  if (waitErr?.code === 'CODEX_QUOTA_EXHAUSTED') {
+                    throw waitErr;
+                  }
+                  throw buildCodexQuotaManualError('connection_lost', {
+                    resetAtMs: quotaHit.resetAtMs,
+                    nowMs: nowFn(),
+                    detail: waitErr?.message || '',
+                  });
+                } finally {
+                  if (turnState.quotaWaitAbortController === waitAc) {
+                    turnState.quotaWaitAbortController = null;
+                  }
+                }
+
+                const postWaitInvalid = verifyLiveSameSession(sessionSnapshot);
+                if (postWaitInvalid === 'aborted') {
+                  clearQuotaWaitProgress();
+                  const err = new Error('用户手动停止当前任务');
+                  err.code = 'TURN_CANCELLED';
+                  throw err;
+                }
+                if (postWaitInvalid) {
+                  clearQuotaWaitProgress();
+                  throw buildCodexQuotaManualError(postWaitInvalid, {
+                    resetAtMs: quotaHit.resetAtMs,
+                    nowMs: nowFn(),
+                  });
+                }
+
+                turnState.quotaContinueUsed = true;
+                turnState.stage = 'quota_resuming';
+                const resumingState = buildQuotaWaitState(quotaHit.resetAtMs, 'resuming');
+                emitProgress({
+                  kind: 'stage',
+                  stage: 'quota_resuming',
+                  label: '已到重置时间，正在原会话尝试继续…',
+                  quotaWait: resumingState,
+                });
+
+                logger.info('acp-supervisor', 'Codex quota reset reached; auto-continuing once in same session', {
+                  agentId: profile.id,
+                  sessionId: entry.sessionId,
+                  modelId: targetModel,
+                  resetAt: resumingState?.resetAt ?? null,
+                });
+
+                resumeWatchdogForQuota();
+                turnState.stage = 'awaiting_prompt_response';
+                turnState.promptSessionInfoUpdates = [];
+
+                let contRes = null;
+                let contErr = null;
+                try {
+                  contRes = await entry.connection.prompt({
+                    sessionId: entry.sessionId,
+                    prompt: [{ type: 'text', text: CODEX_CONTINUE_PROMPT }],
+                  });
+                } catch (err) {
+                  contErr = err;
+                }
+
+                const contFailureSignal = contErr || (
+                  contRes &&
+                  typeof contRes === 'object' &&
+                  contRes._meta?.jetbrains?.air?.sessionFailure
+                    ? contRes
+                    : null
+                );
+
+                if (contFailureSignal) {
+                  const secondHit = detectCodexQuotaWait(contFailureSignal, {
+                    profile,
+                    updates: turnState.promptSessionInfoUpdates,
+                    nowMs: nowFn(),
+                  });
+                  if (secondHit) {
+                    clearQuotaWaitProgress();
+                    throw buildCodexQuotaManualError('second_exhaustion', {
+                      resetAtMs: secondHit.resetAtMs,
+                      nowMs: nowFn(),
+                    });
+                  }
+                  if (contErr) {
+                    clearQuotaWaitProgress();
+                    if (typeof contErr === 'object' && contErr !== null) contErr.noColdRetry = true;
+                    throw contErr;
+                  }
+                  const contTypedErr = buildTypedSessionFailureError(contRes, { afterQuotaWait: true });
+                  if (contTypedErr) {
+                    clearQuotaWaitProgress();
+                    throw contTypedErr;
+                  }
+                }
+
+                clearQuotaWaitProgress('prompt_completed', `${profile.name} 已完成原会话续跑`);
+              }
+            }
+
             turnState.stage = 'prompt_completed';
             logger.info('acp-supervisor', 'ACP supervisor prompt completed', {
               agentId: profile.id,
@@ -732,7 +1119,13 @@ export async function withAcpSupervisorSession(
         stderr: entry?.stderrBuf?.slice(-300) || '',
         reusedSession,
       });
-      if (reusedSession && !turnState.manuallyAborted && turnState.receivedChunks === 0) {
+      if (
+        reusedSession &&
+        !turnState.manuallyAborted &&
+        !turnState.quotaExhaustedDetected &&
+        !err?.noColdRetry &&
+        turnState.receivedChunks === 0
+      ) {
         if (warmAcpSessions.get(scopeKey) === entry) warmAcpSessions.delete(scopeKey);
         killWarmEntry(entry);
         entry = null;
@@ -740,6 +1133,11 @@ export async function withAcpSupervisorSession(
       }
       throw err;
     } finally {
+      if (turnState.quotaWaitAbortController) {
+        turnState.quotaWaitAbortController.abort();
+        turnState.quotaWaitAbortController = null;
+      }
+      clearQuotaWaitProgress();
       if (turnState.timer) {
         clearTimeout(turnState.timer);
         turnState.timer = null;
@@ -809,6 +1207,8 @@ export async function planWithAcpSupervisor(goal, team, model, {
   resolvedMentions = [],
   validatePlan,
   timeoutMs = 120000,
+  onProgress = null,
+  quotaWaitOptions = null,
 }) {
   const mentionHint = resolvedMentions.length
     ? `\n用户明确指定的角色/执行者（禁止静默替换，必须出现在 tasks 中）：${resolvedMentions.map(m => `${m.label} -> agentId="${m.agentId}"${m.roleId ? ` (roleId="${m.roleId}")` : ''}`).join('；')}。`
@@ -862,7 +1262,7 @@ export async function planWithAcpSupervisor(goal, team, model, {
       }
     }
     throw new Error('No validated plan');
-  }, { timeoutMs, modelId: model.acpModel ?? null });
+  }, { timeoutMs, modelId: model.acpModel ?? null, onProgress, quotaWaitOptions });
 }
 
 /**
@@ -893,6 +1293,7 @@ export async function handleUserTurnWithAcp({
   timeoutMs = 120000,
   onRegisterLive = null,
   onProgress = null,
+  quotaWaitOptions = null,
 }) {
   const isOrchestration = Boolean(orchestrationMode);
   if (isOrchestration && (!Array.isArray(team) || team.length === 0)) {
@@ -1009,6 +1410,7 @@ export async function handleUserTurnWithAcp({
       onPermissionRequest,
       onRegisterLive,
       onProgress,
+      quotaWaitOptions,
     });
   }
 
@@ -1097,6 +1499,7 @@ export async function handleUserTurnWithAcp({
     onPermissionRequest,
     onRegisterLive,
     onProgress,
+    quotaWaitOptions,
   });
 }
 
@@ -1126,6 +1529,7 @@ export async function followUpWithAcpSupervisor({
   timeoutMs = 120000,
   onRegisterLive = null,
   onProgress = null,
+  quotaWaitOptions = null,
 }) {
   const effInteractionMode = normalizeInteractionMode(interactionMode, DEFAULT_INTERACTION_MODE);
   const isPlanOnly = effInteractionMode === 'plan';
@@ -1250,6 +1654,7 @@ export async function followUpWithAcpSupervisor({
     onPermissionRequest,
     onRegisterLive,
     onProgress,
+    quotaWaitOptions,
   });
 }
 
@@ -1274,6 +1679,8 @@ export async function superviseRunWithAcp({
   interactionMode = undefined,
   onRegisterLive = null,
   onReworkCreated = null,
+  onProgress = null,
+  quotaWaitOptions = null,
 }) {
   let turns = 0;
   let lastSummary = '';
@@ -1431,6 +1838,8 @@ export async function superviseRunWithAcp({
       runtimeMode: runtimeMode ?? DEFAULT_RUNTIME_MODE,
       interactionMode: interactionMode ?? DEFAULT_INTERACTION_MODE,
       onRegisterLive,
+      onProgress,
+      quotaWaitOptions,
     });
 
     const action = decision?.action || 'finish';

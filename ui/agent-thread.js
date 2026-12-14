@@ -34,6 +34,9 @@
     'task.control_pause_requested',
     'task.control_paused',
     'task.control_resumed',
+    'task.quota_waiting',
+    'task.quota_resuming',
+    'task.quota_wait_cleared',
     'artifact.created',
   ]);
 
@@ -169,6 +172,11 @@
       add('rect', { x: 9.2, y: 3.2, width: 2.8, height: 9.6, rx: 0.8 });
     } else if (kind === 'play') {
       add('path', { d: 'M4.5 3.4 12.4 8l-7.9 4.6Z' });
+    } else if (kind === 'clock') {
+      add('circle', { cx: 8, cy: 8, r: 5.5 });
+      add('path', { d: 'M8 4.8v3.4l2.3 1.4' });
+    } else if (kind === 'stop') {
+      add('rect', { x: 4.2, y: 4.2, width: 7.6, height: 7.6, rx: 1.4 });
     }
     return svg;
   }
@@ -370,6 +378,24 @@
             timestamp: ts,
           });
         }
+        continue;
+      }
+
+      if (
+        evt.type === 'task.quota_waiting'
+        || evt.type === 'task.quota_resuming'
+        || evt.type === 'task.quota_wait_cleared'
+      ) {
+        att.entries.push({
+          kind: 'quota_boundary',
+          key: `quota::${att.key}::${evt.type}::${evtKey}`,
+          eventType: evt.type,
+          status: String(payload.status || (evt.type === 'task.quota_resuming' ? 'resuming' : 'waiting')),
+          outcome: String(payload.outcome || ''),
+          resetAt: payload.resetAt || null,
+          reason: payload.reason ? redactDisplayText(String(payload.reason)) : '',
+          timestamp: ts,
+        });
         continue;
       }
 
@@ -654,6 +680,8 @@
     onNavigateToApproval,
     onNavigateToTaskActions,
     onViewDiff,
+    onCancelTaskQuotaWait,
+    onOpenAnalytics,
     formatElapsed,
     deriveTaskVisualStatus,
     formatTaskDisplayName,
@@ -681,6 +709,9 @@
       orderedEvents: [],
       replayedCursor: 0,
       lastHeaderSig: '',
+      lastQuotaBannerSig: '',
+      quotaBannerError: '',
+      quotaCancelInFlightKey: '',
       lastDispatchSig: '',
       lastTodoSig: '',
       lastFooterSig: '',
@@ -842,6 +873,51 @@
 
       header.append(headLeft, headRight);
 
+      // Restrained Codex Quota-Wait Banner (sticky above scroll area; local-clock text-only countdown)
+      const quotaBanner = document.createElement('div');
+      quotaBanner.id = 'agent-thread-quota-banner';
+      quotaBanner.className = 'quota-wait-banner at-quota-banner hidden';
+      quotaBanner.setAttribute('role', 'status');
+      quotaBanner.setAttribute('aria-live', 'polite');
+
+      const quotaMain = document.createElement('div');
+      quotaMain.className = 'quota-wait-main';
+      const quotaIconWrap = document.createElement('span');
+      quotaIconWrap.className = 'quota-wait-icon';
+      quotaIconWrap.append(makeSvg('clock'));
+      const quotaTextWrap = document.createElement('div');
+      quotaTextWrap.className = 'quota-wait-text';
+      const quotaTitle = document.createElement('div');
+      quotaTitle.className = 'quota-wait-title';
+      const quotaDetail = document.createElement('div');
+      quotaDetail.className = 'quota-wait-detail';
+      quotaDetail.dataset.quotaCountdown = '1';
+      const quotaError = document.createElement('div');
+      quotaError.id = 'agent-thread-quota-error';
+      quotaError.className = 'quota-wait-inline-err hidden';
+      quotaTextWrap.append(quotaTitle, quotaDetail, quotaError);
+      quotaMain.append(quotaIconWrap, quotaTextWrap);
+
+      const quotaActions = document.createElement('div');
+      quotaActions.className = 'quota-wait-actions';
+      const quotaCancelBtn = document.createElement('button');
+      quotaCancelBtn.type = 'button';
+      quotaCancelBtn.id = 'agent-thread-quota-cancel-btn';
+      quotaCancelBtn.className = 'btn-danger-ghost small quota-wait-cancel-btn';
+      quotaCancelBtn.title = '取消自动恢复并停止当前子任务（不影响同轮其他子任务）';
+      quotaCancelBtn.append(makeSvg('stop'), document.createTextNode('取消自动恢复（停止当前任务）'));
+      const quotaAnalyticsBtn = document.createElement('button');
+      quotaAnalyticsBtn.type = 'button';
+      quotaAnalyticsBtn.id = 'agent-thread-quota-analytics-btn';
+      quotaAnalyticsBtn.className = 'btn-ghost small quota-wait-stats-btn';
+      quotaAnalyticsBtn.title = '前往统计页查看（不会自动查询额度）';
+      quotaAnalyticsBtn.textContent = '查看额度统计';
+      quotaAnalyticsBtn.addEventListener('click', () => {
+        onOpenAnalytics?.();
+      });
+      quotaActions.append(quotaCancelBtn, quotaAnalyticsBtn);
+      quotaBanner.append(quotaMain, quotaActions);
+
       // Active Todo Strip (in-place Q&A or Approval for THIS task when active)
       const todoHost = document.createElement('div');
       todoHost.id = 'agent-thread-todo-host';
@@ -940,11 +1016,17 @@
         });
       }
 
-      host.replaceChildren(header, todoHost, scrollWrap, footer);
+      host.replaceChildren(header, quotaBanner, todoHost, scrollWrap, footer);
       domBuilt = true;
       refs = {
         host,
         header,
+        quotaBanner,
+        quotaTitle,
+        quotaDetail,
+        quotaError,
+        quotaCancelBtn,
+        quotaAnalyticsBtn,
         backBtn,
         statusDot,
         titleEl,
@@ -1150,9 +1232,14 @@
         : { key: 'unknown', label: '任务不可用', tone: 'muted', dotCls: '', active: false };
       const liveCtrl = controlsController?.getLiveState?.() || null;
       const ctrlMatches = Boolean(liveCtrl && liveCtrl.runId === state.runId && liveCtrl.taskId === state.taskId);
+      const effectiveQuotaWait = (!isHistorical && item?.state === 'RUNNING')
+        ? (root.SuperAgentSidebar?.sanitizeQuotaWait?.(
+          ctrlMatches && liveCtrl?.quotaWait !== undefined ? liveCtrl.quotaWait : item?.quotaWait,
+        ) || null)
+        : null;
       const effectivePauseState = (ctrlMatches && liveCtrl.supported)
         ? liveCtrl.pauseState
-        : (item?.state === 'RUNNING' && item?.attemptState === 'PAUSED' ? 'paused' : 'none');
+        : (!effectiveQuotaWait && item?.state === 'RUNNING' && item?.attemptState === 'PAUSED' ? 'paused' : 'none');
       let status = baseStatus;
       if (effectivePauseState === 'paused') {
         status = { ...baseStatus, key: 'paused', label: '已暂停（轮次边界）', tone: 'warn', dotCls: 'waiting', active: false };
@@ -1160,6 +1247,20 @@
         status = { ...baseStatus, key: 'pause_requested', label: '已请求暂停', tone: 'warn', dotCls: 'running pulse', active: true };
       } else if (effectivePauseState === 'resume_waiting_slot') {
         status = { ...baseStatus, key: 'resume_waiting_slot', label: '等待空位继续', tone: 'info', dotCls: 'queued', active: false };
+      } else if (effectiveQuotaWait) {
+        const pres = root.SuperAgentSidebar?.buildQuotaWaitPresentation?.(effectiveQuotaWait);
+        if (pres) {
+          status = {
+            ...baseStatus,
+            key: `quota_${pres.status}`,
+            label: pres.status === 'waiting'
+              ? '等待 Codex 额度恢复'
+              : (pres.status === 'waiting_slot' ? '等待空位继续' : '已到重置时间，正在继续'),
+            tone: pres.badgeTone,
+            dotCls: pres.dotCls,
+            active: Boolean(pres.activeAnimation),
+          };
+        }
       }
 
       const roleText = item ? formatTaskDisplayName(item) : '子任务会话';
@@ -1234,6 +1335,136 @@
           actionBtns.push(gotoTaskBtn);
         }
         refs.actionsSlot.replaceChildren(...actionBtns);
+      }
+
+      // Render restrained Codex Quota-Wait banner strictly scoped to THIS (runId, taskId, attemptId)
+      if (refs.quotaBanner) {
+        const activeAttemptId = (ctrlMatches && liveCtrl?.attemptId) ? liveCtrl.attemptId : (item?.attemptId || '');
+        const bannerTargetKey = `${state.convId}::${state.runId}::${state.taskId}::${activeAttemptId}`;
+        const bannerSig = effectiveQuotaWait
+          ? JSON.stringify([
+            bannerTargetKey,
+            effectiveQuotaWait.status,
+            effectiveQuotaWait.resetAt || '',
+            state.quotaCancelInFlightKey === bannerTargetKey,
+            state.quotaBannerError || '',
+          ])
+          : 'hidden';
+
+        if (state.lastQuotaBannerSig !== bannerSig) {
+          state.lastQuotaBannerSig = bannerSig;
+          if (!effectiveQuotaWait) {
+            refs.quotaBanner.classList.add('hidden');
+            refs.quotaBanner.classList.remove('is-waiting', 'is-waiting-slot', 'is-resuming');
+            delete refs.quotaDetail.dataset.quotaResetAt;
+            delete refs.quotaDetail.dataset.quotaStatus;
+            refs.quotaError.textContent = '';
+            refs.quotaError.classList.add('hidden');
+            refs.quotaCancelBtn.onclick = null;
+          } else {
+            const pres = root.SuperAgentSidebar?.buildQuotaWaitPresentation?.(effectiveQuotaWait);
+            refs.quotaBanner.classList.remove('hidden', 'is-waiting', 'is-waiting-slot', 'is-resuming');
+            refs.quotaBanner.classList.add(
+              effectiveQuotaWait.status === 'waiting_slot'
+                ? 'is-waiting-slot'
+                : (effectiveQuotaWait.status === 'resuming' ? 'is-resuming' : 'is-waiting'),
+            );
+            refs.quotaTitle.textContent = effectiveQuotaWait.status === 'waiting_slot'
+              ? '排队等待执行空位'
+              : (effectiveQuotaWait.status === 'resuming' ? '正在原会话尝试继续' : '预计重置后自动继续');
+            refs.quotaDetail.dataset.quotaResetAt = effectiveQuotaWait.resetAt || '';
+            refs.quotaDetail.dataset.quotaStatus = effectiveQuotaWait.status;
+            refs.quotaDetail.textContent = pres?.detailText || '等待 Codex 额度重置后尝试自动继续';
+
+            const errText = state.quotaBannerError || '';
+            refs.quotaError.textContent = errText;
+            refs.quotaError.classList.toggle('hidden', !errText);
+
+            const isCancelling = state.quotaCancelInFlightKey === bannerTargetKey;
+            refs.quotaCancelBtn.disabled = isCancelling;
+            const cancelLabel = isCancelling ? '停止中…' : '取消自动恢复（停止当前任务）';
+            const btnLast = refs.quotaCancelBtn.lastChild;
+            if (btnLast && btnLast.nodeType === 3 && btnLast.nodeValue !== cancelLabel) {
+              btnLast.nodeValue = cancelLabel;
+            }
+            const capturedSpec = {
+              convId: state.convId,
+              runId: state.runId,
+              taskId: state.taskId,
+              attemptId: activeAttemptId,
+              expectedVersion: item?.version ?? null,
+              targetKey: bannerTargetKey,
+            };
+            refs.quotaCancelBtn.onclick = async () => {
+              // Strictly verify current target has not switched, expired, or settled before cancelling
+              const liveCtx = resolveCurrentTaskContext();
+              const curItem = liveCtx?.item || null;
+              const curCtrl = controlsController?.getLiveState?.() || null;
+              const curAttempt = (curCtrl && curCtrl.runId === state.runId && curCtrl.taskId === state.taskId && curCtrl.attemptId)
+                ? curCtrl.attemptId
+                : (curItem?.attemptId || '');
+              const curQw = (!liveCtx?.isHistorical && curItem?.state === 'RUNNING')
+                ? (root.SuperAgentSidebar?.sanitizeQuotaWait?.(
+                  curCtrl && curCtrl.runId === state.runId && curCtrl.taskId === state.taskId && curCtrl.quotaWait !== undefined
+                    ? curCtrl.quotaWait
+                    : curItem?.quotaWait,
+                ) || null)
+                : null;
+              if (
+                !liveCtx
+                || liveCtx.isHistorical
+                || !capturedSpec.taskId
+                || !capturedSpec.runId
+                || !capturedSpec.attemptId
+                || state.convId !== capturedSpec.convId
+                || state.runId !== capturedSpec.runId
+                || state.taskId !== capturedSpec.taskId
+                || curItem?.state !== 'RUNNING'
+                || (curAttempt && curAttempt !== capturedSpec.attemptId)
+                || !curQw
+              ) {
+                state.quotaBannerError = '当前等待状态已变化、缺少有效定位或已过期，已拦截取消操作。';
+                state.lastQuotaBannerSig = '';
+                renderNow({ isLiveDelta: false });
+                return;
+              }
+              if (state.quotaCancelInFlightKey === capturedSpec.targetKey) return;
+              state.quotaCancelInFlightKey = capturedSpec.targetKey;
+              state.quotaBannerError = '';
+              state.lastQuotaBannerSig = '';
+              renderNow({ isLiveDelta: false });
+              try {
+                const cancelPayload = {
+                  conversationId: capturedSpec.convId,
+                  runId: capturedSpec.runId,
+                  taskId: capturedSpec.taskId,
+                  attemptId: capturedSpec.attemptId,
+                  expectedVersion: capturedSpec.expectedVersion ?? undefined,
+                  requireQuotaWait: true,
+                };
+                if (typeof onCancelTaskQuotaWait === 'function') {
+                  await onCancelTaskQuotaWait(cancelPayload);
+                } else {
+                  await desktop.cancel(cancelPayload);
+                }
+              } catch (err) {
+                if (state.runId === capturedSpec.runId && state.taskId === capturedSpec.taskId) {
+                  const raw = String(err?.message || '停止失败').replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, '').trim();
+                  state.quotaBannerError = redactDisplayText(raw || '停止失败');
+                }
+              } finally {
+                if (state.quotaCancelInFlightKey === capturedSpec.targetKey) {
+                  state.quotaCancelInFlightKey = '';
+                }
+                state.lastQuotaBannerSig = '';
+                if (isOpen) renderNow({ isLiveDelta: false });
+              }
+            };
+          }
+          try {
+            document.dispatchEvent(new CustomEvent('orca:quota-countdown-sync'));
+          } catch {}
+        }
       }
 
       const hasPendingQuestion = Boolean(
@@ -1779,6 +2010,38 @@
         return node;
       }
 
+      if (entry.kind === 'quota_boundary') {
+        let node = existingNode;
+        if (!node || node.dataset.entryKind !== 'quota_boundary') {
+          node = document.createElement('div');
+          node.className = 'agent-thread-entry agent-thread-control-divider agent-thread-quota-divider';
+          node.dataset.entryKey = entry.key;
+          node.dataset.entryKind = 'quota_boundary';
+          const icon = makeSvg(entry.eventType === 'task.quota_resuming' ? 'play' : 'clock');
+          const txt = document.createElement('span');
+          const localClock = entry.resetAt
+            ? (root.SuperAgentSidebar?.formatQuotaResetLocalDateTime?.(entry.resetAt) || '')
+            : '';
+          if (entry.eventType === 'task.quota_waiting') {
+            txt.textContent = entry.status === 'waiting_slot'
+              ? `已到预计重置时间${localClock ? `（${localClock}）` : ''}，正在等待并发空位`
+              : `Codex 额度已达上限，等待至 ${localClock || '重置时间'} 后尝试自动继续`;
+          } else if (entry.eventType === 'task.quota_resuming') {
+            txt.textContent = '已到重置时间，正在原会话尝试继续未完成工作';
+          } else {
+            const clearedSuffix = entry.reason ? ` · ${entry.reason}` : '';
+            txt.textContent = entry.outcome === 'completed'
+              ? '已结束 Codex 额度等待状态'
+              : `已退出 Codex 额度等待${clearedSuffix}`;
+          }
+          const timeEl = document.createElement('span');
+          timeEl.className = 'agent-thread-time';
+          timeEl.textContent = formatShortTime(entry.timestamp);
+          node.append(icon, txt, timeEl);
+        }
+        return node;
+      }
+
       if (entry.kind === 'retry') {
         let node = existingNode;
         if (!node || node.dataset.entryKind !== 'retry') {
@@ -2084,6 +2347,9 @@
         orderedEvents: [],
         replayedCursor: 0,
         lastHeaderSig: '',
+        lastQuotaBannerSig: '',
+        quotaBannerError: '',
+        quotaCancelInFlightKey: '',
         lastDispatchSig: '',
         lastTodoSig: '',
         lastFooterSig: '',
@@ -2138,6 +2404,15 @@
       if (state.pendingRenderRaf !== null) {
         root.cancelAnimationFrame(state.pendingRenderRaf);
         state.pendingRenderRaf = null;
+      }
+
+      if (refs?.quotaBanner) {
+        refs.quotaBanner.classList.add('hidden');
+        refs.quotaBanner.classList.remove('is-waiting', 'is-waiting-slot', 'is-resuming');
+        delete refs.quotaDetail.dataset.quotaResetAt;
+        delete refs.quotaDetail.dataset.quotaStatus;
+        refs.quotaCancelBtn.onclick = null;
+        try { document.dispatchEvent(new CustomEvent('orca:quota-countdown-sync')); } catch {}
       }
 
       const host = el('agent-thread-reader');

@@ -741,8 +741,13 @@ function clearConversationReplyingState(convId, draftObj = null) {
   replyingConversations.delete(convId);
   replyingStartedAt.delete(convId);
   liveTurnByConv.delete(convId);
+  liveQuotaWaitByConv.delete(convId);
   const target = draftObj || drafts.find(d => d.id === convId) || null;
-  if (target) target.isReplying = false;
+  if (target) {
+    target.isReplying = false;
+    target.quotaWait = null;
+  }
+  scheduleQuotaCountdownTick();
   if (currentView === 'canvas' && conversationCanvas) {
     conversationCanvas.updateLiveStream(convId, null);
   }
@@ -5040,13 +5045,97 @@ function renderApprovals(runDetail) {
 // ===== Concurrent Agent Roster & Per-Agent Execution Process =====
 const LIVE_TASK_PAUSE_STATE_MAX = 200;
 const liveTaskPauseStateByRunTask = new Map();
+const liveTaskQuotaWaitByRunTask = new Map();
+const liveQuotaWaitByConv = new Map();
+let quotaCountdownTimer = null;
+
+function sanitizeQuotaWaitUi(raw) {
+  if (typeof window.SuperAgentSidebar?.sanitizeQuotaWait === 'function') {
+    return window.SuperAgentSidebar.sanitizeQuotaWait(raw);
+  }
+  return null;
+}
+
+function getEffectiveTaskQuotaWait(task) {
+  if (!task || task.state !== 'RUNNING') return null;
+  const liveKey = (task.runId && task.taskId) ? makeRunTaskKey(task.runId, task.taskId) : '';
+  if (liveKey && liveTaskQuotaWaitByRunTask.has(liveKey)) {
+    return sanitizeQuotaWaitUi(liveTaskQuotaWaitByRunTask.get(liveKey));
+  }
+  return sanitizeQuotaWaitUi(task.quotaWait);
+}
+
+function getEffectiveMainQuotaWait(draft) {
+  if (!draft || isViewingHistoricalRun(draft)) return null;
+  if (liveQuotaWaitByConv.has(draft.id)) {
+    return sanitizeQuotaWaitUi(liveQuotaWaitByConv.get(draft.id));
+  }
+  const liveTurn = liveTurnByConv.get(draft.id);
+  if (liveTurn?.quotaWait) {
+    return sanitizeQuotaWaitUi(liveTurn.quotaWait);
+  }
+  return sanitizeQuotaWaitUi(draft.quotaWait);
+}
+
+function refreshQuotaCountdownNodes() {
+  const buildPres = window.SuperAgentSidebar?.buildQuotaWaitPresentation;
+  if (typeof buildPres !== 'function') return { activeCount: 0, hasSubFiveMin: false };
+  const nowMs = Date.now();
+  const nodes = document.querySelectorAll('[data-quota-countdown="1"]');
+  let activeCount = 0;
+  let hasSubFiveMin = false;
+  for (const node of nodes) {
+    if (!node || !node.isConnected) continue;
+    const status = node.dataset.quotaStatus || '';
+    if (!status) continue;
+    if (node.closest('.hidden')) continue;
+    activeCount += 1;
+    const resetAt = node.dataset.quotaResetAt || null;
+    const pres = buildPres({ provider: 'codex', resetAt, status }, nowMs);
+    if (!pres) continue;
+    const prefix = node.dataset.quotaPrefix || '';
+    const nextText = prefix ? `${prefix}${pres.detailText}` : pres.detailText;
+    if (node.textContent !== nextText) {
+      node.textContent = nextText;
+    }
+    if (status === 'waiting' && resetAt) {
+      const targetMs = Date.parse(resetAt);
+      if (Number.isFinite(targetMs) && targetMs - nowMs <= 5 * 60_000 && targetMs - nowMs > -60_000) {
+        hasSubFiveMin = true;
+      }
+    }
+  }
+  return { activeCount, hasSubFiveMin };
+}
+
+function scheduleQuotaCountdownTick() {
+  if (quotaCountdownTimer) {
+    clearTimeout(quotaCountdownTimer);
+    quotaCountdownTimer = null;
+  }
+  const { activeCount, hasSubFiveMin } = refreshQuotaCountdownNodes();
+  if (activeCount <= 0) return;
+  const delayMs = hasSubFiveMin ? 1000 : 15_000;
+  quotaCountdownTimer = setTimeout(() => {
+    quotaCountdownTimer = null;
+    scheduleQuotaCountdownTick();
+  }, delayMs);
+}
+
+document.addEventListener('orca:quota-countdown-sync', () => scheduleQuotaCountdownTick());
+window.addEventListener('focus', () => scheduleQuotaCountdownTick());
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) scheduleQuotaCountdownTick();
+});
 
 function getEffectiveTaskPauseState(task) {
   if (!task || task.state !== 'RUNNING') return 'none';
   const liveKey = (task.runId && task.taskId) ? makeRunTaskKey(task.runId, task.taskId) : '';
   const liveRec = liveKey ? liveTaskPauseStateByRunTask.get(liveKey) : null;
   if (liveRec?.state === 'resume_waiting_slot') return 'resume_waiting_slot';
-  if (task.attemptState === 'PAUSED' || task.pauseState === 'paused' || liveRec?.state === 'paused') return 'paused';
+  if (task.pauseState === 'paused' || liveRec?.state === 'paused') return 'paused';
+  if (getEffectiveTaskQuotaWait(task)) return 'none';
+  if (task.attemptState === 'PAUSED') return 'paused';
   if (task.pauseState === 'pause_requested' || liveRec?.state === 'pause_requested') return 'pause_requested';
   if (typeof window.SuperAgentSidebar?.resolveTaskPauseState === 'function') {
     return window.SuperAgentSidebar.resolveTaskPauseState(task);
@@ -5061,12 +5150,35 @@ function syncLivePauseStatesIntoTasks(tasks, fallbackRunId = '') {
     const rid = t.runId || fallbackRunId || '';
     const key = rid ? makeRunTaskKey(rid, t.taskId) : '';
     const liveRec = key ? liveTaskPauseStateByRunTask.get(key) : null;
+    const serverQw = sanitizeQuotaWaitUi(t.quotaWait);
     if (t.state !== 'RUNNING') {
-      if (key) liveTaskPauseStateByRunTask.delete(key);
+      if (key) {
+        liveTaskPauseStateByRunTask.delete(key);
+        liveTaskQuotaWaitByRunTask.delete(key);
+      }
       t.pauseState = 'none';
+      t.quotaWait = null;
       continue;
     }
-    if (t.attemptState === 'PAUSED') {
+    if (serverQw) {
+      t.quotaWait = serverQw;
+      if (key) {
+        liveTaskQuotaWaitByRunTask.set(key, { ...serverQw, attemptId: t.attemptId || null, updatedAt: Date.now() });
+        evictBoundedMap(liveTaskQuotaWaitByRunTask, LIVE_TASK_PAUSE_STATE_MAX);
+      }
+    } else if (key && liveTaskQuotaWaitByRunTask.has(key)) {
+      const liveQw = liveTaskQuotaWaitByRunTask.get(key);
+      if (t.attemptState !== 'PAUSED' && liveQw?.status !== 'resuming') {
+        liveTaskQuotaWaitByRunTask.delete(key);
+        t.quotaWait = null;
+      } else {
+        t.quotaWait = sanitizeQuotaWaitUi(liveQw);
+      }
+    } else {
+      t.quotaWait = null;
+    }
+
+    if (t.attemptState === 'PAUSED' && !t.quotaWait) {
       if (liveRec?.state === 'resume_waiting_slot') {
         t.pauseState = 'resume_waiting_slot';
       } else {
@@ -5083,6 +5195,52 @@ function syncLivePauseStatesIntoTasks(tasks, fallbackRunId = '') {
     }
   }
   return tasks;
+}
+
+function applyLiveTaskQuotaWaitState(runId, taskId, nextQuotaWait, { attemptId = null } = {}) {
+  if (!taskId) return null;
+  const owner = drafts.find(d =>
+    (runId && (d.runId === runId || (Array.isArray(d.plan) && d.plan.some(t => t && t.runId === runId))))
+    || (Array.isArray(d.plan) && d.plan.some(t => t && t.taskId === taskId)),
+  ) || null;
+  const effectiveRunId = runId || owner?.plan?.find(t => t && t.taskId === taskId)?.runId || owner?.runId || '';
+  const key = effectiveRunId ? makeRunTaskKey(effectiveRunId, taskId) : '';
+  const cleanQw = sanitizeQuotaWaitUi(nextQuotaWait);
+
+  if (key) {
+    if (!cleanQw) {
+      liveTaskQuotaWaitByRunTask.delete(key);
+    } else {
+      liveTaskQuotaWaitByRunTask.delete(key);
+      liveTaskQuotaWaitByRunTask.set(key, {
+        ...cleanQw,
+        attemptId: attemptId || null,
+        updatedAt: Date.now(),
+      });
+      evictBoundedMap(liveTaskQuotaWaitByRunTask, LIVE_TASK_PAUSE_STATE_MAX);
+    }
+  }
+
+  const patchTaskList = list => {
+    if (!Array.isArray(list)) return;
+    const t = list.find(item => item && item.taskId === taskId);
+    if (!t) return;
+    if (t.state !== 'RUNNING' || !cleanQw) {
+      t.quotaWait = null;
+      return;
+    }
+    t.quotaWait = cleanQw;
+    if (attemptId && !t.attemptId) t.attemptId = attemptId;
+    if (cleanQw.status === 'waiting' || cleanQw.status === 'waiting_slot') {
+      t.pauseState = 'none';
+    }
+  };
+
+  if (inspectedRunOverride?.runId === effectiveRunId) patchTaskList(inspectedRunOverride.tasks);
+  if (activeRunDetail?.runId === effectiveRunId) patchTaskList(activeRunDetail.tasks);
+  if (owner?.plan) patchTaskList(owner.plan);
+  scheduleQuotaCountdownTick();
+  return owner;
 }
 
 function applyLiveTaskPauseState(runId, taskId, nextState, { pausedAt = null } = {}) {
@@ -5140,6 +5298,12 @@ function taskDotInfo(stateOrTask) {
     if (ps === 'paused') return { cls: 'waiting', active: false };
     if (ps === 'resume_waiting_slot') return { cls: 'queued', active: false };
     if (ps === 'pause_requested') return { cls: 'running pulse', active: true };
+    const qw = getEffectiveTaskQuotaWait(stateOrTask);
+    if (qw) {
+      const pres = window.SuperAgentSidebar?.buildQuotaWaitPresentation?.(qw);
+      if (pres) return { cls: pres.dotCls, active: Boolean(pres.activeAnimation) };
+      return { cls: 'waiting', active: false };
+    }
   }
   if (state === 'RUNNING' || state === 'CANCEL_REQUESTED' || state === 'WAITING_AGENT') {
     return { cls: 'running pulse', active: true };
@@ -5601,6 +5765,21 @@ function deriveTaskVisualStatus(item, allTasks = [], runDetail = null, draft = n
         dotCls: 'running pulse',
         active: true,
         note: '已请求暂停，当前轮次结束后生效',
+      };
+    }
+    const quotaWait = getEffectiveTaskQuotaWait(item);
+    if (quotaWait) {
+      const pres = window.SuperAgentSidebar?.buildQuotaWaitPresentation?.(quotaWait);
+      return {
+        key: `quota_${quotaWait.status}`,
+        label: pres?.shortBadge || '等待额度',
+        tone: pres?.badgeTone || 'warn',
+        nodeKind: quotaWait.status === 'waiting_slot' ? 'queued' : (quotaWait.status === 'resuming' ? 'running' : 'waiting'),
+        cardTone: quotaWait.status === 'waiting_slot' ? 'queued' : (quotaWait.status === 'resuming' ? 'running' : 'waiting'),
+        dotCls: pres?.dotCls || 'waiting',
+        active: Boolean(pres?.activeAnimation),
+        note: pres?.detailText || '等待 Codex 额度恢复',
+        quotaWait,
       };
     }
     const label = item.kind === 'review' ? '审查中' : (item.state === 'WAITING_AGENT' ? '等待 Agent' : '执行中');
@@ -6219,17 +6398,36 @@ function reconcileTaskActions(actions, item, draft, runDetail = null, { includeI
     }
 
     if (item?.taskId && item.state === 'RUNNING') {
+      const qw = getEffectiveTaskQuotaWait(item);
       specs.push({
         key: 'stop',
         cls: 'btn-danger-ghost small',
-        label: '停止任务',
+        label: qw ? '取消自动恢复（停止任务）' : '停止任务',
         handler: async btn => {
           const curItem = btn._u1Item;
           const curDraft = btn._u1Draft;
           if (!curItem?.taskId || isViewingHistoricalRun(curDraft)) return;
+          const curQw = getEffectiveTaskQuotaWait(curItem);
           btn.disabled = true;
-          try { await window.desktop.cancel(curItem.taskId); }
-          catch (err) { if (curDraft) curDraft.error = `停止失败：${err.message}`; }
+          try {
+            if (curQw) {
+              if (!curItem.runId || !curItem.attemptId) {
+                if (curDraft) curDraft.error = '缺少有效的任务或执行轮次标识，已拦截取消操作。';
+                return;
+              }
+              await window.desktop.cancel({
+                conversationId: curDraft?.id || '',
+                runId: curItem.runId,
+                taskId: curItem.taskId,
+                attemptId: curItem.attemptId,
+                expectedVersion: curItem.version,
+                requireQuotaWait: true,
+              });
+            } else {
+              await window.desktop.cancel(curItem.taskId);
+            }
+          }
+          catch (err) { if (curDraft) curDraft.error = `停止失败：${cleanIpcError(err)}`; }
           await refreshActiveRun();
         },
       });
@@ -11076,9 +11274,16 @@ function deriveExecSummaryPresentation({ draft, tasks, runId, runDetail, progres
   }
 
   const runningTasks = tasks.filter(t => ['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED'].includes(t?.state));
+  const quotaWaitingTasks = runningTasks.filter(t => {
+    const qw = getEffectiveTaskQuotaWait(t);
+    return Boolean(qw && (qw.status === 'waiting' || qw.status === 'waiting_slot'));
+  });
   const activeRunningTasks = runningTasks.filter(t => {
     const ps = getEffectiveTaskPauseState(t);
-    return ps !== 'paused' && ps !== 'resume_waiting_slot';
+    if (ps === 'paused' || ps === 'resume_waiting_slot') return false;
+    const qw = getEffectiveTaskQuotaWait(t);
+    if (qw && (qw.status === 'waiting' || qw.status === 'waiting_slot')) return false;
+    return true;
   });
   const pausedTasks = runningTasks.filter(t => getEffectiveTaskPauseState(t) === 'paused');
   const resumeWaitingTasks = runningTasks.filter(t => getEffectiveTaskPauseState(t) === 'resume_waiting_slot');
@@ -11232,6 +11437,24 @@ function deriveExecSummaryPresentation({ draft, tasks, runId, runDetail, progres
     expandedLabel = isPauseReqOnly
       ? (total > 1 ? `执行摘要 · 已请求暂停 · ${total} 个任务` : '执行摘要 · 已请求暂停')
       : (total > 1 ? `执行摘要 · ${total} 个任务` : '执行摘要 · 运行中');
+  } else if (!wf && quotaWaitingTasks.length > 0) {
+    const firstQwTask = quotaWaitingTasks[0];
+    const firstQw = getEffectiveTaskQuotaWait(firstQwTask);
+    const isSlot = firstQw?.status === 'waiting_slot';
+    const actor = firstQwTask?.roleName ? `@${firstQwTask.roleName}` : (firstQwTask?.agent || '执行任务');
+    const localTime = firstQw?.resetAt ? (window.SuperAgentSidebar?.formatQuotaResetLocalDateTime?.(firstQw.resetAt) || '') : '';
+    const failNote = failedTasks.length > 0 ? ` · ${failedTasks.length} 项异常` : '';
+    const countNote = total > 1 ? ` · ${total} 个任务` : '';
+    fullHeadline = quotaWaitingTasks.length > 1
+      ? `${quotaWaitingTasks.length} 项任务等待 Codex 额度恢复${failNote}${countNote}`
+      : (isSlot
+        ? `${actor} 已到重置时间，等待并发空位${failNote}${countNote}`
+        : `${actor} 等待 Codex 额度恢复${localTime ? `（预计 ${localTime}）` : ''}${failNote}${countNote}`);
+    fullTitle = fullHeadline;
+    dotCls = isSlot ? 'roster-dot queued' : 'roster-dot waiting';
+    tone = isSlot ? 'info' : 'warn';
+    cta = null;
+    expandedLabel = total > 1 ? `执行摘要 · ${isSlot ? '等待空位' : '等待额度'} · ${total} 个任务` : `执行摘要 · ${isSlot ? '等待空位' : '等待额度'}`;
   } else if (!wf && pausedTasks.length > 0) {
     const firstPaused = pausedTasks[0];
     const actor = firstPaused?.roleName ? `@${firstPaused.roleName}` : (firstPaused?.agent || '执行任务');
@@ -12823,13 +13046,21 @@ function syncPipelineHeaderAndControls(tasks, runId, runDetail, draft = null) {
   const readyCount = tasks.filter(t => t.state === 'READY' && t.kind !== 'merge').length;
   const blockedCount = tasks.filter(t => t.state === 'BLOCKED').length;
   const runningTasks = tasks.filter(t => ['RUNNING', 'CANCEL_REQUESTED', 'WAITING_AGENT'].includes(t.state));
+  const quotaWaitingTasks = runningTasks.filter(t => {
+    const qw = getEffectiveTaskQuotaWait(t);
+    return Boolean(qw && (qw.status === 'waiting' || qw.status === 'waiting_slot'));
+  });
   const activeRunningTasks = runningTasks.filter(t => {
     const ps = getEffectiveTaskPauseState(t);
-    return ps !== 'paused' && ps !== 'resume_waiting_slot';
+    if (ps === 'paused' || ps === 'resume_waiting_slot') return false;
+    const qw = getEffectiveTaskQuotaWait(t);
+    if (qw && (qw.status === 'waiting' || qw.status === 'waiting_slot')) return false;
+    return true;
   });
   const pausedTasks = runningTasks.filter(t => getEffectiveTaskPauseState(t) === 'paused');
   const resumeWaitingTasks = runningTasks.filter(t => getEffectiveTaskPauseState(t) === 'resume_waiting_slot');
   const activeRunningCount = activeRunningTasks.length;
+  const quotaWaitingCount = quotaWaitingTasks.length;
   const pausedCount = pausedTasks.length;
   const resumeWaitingCount = resumeWaitingTasks.length;
   const runningCount = runningTasks.length;
@@ -12860,7 +13091,7 @@ function syncPipelineHeaderAndControls(tasks, runId, runDetail, draft = null) {
   if (orb) {
     orb.className = 'pipeline-orb';
     if (activeRunningCount > 0 || workflowRunning) orb.classList.add('running');
-    else if (pausedCount > 0 || hasPendingApproval || hasPendingQuestion || isRepairLimitReached) orb.classList.add('waiting');
+    else if (quotaWaitingCount > 0 || pausedCount > 0 || hasPendingApproval || hasPendingQuestion || isRepairLimitReached) orb.classList.add('waiting');
     else if (resumeWaitingCount > 0 || hasQueuedSlot) orb.classList.add('waiting');
     else if (completionBlocker && hasNoRunnableWork) orb.classList.add(completionBlocker.kind === 'review_failed' ? 'failed' : 'waiting');
     else if (isRunCompleted || allTasksDone) orb.classList.add('done');
@@ -12874,6 +13105,11 @@ function syncPipelineHeaderAndControls(tasks, runId, runDetail, draft = null) {
       titleEl.textContent = allPauseReq
         ? `已请求暂停 · 已完成 ${doneCount}/${tasks.length}`
         : `执行中 · 已完成 ${doneCount}/${tasks.length}`;
+    } else if (quotaWaitingCount > 0) {
+      const allSlot = quotaWaitingTasks.every(t => getEffectiveTaskQuotaWait(t)?.status === 'waiting_slot');
+      titleEl.textContent = allSlot
+        ? `等待空位继续 · 已完成 ${doneCount}/${tasks.length}`
+        : `等待 Codex 额度恢复 · 已完成 ${doneCount}/${tasks.length}`;
     } else if (pausedCount > 0) {
       titleEl.textContent = `已暂停 · 已完成 ${doneCount}/${tasks.length}`;
     } else if (resumeWaitingCount > 0) {
@@ -12935,10 +13171,14 @@ function syncPipelineHeaderAndControls(tasks, runId, runDetail, draft = null) {
           ? `${activeNames || `${activeRunningCount} 个任务`} 已请求暂停，本轮结束后生效`
           : (activeNames ? `正在运行 ${activeNames}` : `${activeRunningCount} 个执行中`),
       ];
+      if (quotaWaitingCount > 0) parts.push(`${quotaWaitingCount} 个等待额度`);
       if (pausedCount > 0) parts.push(`${pausedCount} 个已暂停`);
       if (hasQueuedSlot) parts.push(`${queuedSlotTasks.length} 个已答复等待空位`);
       if (workflowRunning) parts.push('监督循环运行中');
       metaEl.textContent = parts.join(' · ');
+    } else if (quotaWaitingCount > 0) {
+      const qNames = quotaWaitingTasks.map(t => formatTaskDisplayName(t)).slice(0, 2).join('、');
+      metaEl.textContent = `${flowLabel} · ${qNames || `${quotaWaitingCount} 个任务`} 正在等待 Codex 额度重置，可点击对应任务查看详情或取消自动恢复`;
     } else if (pausedCount > 0) {
       const pausedNames = pausedTasks.map(t => formatTaskDisplayName(t)).slice(0, 2).join('、');
       metaEl.textContent = `${flowLabel} · ${pausedNames || `${pausedCount} 个任务`} 已在轮次边界暂停，可进入会话继续或补充要求`;
@@ -13247,17 +13487,37 @@ function getRowQuickActionSpec(item, draft, runDetail, isHistorical = false) {
       };
     }
     if (item.taskId && item.state === 'RUNNING') {
+      const qw = getEffectiveTaskQuotaWait(item);
       return {
         key: 'stop',
         cls: 'btn-danger-ghost small pipeline-row-action',
-        label: '停止',
+        label: qw ? '取消恢复并停止' : '停止',
+        title: qw ? '取消自动恢复并停止该子任务（不影响同轮其他子任务）' : '停止该子任务',
         handler: async btn => {
           const curItem = btn._u1Item;
           const curDraft = btn._u1Draft;
           if (!curItem?.taskId || isViewingHistoricalRun(curDraft)) return;
+          const curQw = getEffectiveTaskQuotaWait(curItem);
           btn.disabled = true;
-          try { await window.desktop.cancel(curItem.taskId); }
-          catch (err) { if (curDraft) curDraft.error = `停止失败：${err.message}`; }
+          try {
+            if (curQw) {
+              if (!curItem.runId || !curItem.attemptId) {
+                if (curDraft) curDraft.error = '缺少有效的任务或执行轮次标识，已拦截取消操作。';
+                return;
+              }
+              await window.desktop.cancel({
+                conversationId: curDraft?.id || '',
+                runId: curItem.runId,
+                taskId: curItem.taskId,
+                attemptId: curItem.attemptId,
+                expectedVersion: curItem.version,
+                requireQuotaWait: true,
+              });
+            } else {
+              await window.desktop.cancel(curItem.taskId);
+            }
+          }
+          catch (err) { if (curDraft) curDraft.error = `停止失败：${cleanIpcError(err)}`; }
           await refreshActiveRun();
         },
       };
@@ -13492,15 +13752,28 @@ function patchPipelineItemElement(wrap, item, { allTasks, draft, runDetail, isEx
   refs.oneliner.dataset.taskSnippet = item.taskId || '';
   refs.oneliner.dataset.runId = runId;
   refs.oneliner.dataset.convId = convId;
-  const liveSummary = getTaskLiveText(item).trim().split('\n').pop();
-  const nextSnippet = status.active && liveSummary
-    ? liveSummary.slice(0, 110)
-    : (status.active && item.latestTool
-      ? `正在执行：${item.latestTool}`.slice(0, 110)
-      : (status.key === 'answered_waiting_slot'
-        ? (status.note || '已答复，等待并发空位继续')
-        : extractPipelineOneliner(item.objective || item.task || '')));
-  if (refs.oneliner.textContent !== nextSnippet) refs.oneliner.textContent = nextSnippet;
+  const rowQuotaWait = !isHistorical ? getEffectiveTaskQuotaWait(item) : null;
+  if (rowQuotaWait) {
+    const pres = window.SuperAgentSidebar?.buildQuotaWaitPresentation?.(rowQuotaWait);
+    refs.oneliner.dataset.quotaCountdown = '1';
+    refs.oneliner.dataset.quotaResetAt = rowQuotaWait.resetAt || '';
+    refs.oneliner.dataset.quotaStatus = rowQuotaWait.status;
+    const nextText = pres?.detailText || '等待 Codex 额度恢复';
+    if (refs.oneliner.textContent !== nextText) refs.oneliner.textContent = nextText;
+  } else {
+    delete refs.oneliner.dataset.quotaCountdown;
+    delete refs.oneliner.dataset.quotaResetAt;
+    delete refs.oneliner.dataset.quotaStatus;
+    const liveSummary = getTaskLiveText(item).trim().split('\n').pop();
+    const nextSnippet = status.active && liveSummary
+      ? liveSummary.slice(0, 110)
+      : (status.active && item.latestTool
+        ? `正在执行：${item.latestTool}`.slice(0, 110)
+        : (status.key === 'answered_waiting_slot'
+          ? (status.note || '已答复，等待并发空位继续')
+          : extractPipelineOneliner(item.objective || item.task || '')));
+    if (refs.oneliner.textContent !== nextSnippet) refs.oneliner.textContent = nextSnippet;
+  }
 
   const stateSig = JSON.stringify([status.key, status.label, status.nodeKind, item.startedAt || '', item.endedAt || '', status.active]);
   if (refs.lastStateSig !== stateSig) {
@@ -15825,7 +16098,11 @@ async function deleteConversationFromSidebar(draft, anchorBtn = null) {
           for (const k of [...liveTaskPauseStateByRunTask.keys()]) {
             if (k.startsWith(prefix)) liveTaskPauseStateByRunTask.delete(k);
           }
+          for (const k of [...liveTaskQuotaWaitByRunTask.keys()]) {
+            if (k.startsWith(prefix)) liveTaskQuotaWaitByRunTask.delete(k);
+          }
         }
+        liveQuotaWaitByConv.delete(draft.id);
 
         for (const item of drafts) {
           if (item.parentConversationId === draft.id) {
@@ -18571,10 +18848,81 @@ function ensureLiveTurnState(conversationId) {
       thought: '',
       replyText: '',
       thoughtOpen: true,
+      quotaWait: null,
+      quotaWaitLabel: '',
     };
     liveTurnByConv.set(conversationId, state);
   }
   return state;
+}
+
+function makeQuotaSvgIcon(kind) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('class', 'ico');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('aria-hidden', 'true');
+  const add = (tag, attrs) => {
+    const n = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v));
+    svg.append(n);
+  };
+  if (kind === 'clock') {
+    add('circle', { cx: 8, cy: 8, r: 5.5 });
+    add('path', { d: 'M8 4.8v3.4l2.3 1.4' });
+  } else if (kind === 'stop') {
+    add('rect', { x: 4.2, y: 4.2, width: 7.6, height: 7.6, rx: 1.4 });
+  }
+  return svg;
+}
+
+async function syncLiveMainQuotaWaitStatesOnce() {
+  if (typeof window.desktop?.getMainQuotaWaitStates !== 'function') return [];
+  try {
+    const entries = await window.desktop.getMainQuotaWaitStates();
+    if (!Array.isArray(entries)) return [];
+    const seenConvIds = new Set();
+    for (const item of entries) {
+      if (!item || typeof item !== 'object' || !item.conversationId) continue;
+      const cleanQw = sanitizeQuotaWaitUi(item);
+      if (!cleanQw || !cleanQw.waitId) continue;
+      seenConvIds.add(item.conversationId);
+      const existing = liveQuotaWaitByConv.get(item.conversationId) || null;
+      if (existing?.seq && cleanQw.seq && cleanQw.seq < existing.seq) continue;
+      liveQuotaWaitByConv.set(item.conversationId, {
+        ...cleanQw,
+        runId: item.runId || cleanQw.runId || null,
+        label: typeof item.label === 'string' ? item.label : '',
+        updatedAt: Date.now(),
+      });
+      const st = ensureLiveTurnState(item.conversationId);
+      st.quotaWait = cleanQw;
+      st.quotaWaitLabel = typeof item.label === 'string' ? item.label : '';
+      const targetDraft = drafts.find(d => d.id === item.conversationId);
+      if (targetDraft) targetDraft.quotaWait = cleanQw;
+    }
+    for (const [convId, prev] of [...liveQuotaWaitByConv.entries()]) {
+      if (!seenConvIds.has(convId) && prev?.waitId) {
+        liveQuotaWaitByConv.delete(convId);
+        const st = liveTurnByConv.get(convId);
+        if (st) {
+          st.quotaWait = null;
+          st.quotaWaitLabel = '';
+        }
+        const targetDraft = drafts.find(d => d.id === convId);
+        if (targetDraft) targetDraft.quotaWait = null;
+      }
+    }
+    const cur = currentDraft();
+    if (cur) {
+      renderLiveConversationTurn(cur);
+      renderExecSummaryAndAlerts(cur, getDisplayedRunTasks(cur), getDisplayedRunId(cur));
+    }
+    scheduleSidebarRender();
+    scheduleQuotaCountdownTick();
+    return entries;
+  } catch {
+    return [];
+  }
 }
 
 function applyLiveStreamEvent(evt) {
@@ -18588,8 +18936,65 @@ function applyLiveStreamEvent(evt) {
     state.stageLabel = '正在重新整理响应…';
     return;
   }
-  if (evt.kind === 'stage' && typeof evt.label === 'string' && evt.label.trim()) {
-    state.stageLabel = evt.label.trim();
+  if (evt.kind === 'stage') {
+    if ('quotaWait' in evt) {
+      const targetDraft = drafts.find(d => d.id === evt.conversationId);
+      const existing = liveQuotaWaitByConv.get(evt.conversationId) || null;
+      const cleanQw = sanitizeQuotaWaitUi(evt.quotaWait);
+
+      if (cleanQw) {
+        // Reject stale or out-of-order active quotaWait events (old seq or non-latest historical run)
+        if (existing?.seq && cleanQw.seq && cleanQw.seq < existing.seq) {
+          return;
+        }
+        const incomingRunId = evt.runId || cleanQw.runId || null;
+        const latestRunId = targetDraft ? getLatestConversationRunId(targetDraft) : null;
+        if (incomingRunId && latestRunId && incomingRunId !== latestRunId && existing?.runId === latestRunId) {
+          return;
+        }
+        const mergedQw = {
+          ...cleanQw,
+          runId: incomingRunId,
+        };
+        state.quotaWait = mergedQw;
+        state.quotaWaitLabel = typeof evt.label === 'string' ? evt.label.trim() : '';
+        state.quotaWaitError = '';
+        liveQuotaWaitByConv.set(evt.conversationId, {
+          ...mergedQw,
+          label: state.quotaWaitLabel,
+          updatedAt: Date.now(),
+        });
+        if (targetDraft) targetDraft.quotaWait = mergedQw;
+      } else {
+        // Reject late-arriving old clear events whose clearedWaitId or turnId does NOT match the active wait!
+        const clearedWaitId = typeof evt.clearedWaitId === 'string' && evt.clearedWaitId.trim() ? evt.clearedWaitId.trim() : null;
+        const clearedTurnId = typeof evt.turnId === 'string' && evt.turnId.trim() ? evt.turnId.trim() : null;
+        if (existing) {
+          if (clearedWaitId && existing.waitId && clearedWaitId !== existing.waitId) {
+            return;
+          }
+          if (clearedTurnId && existing.turnId && clearedTurnId !== existing.turnId) {
+            return;
+          }
+          if (!clearedWaitId && !clearedTurnId && existing.waitId && evt.runId && existing.runId && evt.runId !== existing.runId) {
+            return;
+          }
+        }
+        state.quotaWait = null;
+        state.quotaWaitLabel = '';
+        state.quotaWaitError = '';
+        liveQuotaWaitByConv.delete(evt.conversationId);
+        if (targetDraft) targetDraft.quotaWait = null;
+      }
+      scheduleSidebarRender();
+      scheduleQuotaCountdownTick();
+      if (targetDraft && currentDraft()?.id === targetDraft.id) {
+        renderExecSummaryAndAlerts(targetDraft, getDisplayedRunTasks(targetDraft), getDisplayedRunId(targetDraft));
+      }
+    }
+    if (typeof evt.label === 'string' && evt.label.trim()) {
+      state.stageLabel = evt.label.trim();
+    }
     return;
   }
   if (evt.kind === 'thought' && typeof evt.delta === 'string') {
@@ -18711,6 +19116,51 @@ function ensureLiveTurnDomSkeleton(box) {
   elapsed.className = 'live-turn-elapsed';
   head.append(dot, stage, elapsed);
 
+  // Restrained main-session Codex Quota-Wait Card (local-clock text-only countdown)
+  const quotaCard = document.createElement('div');
+  quotaCard.id = 'live-turn-quota-card';
+  quotaCard.className = 'quota-wait-banner live-quota-card hidden';
+  quotaCard.setAttribute('role', 'status');
+  quotaCard.setAttribute('aria-live', 'polite');
+
+  const quotaMain = document.createElement('div');
+  quotaMain.className = 'quota-wait-main';
+  const quotaIconWrap = document.createElement('span');
+  quotaIconWrap.className = 'quota-wait-icon';
+  quotaIconWrap.append(makeQuotaSvgIcon('clock'));
+  const quotaTextWrap = document.createElement('div');
+  quotaTextWrap.className = 'quota-wait-text';
+  const quotaTitle = document.createElement('div');
+  quotaTitle.className = 'quota-wait-title';
+  const quotaDetail = document.createElement('div');
+  quotaDetail.className = 'quota-wait-detail';
+  quotaDetail.dataset.quotaCountdown = '1';
+  const quotaError = document.createElement('div');
+  quotaError.id = 'live-turn-quota-error';
+  quotaError.className = 'quota-wait-inline-err hidden';
+  quotaTextWrap.append(quotaTitle, quotaDetail, quotaError);
+  quotaMain.append(quotaIconWrap, quotaTextWrap);
+
+  const quotaActions = document.createElement('div');
+  quotaActions.className = 'quota-wait-actions';
+  const quotaCancelBtn = document.createElement('button');
+  quotaCancelBtn.type = 'button';
+  quotaCancelBtn.id = 'live-quota-cancel-btn';
+  quotaCancelBtn.className = 'btn-danger-ghost small quota-wait-cancel-btn';
+  quotaCancelBtn.title = '取消自动恢复并停止当前主会话任务';
+  quotaCancelBtn.append(makeQuotaSvgIcon('stop'), document.createTextNode('取消自动恢复（停止当前任务）'));
+  const quotaAnalyticsBtn = document.createElement('button');
+  quotaAnalyticsBtn.type = 'button';
+  quotaAnalyticsBtn.id = 'live-quota-analytics-btn';
+  quotaAnalyticsBtn.className = 'btn-ghost small quota-wait-stats-btn';
+  quotaAnalyticsBtn.title = '前往统计页查看（不会自动查询额度）';
+  quotaAnalyticsBtn.textContent = '查看额度统计';
+  quotaAnalyticsBtn.addEventListener('click', () => {
+    switchView('analytics');
+  });
+  quotaActions.append(quotaCancelBtn, quotaAnalyticsBtn);
+  quotaCard.append(quotaMain, quotaActions);
+
   const worklogSlot = document.createElement('div');
   worklogSlot.className = 'live-worklog-slot hidden';
 
@@ -18743,9 +19193,16 @@ function ensureLiveTurnDomSkeleton(box) {
   cursor.setAttribute('aria-hidden', 'true');
   bodyWrap.append(bodyMd, placeholder, cursor);
 
-  box.replaceChildren(head, worklogSlot, stepsSlot, thoughtDetails, bodyWrap);
+  box.replaceChildren(head, quotaCard, worklogSlot, stepsSlot, thoughtDetails, bodyWrap);
+  box._dotEl = dot;
   box._stageEl = stage;
   box._elapsedEl = elapsed;
+  box._quotaCard = quotaCard;
+  box._quotaTitleEl = quotaTitle;
+  box._quotaDetailEl = quotaDetail;
+  box._quotaErrorEl = quotaError;
+  box._quotaCancelBtn = quotaCancelBtn;
+  box._lastQuotaSig = '';
   box._worklogSlot = worklogSlot;
   box._stepsSlot = stepsSlot;
   box._thoughtDetails = thoughtDetails;
@@ -18766,6 +19223,25 @@ function resetLiveTurnDomSkeleton(box) {
   cancelLiveTurnScrollFollow();
   if (!box) return;
   box.classList.add('hidden');
+  box.classList.remove('has-quota-wait', 'is-quota-waiting', 'is-quota-slot', 'is-quota-resuming');
+  if (box._quotaCard) {
+    box._quotaCard.classList.add('hidden');
+    box._quotaCard.classList.remove('is-waiting', 'is-waiting-slot', 'is-resuming');
+  }
+  if (box._quotaDetailEl) {
+    delete box._quotaDetailEl.dataset.quotaResetAt;
+    delete box._quotaDetailEl.dataset.quotaStatus;
+    box._quotaDetailEl.textContent = '';
+  }
+  if (box._quotaErrorEl) {
+    box._quotaErrorEl.textContent = '';
+    box._quotaErrorEl.classList.add('hidden');
+  }
+  if (box._quotaCancelBtn) {
+    box._quotaCancelBtn.onclick = null;
+    box._quotaCancelBtn.disabled = false;
+  }
+  box._lastQuotaSig = '';
   if (box._worklogSlot) {
     box._worklogSlot.classList.add('hidden');
     if (box._worklogSlot.childNodes.length) box._worklogSlot.replaceChildren();
@@ -18806,10 +19282,12 @@ function renderLiveConversationTurn(draft) {
   }
 
   const replying = isDraftReplying(draft);
-  if (!replying) {
+  const mainQuotaWait = getEffectiveMainQuotaWait(draft);
+  if (!replying && !mainQuotaWait) {
     liveTurnByConv.delete(draft.id);
     const wasVisible = !box.classList.contains('hidden');
     resetLiveTurnDomSkeleton(box);
+    scheduleQuotaCountdownTick();
     if (wasVisible && currentView === 'workspace' && active === draft.id) {
       renderChatAnchors(draft);
     }
@@ -18818,12 +19296,14 @@ function renderLiveConversationTurn(draft) {
 
   const state = liveTurnByConv.get(draft.id);
   const effective = state || ensureLiveTurnState(draft.id);
+  const activeQuotaWait = mainQuotaWait || sanitizeQuotaWaitUi(effective.quotaWait);
   const scroller = el('timeline-scroll');
   const page = turnPageByConv.get(draft.id);
   const onTailPage = !page || page.mode === 'tail';
   if (!onTailPage || isViewingHistoricalRun(draft)) {
     cancelLiveTurnScrollFollow();
     box.classList.add('hidden');
+    scheduleQuotaCountdownTick();
     return;
   }
   const canAutoFollow = Boolean(
@@ -18855,7 +19335,18 @@ function renderLiveConversationTurn(draft) {
     anyDomChanged = true;
   }
 
-  const nextStage = effective.stageLabel || '正在思考…';
+  const quotaPres = activeQuotaWait
+    ? (window.SuperAgentSidebar?.buildQuotaWaitPresentation?.(activeQuotaWait) || null)
+    : null;
+  const isWaitingWithoutPulse = Boolean(activeQuotaWait && (activeQuotaWait.status === 'waiting' || activeQuotaWait.status === 'waiting_slot'));
+  box.classList.toggle('has-quota-wait', Boolean(activeQuotaWait && quotaPres));
+  box.classList.toggle('is-quota-waiting', Boolean(activeQuotaWait?.status === 'waiting'));
+  box.classList.toggle('is-quota-slot', Boolean(activeQuotaWait?.status === 'waiting_slot'));
+  box.classList.toggle('is-quota-resuming', Boolean(activeQuotaWait?.status === 'resuming'));
+
+  const nextStage = quotaPres
+    ? quotaPres.title
+    : (effective.stageLabel || '正在思考…');
   if (box._stageEl.textContent !== nextStage) {
     box._stageEl.textContent = nextStage;
     anyDomChanged = true;
@@ -18866,6 +19357,120 @@ function renderLiveConversationTurn(draft) {
     box._elapsedEl.dataset.elapsedStart = startedIso;
     box._elapsedEl.textContent = formatElapsed(startedIso, null);
     anyDomChanged = true;
+  }
+
+  const quotaInlineErr = String(effective.quotaWaitError || '');
+  const quotaSig = activeQuotaWait
+    ? JSON.stringify([
+      draft.id,
+      activeQuotaWait.waitId || '',
+      activeQuotaWait.status,
+      activeQuotaWait.resetAt || '',
+      Boolean(activeQuotaWait.affectsRunTasks),
+      quotaInlineErr,
+    ])
+    : '';
+  if (box._lastQuotaSig !== quotaSig) {
+    box._lastQuotaSig = quotaSig;
+    anyDomChanged = true;
+    if (!activeQuotaWait || !quotaPres) {
+      box._quotaCard.classList.add('hidden');
+      box._quotaCard.classList.remove('is-waiting', 'is-waiting-slot', 'is-resuming');
+      delete box._quotaDetailEl.dataset.quotaResetAt;
+      delete box._quotaDetailEl.dataset.quotaStatus;
+      box._quotaDetailEl.textContent = '';
+      if (box._quotaErrorEl) {
+        box._quotaErrorEl.textContent = '';
+        box._quotaErrorEl.classList.add('hidden');
+      }
+      box._quotaCancelBtn.onclick = null;
+      box._quotaCancelBtn.disabled = false;
+    } else {
+      box._quotaCard.classList.remove('hidden', 'is-waiting', 'is-waiting-slot', 'is-resuming');
+      box._quotaCard.classList.add(
+        activeQuotaWait.status === 'waiting_slot'
+          ? 'is-waiting-slot'
+          : (activeQuotaWait.status === 'resuming' ? 'is-resuming' : 'is-waiting'),
+      );
+      box._quotaTitleEl.textContent = quotaPres.title;
+      box._quotaDetailEl.dataset.quotaResetAt = activeQuotaWait.resetAt || '';
+      box._quotaDetailEl.dataset.quotaStatus = activeQuotaWait.status;
+      box._quotaDetailEl.textContent = quotaPres.detailText;
+      if (box._quotaErrorEl) {
+        box._quotaErrorEl.textContent = quotaInlineErr;
+        box._quotaErrorEl.classList.toggle('hidden', !quotaInlineErr);
+      }
+      const affectsRunTasks = Boolean(activeQuotaWait.affectsRunTasks);
+      const cancelBtnLabel = affectsRunTasks
+        ? '取消自动恢复（将停止本轮全部任务）'
+        : '取消自动恢复（停止当前任务）';
+      box._quotaCancelBtn.title = affectsRunTasks
+        ? '取消自动恢复并将停止当前运行轮次中的全部活动任务'
+        : '取消自动恢复并停止当前主会话任务';
+      const btnLast = box._quotaCancelBtn.lastChild;
+      if (btnLast && btnLast.nodeType === 3 && btnLast.nodeValue !== cancelBtnLabel) {
+        btnLast.nodeValue = cancelBtnLabel;
+      }
+      box._quotaCancelBtn.disabled = false;
+      const capturedConvId = draft.id;
+      const capturedWaitId = activeQuotaWait.waitId || '';
+      const capturedRunId = activeQuotaWait.runId || null;
+      const capturedTurnId = activeQuotaWait.turnId || null;
+      box._quotaCancelBtn.onclick = async () => {
+        const cur = currentDraft();
+        const curQw = getEffectiveMainQuotaWait(cur);
+        if (
+          !cur
+          || cur.id !== capturedConvId
+          || !capturedWaitId
+          || !curQw
+          || curQw.waitId !== capturedWaitId
+          || (capturedTurnId && curQw.turnId && curQw.turnId !== capturedTurnId)
+        ) {
+          const stNow = liveTurnByConv.get(capturedConvId);
+          if (stNow) {
+            stNow.quotaWaitError = '当前额度等待已变化或已结束，已拦截过期操作。';
+            box._lastQuotaSig = '';
+            renderLiveConversationTurn(cur);
+          }
+          showSaveStatus('当前额度等待已变化或已结束，已忽略过期操作', { duration: 2200 });
+          return;
+        }
+        box._quotaCancelBtn.disabled = true;
+        try {
+          const res = await window.desktop.cancelMainQuotaWait({
+            conversationId: capturedConvId,
+            waitId: capturedWaitId,
+            runId: capturedRunId,
+            turnId: capturedTurnId,
+          });
+          clearConversationReplyingState(capturedConvId, cur);
+          if (res?.queue) cur.queue = res.queue;
+          if (Array.isArray(res?.steers)) cur.steers = mergeSteersById(cur.steers, res.steers);
+          if (res?.execution) cur.execution = res.execution;
+          showSaveStatus(
+            res?.affectsRunTasks ? '已取消自动恢复并停止本轮任务' : '已取消自动恢复并停止当前任务',
+            { duration: 2000 },
+          );
+          persistDrafts();
+          displayDrafts({ skipAnimation: true });
+          await refreshActiveRun();
+        } catch (err) {
+          const msg = cleanIpcError(err, '取消自动恢复失败');
+          const stNow = liveTurnByConv.get(capturedConvId);
+          if (stNow) {
+            stNow.quotaWaitError = msg;
+            box._lastQuotaSig = '';
+            renderLiveConversationTurn(currentDraft());
+          }
+          showSaveStatus(msg, { duration: 2600 });
+          void syncLiveMainQuotaWaitStatesOnce();
+        } finally {
+          if (box._quotaCancelBtn) box._quotaCancelBtn.disabled = false;
+        }
+      };
+    }
+    scheduleQuotaCountdownTick();
   }
 
   const workLogEvents = Array.isArray(effective.workLogEvents) ? effective.workLogEvents : [];
@@ -18953,7 +19558,7 @@ function renderLiveConversationTurn(draft) {
       anyDomChanged = true;
     }
     box._placeholderEl.classList.add('hidden');
-    box._cursorEl.classList.remove('hidden');
+    box._cursorEl.classList.toggle('hidden', isWaitingWithoutPulse);
     if (box._lastReplyText !== effective.replyText) {
       box._lastReplyText = effective.replyText;
       anyDomChanged = true;
@@ -19364,7 +19969,7 @@ function scheduleRunSyncBatch() {
   }, 120);
 }
 
-window.desktop.onRuntimeEvent(evt => {
+function onRuntimeEventMessage(evt) {
   if (!evt || typeof evt !== 'object') return;
   notifyPluginViewSubscribers(evt);
   if (
@@ -19452,7 +20057,8 @@ window.desktop.onRuntimeEvent(evt => {
 
   if (evt.type === 'conversation.stream' && evt.conversationId) {
     const targetDraft = drafts.find(d => d.id === evt.conversationId);
-    if (!replyingConversations.has(evt.conversationId) && !targetDraft?.isReplying) {
+    const hasQuotaField = evt.kind === 'stage' && 'quotaWait' in evt;
+    if (!hasQuotaField && !replyingConversations.has(evt.conversationId) && !targetDraft?.isReplying) {
       return;
     }
     applyLiveStreamEvent(evt);
@@ -19542,6 +20148,16 @@ window.desktop.onRuntimeEvent(evt => {
 
   if (evt.type === 'conversation.replying' && evt.conversationId) {
     if (evt.replying) {
+      if (!replyingConversations.has(evt.conversationId)) {
+        liveQuotaWaitByConv.delete(evt.conversationId);
+        const existingTurn = liveTurnByConv.get(evt.conversationId);
+        if (existingTurn) {
+          existingTurn.quotaWait = null;
+          existingTurn.quotaWaitLabel = '';
+        }
+        const existingDraft = drafts.find(d => d.id === evt.conversationId);
+        if (existingDraft) existingDraft.quotaWait = null;
+      }
       replyingConversations.add(evt.conversationId);
       if (!replyingStartedAt.has(evt.conversationId)) replyingStartedAt.set(evt.conversationId, Date.now());
       ensureLiveTurnState(evt.conversationId);
@@ -19576,6 +20192,51 @@ window.desktop.onRuntimeEvent(evt => {
   if (activeRunId && evt.runId === activeRunId) {
     ingestEvent(evt);
     renderEventLog();
+  }
+
+  if (
+    evt.taskId
+    && (
+      evt.type === 'task.quota_waiting'
+      || evt.type === 'task.quota_resuming'
+      || evt.type === 'task.quota_wait_cleared'
+      || (evt.type === 'task.updated' && evt.payload?.state && evt.payload.state !== 'RUNNING')
+    )
+  ) {
+    let nextQw = null;
+    if (evt.type === 'task.quota_waiting') {
+      nextQw = {
+        provider: evt.payload?.provider || 'codex',
+        resetAt: evt.payload?.resetAt || null,
+        status: evt.payload?.status === 'waiting_slot' ? 'waiting_slot' : 'waiting',
+      };
+    } else if (evt.type === 'task.quota_resuming') {
+      nextQw = {
+        provider: evt.payload?.provider || 'codex',
+        resetAt: evt.payload?.resetAt || null,
+        status: 'resuming',
+      };
+    }
+    applyLiveTaskQuotaWaitState(evt.runId, evt.taskId, nextQw, {
+      attemptId: evt.attemptId || evt.payload?.attemptId || null,
+    });
+    if (evt.type !== 'task.updated') {
+      if (activeDraft && activeRunId && evt.runId === activeRunId) {
+        renderExecSummaryAndAlerts(activeDraft, getDisplayedRunTasks(activeDraft), activeRunId);
+        if (isExecExpanded(activeDraft)) {
+          renderExpandedExecutionDetails(activeDraft);
+        }
+        agentThreadReader?.onLiveEvent?.(evt);
+        agentThreadReader?.syncTaskSnapshot?.();
+      }
+      scheduleSidebarRender();
+      scheduleQuotaCountdownTick();
+      if (evt.runId && (evt.type === 'task.quota_wait_cleared' || evt.type === 'task.quota_resuming')) {
+        pendingRunSyncIds.add(evt.runId);
+        scheduleRunSyncBatch();
+      }
+      return;
+    }
   }
 
   if (
@@ -19701,7 +20362,8 @@ window.desktop.onRuntimeEvent(evt => {
       void refreshProjectChanges();
     }
   }
-});
+}
+window.desktop.onRuntimeEvent(onRuntimeEventMessage);
 
 // ===== Two-Stage Linked Composer Picker (Source/ACP -> Linked Models + ACP ConfigOptions) =====
 let composerCatalogSeq = 0;
@@ -20586,6 +21248,14 @@ agentThreadReader = typeof window.createAgentThreadReader === 'function'
       switchInspectorTab('changes');
       renderUnifiedDiff(`${item.planKey || item.id || 'task'} (${diffArt.metadata?.branch || 'worktree'})`, diffArt.content);
     },
+    onCancelTaskQuotaWait: async payload => {
+      const res = await window.desktop.cancel(payload);
+      await refreshActiveRun();
+      return res;
+    },
+    onOpenAnalytics: () => {
+      switchView('analytics');
+    },
     formatElapsed,
     deriveTaskVisualStatus,
     formatTaskDisplayName,
@@ -20665,6 +21335,7 @@ window.desktop.history().then(records => {
   applyHistoryRecords(records);
   displayDrafts({ skipAnimation: true });
   void refreshActiveRun();
+  void syncLiveMainQuotaWaitStatesOnce();
   const cur = currentDraft();
   if (cur?.id) void refreshQueueState(cur.id);
   notifyPluginViewSubscribers({ type: 'host.context_changed', context: getCurrentPluginHostContext() });

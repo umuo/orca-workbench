@@ -9028,3 +9028,142 @@ body[data-view="settings"] .inspector { display: none !important; }
 
 
 /* Remaining sections extracted to ./styles/duo-project.css, ./styles/canvas-modals.css, ./styles/terminal-pr.css, ./styles/automation-analytics.css, and ./styles/review-context.css */
+
+/* ===== U7.4 Codex Quota Wait (Main Session & Subtask Detail) ===== */
+.conversation-live-turn.has-quota-wait > .live-turn-head {
+  display: none;
+}
+.conversation-live-turn.is-quota-waiting .live-turn-dot {
+  background: var(--warn-fg);
+  animation: none;
+}
+.conversation-live-turn.is-quota-slot .live-turn-dot {
+  background: var(--info-fg);
+  animation: none;
+}
+.conversation-live-turn.is-quota-resuming .live-turn-dot {
+  background: var(--info-fg);
+}
+
+.quota-wait-banner {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 10px 13px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  min-width: 0;
+}
+.quota-wait-banner.is-waiting {
+  border-color: var(--warn-bd);
+  background: var(--warn-bg);
+}
+.quota-wait-banner.is-waiting-slot,
+.quota-wait-banner.is-resuming {
+  border-color: var(--info-bd);
+  background: var(--info-bg);
+}
+
+.quota-wait-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  flex: 1 1 240px;
+  min-width: 0;
+}
+.quota-wait-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 99px;
+  flex-shrink: 0;
+  margin-top: 1px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  color: var(--warn-fg);
+}
+.quota-wait-banner.is-waiting-slot .quota-wait-icon,
+.quota-wait-banner.is-resuming .quota-wait-icon {
+  color: var(--info-fg);
+}
+.quota-wait-icon .ico {
+  width: 13px;
+  height: 13px;
+}
+
+.quota-wait-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.quota-wait-title {
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.35;
+  color: var(--text-primary);
+}
+.quota-wait-detail {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  word-break: break-word;
+}
+.quota-wait-inline-err {
+  margin-top: 3px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--danger-fg);
+}
+
+.quota-wait-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex-shrink: 0;
+  align-self: center;
+}
+.quota-wait-cancel-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.quota-wait-cancel-btn .ico {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+}
+.quota-wait-stats-btn {
+  white-space: nowrap;
+  color: var(--text-secondary);
+}
+.quota-wait-stats-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+#agent-thread-reader .at-quota-banner {
+  margin: 10px 18px 0;
+  flex-shrink: 0;
+}
+
+@media (max-width: 1120px) {
+  #agent-thread-reader .at-quota-banner {
+    margin: 8px 12px 0;
+    padding: 9px 11px;
+  }
+  .quota-wait-actions {
+    width: 100%;
+    justify-content: flex-start;
+  }
+}

@@ -19,6 +19,15 @@ import {
   MAX_TASK_FOLLOWUP_ROUNDS,
   buildTaskFollowupContinuationPrompt,
 } from './task-control-protocol.mjs';
+import {
+  CODEX_CONTINUE_PROMPT,
+  MAX_SESSION_INFO_UPDATES,
+  buildCodexQuotaManualError,
+  buildTerminalSessionFailureError,
+  detectCodexQuotaWait,
+  extractTerminalSessionFailure,
+  buildQuotaContinuationPrompt,
+} from './quota-worker.mjs';
 
 const PLAN_MODE_SYSTEM_NOTICE = [
   '【当前处于 Plan 仅规划模式】',
@@ -39,12 +48,29 @@ process.once('message', async ({
   autoApprovePermissions = false,
   allowUserQuestions = false,
   allowTaskControl = false,
+  allowQuotaWait = false,
 }) => {
   const pendingPermissions = new Map();
   let pendingUserQuestion = null;
   let pendingTurnBoundary = null;
+  let pendingQuotaWait = null;
   let pendingFollowupConfirm = null;
+  let pendingQuotaResumeAck = null;
   let cancelling = false;
+
+  function confirmPendingQuotaResume(evidence = 'first_chunk') {
+    if (!pendingQuotaResumeAck || pendingQuotaResumeAck.confirmed) return;
+    pendingQuotaResumeAck.confirmed = true;
+    try {
+      process.send({
+        type: 'quota_resumed_ack',
+        requestId: pendingQuotaResumeAck.requestId,
+        turnNo: pendingQuotaResumeAck.turnNo,
+        evidence,
+        session: agent.connection.sessionId ?? null,
+      });
+    } catch {}
+  }
 
   function confirmPendingFollowup(evidence = 'first_chunk') {
     if (!pendingFollowupConfirm || pendingFollowupConfirm.confirmed) return;
@@ -85,6 +111,7 @@ process.once('message', async ({
         // An incoming ACP requestPermission on a follow-up turn is verifiable proof the ACP session received the turn.
         // Emit followup_ack BEFORE permission events so persisted replay order stays strictly chronological.
         confirmPendingFollowup('permission_request');
+        confirmPendingQuotaResume('permission_request');
         const safeToolCall = redactSecrets(params?.toolCall ?? {});
         const safeOptions = Array.isArray(params?.options) ? redactSecrets(params.options) : [];
         const evaluation = evaluatePermissionRequest(safeToolCall, {
@@ -214,6 +241,22 @@ process.once('message', async ({
       }
       return;
     }
+    if (message.type === 'quota_wait_decision' && message.requestId) {
+      if (pendingQuotaWait && pendingQuotaWait.requestId === message.requestId) {
+        const active = pendingQuotaWait;
+        pendingQuotaWait = null;
+        active.cleanup?.();
+        active.resolve({
+          requestId: message.requestId,
+          action: typeof message.action === 'string' ? message.action : 'abort',
+          reason: typeof message.reason === 'string' ? message.reason : '',
+          directiveId: typeof message.directiveId === 'string' ? message.directiveId : null,
+          instruction: typeof message.instruction === 'string' ? message.instruction : '',
+          manualResume: Boolean(message.manualResume),
+        });
+      }
+      return;
+    }
     if (message.type === 'cancel') {
       cancelling = true;
       for (const [reqId, resolver] of pendingPermissions.entries()) {
@@ -231,6 +274,12 @@ process.once('message', async ({
         pendingTurnBoundary = null;
         active.cleanup?.();
         active.reject(new Error('Task cancelled while parked at turn boundary'));
+      }
+      if (pendingQuotaWait) {
+        const active = pendingQuotaWait;
+        pendingQuotaWait = null;
+        active.cleanup?.();
+        active.reject(new Error('Task cancelled while waiting for Codex quota reset'));
       }
       void agent.connection.cancel().catch(() => {});
     }
@@ -288,87 +337,145 @@ process.once('message', async ({
       ? `${PLAN_MODE_SYSTEM_NOTICE}\n\n${basePromptPayload}`
       : basePromptPayload;
     const toolMeta = new Map();
+    let lastPromptResponseMeta = null;
+
+    function installPromptResponseMetaObserver() {
+      const conn = agent.connection?.connection;
+      if (!conn || typeof conn.prompt !== 'function' || conn.__orcaPromptMetaObserved) return;
+      const origPrompt = conn.prompt.bind(conn);
+      conn.prompt = async (...promptArgs) => {
+        const response = await origPrompt(...promptArgs);
+        lastPromptResponseMeta =
+          response && typeof response === 'object' && response._meta && typeof response._meta === 'object'
+            ? response._meta
+            : null;
+        return response;
+      };
+      conn.__orcaPromptMetaObserved = true;
+    }
 
     async function runPromptTurn(payload) {
       let turnOutput = '';
       let sawAcpResponse = false;
-      for await (const chunk of agent.connection.promptStream(payload)) {
-        if (agent.connection.sessionId && !sessionSent) {
-          sessionSent = true;
-          process.send({ type: 'session', session: agent.connection.sessionId });
-        }
-        if (chunk && typeof chunk === 'object' && ['session-update', 'tool_call', 'tool_result', 'text'].includes(chunk.type)) {
-          sawAcpResponse = true;
-          // Confirm follow-up delivery on the VERY FIRST verifiable ACP event BEFORE emitting tool/activity,
-          // guaranteeing seq(task.control_followup_delivered) < seq(Turn 2 first output/tool).
-          confirmPendingFollowup('first_chunk');
-        }
-        if (chunk.type === 'session-update' && chunk.update && typeof chunk.update === 'object') {
-          const update = chunk.update;
-          if (update.sessionUpdate === 'tool_call') {
-            flush();
-            const name = String(update.title || update.kind || 'tool').slice(0, 160);
-            const locations = Array.isArray(update.locations)
-              ? update.locations.slice(0, 8).map(l => (typeof l?.path === 'string' ? l.path : '')).filter(Boolean)
-              : [];
-            const kind = typeof update.kind === 'string' ? update.kind : null;
-            if (update.toolCallId) toolMeta.set(update.toolCallId, { name, kind, locations });
+      let sawVerifiableQuotaProgress = false;
+      const promptSessionInfoUpdates = [];
+      lastPromptResponseMeta = null;
+      await agent.connection.ensureConnected();
+      installPromptResponseMetaObserver();
+      try {
+        for await (const chunk of agent.connection.promptStream(payload)) {
+          if (agent.connection.sessionId && !sessionSent) {
+            sessionSent = true;
+            process.send({ type: 'session', session: agent.connection.sessionId });
+          }
+          if (chunk && typeof chunk === 'object' && ['session-update', 'tool_call', 'tool_result', 'text'].includes(chunk.type)) {
+            sawAcpResponse = true;
+            // Confirm follow-up delivery on the VERY FIRST verifiable ACP event BEFORE emitting tool/activity,
+            // guaranteeing seq(task.control_followup_delivered) < seq(Turn 2 first output/tool).
+            confirmPendingFollowup('first_chunk');
+          }
+          if (chunk.type === 'session-update' && chunk.update && typeof chunk.update === 'object') {
+            const update = chunk.update;
+            if (update.sessionUpdate === 'session_info_update') {
+              if (promptSessionInfoUpdates.length >= MAX_SESSION_INFO_UPDATES) {
+                promptSessionInfoUpdates.shift();
+              }
+              promptSessionInfoUpdates.push(update);
+              emitHeartbeat('session_info_update');
+              continue;
+            }
+            if (update.sessionUpdate === 'tool_call') {
+              sawVerifiableQuotaProgress = true;
+              confirmPendingQuotaResume('tool_activity');
+              flush();
+              const name = String(update.title || update.kind || 'tool').slice(0, 160);
+              const locations = Array.isArray(update.locations)
+                ? update.locations.slice(0, 8).map(l => (typeof l?.path === 'string' ? l.path : '')).filter(Boolean)
+                : [];
+              const kind = typeof update.kind === 'string' ? update.kind : null;
+              if (update.toolCallId) toolMeta.set(update.toolCallId, { name, kind, locations });
+              process.send({
+                type: 'tool',
+                phase: 'started',
+                toolCallId: update.toolCallId ?? null,
+                kind,
+                locations,
+                toolName: redactText(name),
+                session: agent.connection.sessionId ?? null,
+              });
+            } else if (
+              update.sessionUpdate === 'tool_call_update' &&
+              (update.status === 'completed' || update.status === 'failed')
+            ) {
+              sawVerifiableQuotaProgress = true;
+              confirmPendingQuotaResume('tool_activity');
+              const prev = update.toolCallId ? toolMeta.get(update.toolCallId) : null;
+              const name = String(update.title || prev?.name || update.kind || 'tool').slice(0, 160);
+              const locations = Array.isArray(update.locations)
+                ? update.locations.slice(0, 8).map(l => (typeof l?.path === 'string' ? l.path : '')).filter(Boolean)
+                : (prev?.locations || []);
+              const kind = typeof update.kind === 'string' ? update.kind : (prev?.kind || null);
+              process.send({
+                type: 'tool',
+                phase: update.status === 'failed' ? 'failed' : 'finished',
+                toolCallId: update.toolCallId ?? null,
+                kind,
+                locations,
+                toolName: redactText(name),
+                session: agent.connection.sessionId ?? null,
+              });
+            } else if (update.sessionUpdate === 'tool_call_update') {
+              sawVerifiableQuotaProgress = true;
+              confirmPendingQuotaResume('tool_activity');
+              emitHeartbeat('tool_call_update');
+            } else {
+              emitHeartbeat(update.sessionUpdate || 'session_update');
+            }
+            continue;
+          }
+          if (chunk.type === 'tool_call') {
+            sawVerifiableQuotaProgress = true;
+            confirmPendingQuotaResume('tool_activity');
             process.send({
               type: 'tool',
               phase: 'started',
-              toolCallId: update.toolCallId ?? null,
-              kind,
-              locations,
-              toolName: redactText(name),
+              toolName: redactText(String(chunk.toolName ?? chunk.title ?? 'tool').slice(0, 160)),
               session: agent.connection.sessionId ?? null,
             });
-          } else if (
-            update.sessionUpdate === 'tool_call_update' &&
-            (update.status === 'completed' || update.status === 'failed')
-          ) {
-            const prev = update.toolCallId ? toolMeta.get(update.toolCallId) : null;
-            const name = String(update.title || prev?.name || update.kind || 'tool').slice(0, 160);
-            const locations = Array.isArray(update.locations)
-              ? update.locations.slice(0, 8).map(l => (typeof l?.path === 'string' ? l.path : '')).filter(Boolean)
-              : (prev?.locations || []);
-            const kind = typeof update.kind === 'string' ? update.kind : (prev?.kind || null);
+            continue;
+          }
+          if (chunk.type === 'tool_result') {
+            sawVerifiableQuotaProgress = true;
+            confirmPendingQuotaResume('tool_activity');
             process.send({
               type: 'tool',
-              phase: update.status === 'failed' ? 'failed' : 'finished',
-              toolCallId: update.toolCallId ?? null,
-              kind,
-              locations,
-              toolName: redactText(name),
+              phase: 'finished',
+              toolName: redactText(String(chunk.toolName ?? chunk.title ?? 'tool').slice(0, 160)),
               session: agent.connection.sessionId ?? null,
             });
-          } else {
-            emitHeartbeat(update.sessionUpdate || 'session_update');
+            continue;
           }
-          continue;
+          if (chunk.type !== 'text') continue;
+          if (typeof chunk.text === 'string' && chunk.text.length > 0) {
+            sawVerifiableQuotaProgress = true;
+            confirmPendingQuotaResume('first_text');
+          }
+          const safeChunk = redactText(chunk.text);
+          turnOutput += safeChunk;
+          pending += safeChunk;
+          if (turnOutput.length > 160000) throw new Error('Output limit exceeded');
         }
-        if (chunk.type === 'tool_call') {
-          process.send({
-            type: 'tool',
-            phase: 'started',
-            toolName: redactText(String(chunk.toolName ?? chunk.title ?? 'tool').slice(0, 160)),
-            session: agent.connection.sessionId ?? null,
-          });
-          continue;
+      } catch (turnErr) {
+        if (turnErr && typeof turnErr === 'object') {
+          try {
+            Object.defineProperty(turnErr, '__promptSessionInfoUpdates', {
+              value: promptSessionInfoUpdates,
+              enumerable: false,
+              configurable: true,
+            });
+          } catch {}
         }
-        if (chunk.type === 'tool_result') {
-          process.send({
-            type: 'tool',
-            phase: 'finished',
-            toolName: redactText(String(chunk.toolName ?? chunk.title ?? 'tool').slice(0, 160)),
-            session: agent.connection.sessionId ?? null,
-          });
-          continue;
-        }
-        if (chunk.type !== 'text') continue;
-        const safeChunk = redactText(chunk.text);
-        turnOutput += safeChunk;
-        pending += safeChunk;
-        if (turnOutput.length > 160000) throw new Error('Output limit exceeded');
+        throw turnErr;
       }
       const proc = agent.connection.agentProcess;
       if (!cancelling && proc && (proc.exitCode !== null || proc.signalCode !== null)) {
@@ -376,9 +483,22 @@ process.once('message', async ({
         err.code = 'ACP_PROCESS_LOST';
         throw err;
       }
+      // ACP v2 terminalFailurePromptResponse / session_info_update terminal sessionFailure:
+      // @mastra/acp promptStream resolves normally on stopReason='end_turn' and drops PromptResponse._meta.
+      // Inspect both observed PromptResponse._meta and same-turn session_info_update metadata BEFORE treating as success!
+      if (!cancelling) {
+        const terminalFailure = extractTerminalSessionFailure(lastPromptResponseMeta, promptSessionInfoUpdates);
+        if (terminalFailure) {
+          throw buildTerminalSessionFailureError(terminalFailure, promptSessionInfoUpdates);
+        }
+      }
       // Valid no-text ACP completion (session/prompt returned stopReason end_turn cleanly while agent stayed alive).
       if (!cancelling && !sawAcpResponse) {
         confirmPendingFollowup('prompt_completed');
+      }
+      // Only confirm quota resume on error-free completion if no earlier real output/tool/permission confirmed it.
+      if (!cancelling && !sawVerifiableQuotaProgress) {
+        confirmPendingQuotaResume('prompt_completed');
       }
       return turnOutput;
     }
@@ -485,14 +605,163 @@ process.once('message', async ({
       });
     }
 
+    function waitForQuotaResume({ resetAtMs, resetAt, currentTurnNo, expectedSessionId }) {
+      if (cancelling) {
+        return Promise.reject(new Error('Task cancelled while waiting for Codex quota reset'));
+      }
+      const proc = agent.connection.agentProcess;
+      if (!proc || proc.exitCode !== null || proc.signalCode !== null) {
+        const err = new Error('Codex 执行进程在进入额度等待前已断开，已停止自动续跑，请核查后手动处理。');
+        err.code = 'ACP_PROCESS_LOST';
+        return Promise.reject(err);
+      }
+      const requestId = randomUUID();
+      return new Promise((resolve, reject) => {
+        const onProcExit = (code, signal) => {
+          if (pendingQuotaWait?.requestId !== requestId) return;
+          pendingQuotaWait = null;
+          cleanup();
+          const err = new Error(`Codex 执行进程在等待额度恢复期间退出 (code: ${code}, signal: ${signal})，已停止自动续跑，请核查后手动处理。`);
+          err.code = 'ACP_PROCESS_LOST';
+          reject(err);
+        };
+        const onProcError = procErr => {
+          if (pendingQuotaWait?.requestId !== requestId) return;
+          pendingQuotaWait = null;
+          cleanup();
+          const err = new Error(`Codex 执行进程在等待额度恢复期间出错：${procErr?.message || procErr}，已停止自动续跑，请核查后手动处理。`);
+          err.code = 'ACP_PROCESS_LOST';
+          reject(err);
+        };
+        const cleanup = () => {
+          try { proc?.off('exit', onProcExit); } catch {}
+          try { proc?.off('error', onProcError); } catch {}
+        };
+        proc.once('exit', onProcExit);
+        proc.once('error', onProcError);
+        pendingQuotaWait = { requestId, resolve, reject, cleanup };
+        try {
+          process.send({
+            type: 'quota_wait_request',
+            requestId,
+            provider: 'codex',
+            resetAt,
+            resetAtMs,
+            turnNo: currentTurnNo,
+            session: expectedSessionId,
+          });
+        } catch (sendErr) {
+          pendingQuotaWait = null;
+          cleanup();
+          reject(sendErr);
+        }
+      });
+    }
+
     let currentPayload = initialPromptPayload;
     let output = '';
     let turnNo = 1;
     let questionRounds = 0;
     let followupRounds = 0;
+    let quotaAutoContinueUsed = false;
+    const lockedModelId = profile.selectedModel || null;
     const MAX_QUESTION_ROUNDS = 8;
     while (true) {
-      const turnOutput = await runPromptTurn(currentPayload);
+      let turnOutput;
+      try {
+        turnOutput = await runPromptTurn(currentPayload);
+      } catch (turnErr) {
+        if (!cancelling && allowQuotaWait === true) {
+          const updates = Array.isArray(turnErr?.__promptSessionInfoUpdates)
+            ? turnErr.__promptSessionInfoUpdates
+            : [];
+          const detected = detectCodexQuotaWait(turnErr, {
+            profile,
+            updates,
+            nowMs: Date.now(),
+          });
+          if (detected !== null) {
+            const proc = agent.connection.agentProcess;
+            if (!proc || proc.exitCode !== null || proc.signalCode !== null) {
+              const lostErr = buildCodexQuotaManualError('connection_lost');
+              lostErr.code = 'ACP_PROCESS_LOST';
+              throw lostErr;
+            }
+            if (quotaAutoContinueUsed) {
+              throw buildCodexQuotaManualError('second_exhaustion', { resetAtMs: detected.resetAtMs });
+            }
+            if (!Number.isFinite(detected.resetAtMs)) {
+              throw buildCodexQuotaManualError('unknown_reset_time');
+            }
+            const lockedSessionId = agent.connection.sessionId ?? null;
+            if (!lockedSessionId) {
+              const staleErr = buildCodexQuotaManualError('stale_session');
+              staleErr.code = 'ACP_PROCESS_LOST';
+              throw staleErr;
+            }
+            quotaAutoContinueUsed = true;
+            flush();
+            const resetAtIso = new Date(detected.resetAtMs).toISOString();
+            const decision = await waitForQuotaResume({
+              resetAtMs: detected.resetAtMs,
+              resetAt: resetAtIso,
+              currentTurnNo: turnNo,
+              expectedSessionId: lockedSessionId,
+            });
+            if (cancelling || decision?.action === 'cancel') {
+              throw new Error('ACP prompt cancelled');
+            }
+            if (decision?.action !== 'continue') {
+              throw new Error(decision?.reason || buildCodexQuotaManualError('manual_required', { resetAtMs: detected.resetAtMs }).message);
+            }
+            const procAfterWait = agent.connection.agentProcess;
+            const sessionAfterWait = agent.connection.sessionId ?? null;
+            if (
+              !procAfterWait ||
+              procAfterWait.exitCode !== null ||
+              procAfterWait.signalCode !== null ||
+              sessionAfterWait !== lockedSessionId ||
+              (profile.selectedModel || null) !== lockedModelId
+            ) {
+              const lostErr = buildCodexQuotaManualError('stale_session');
+              lostErr.code = 'ACP_PROCESS_LOST';
+              throw lostErr;
+            }
+            turnNo += 1;
+            if (decision.directiveId && typeof decision.instruction === 'string' && decision.instruction.trim()) {
+              followupRounds += 1;
+              pendingFollowupConfirm = {
+                directiveId: decision.directiveId,
+                turnNo,
+                confirmed: false,
+              };
+              currentPayload = buildTaskFollowupContinuationPrompt({
+                instruction: decision.instruction,
+                turnNo,
+                interactionMode: effectiveInteractionMode,
+                mode,
+                isOrchestrationReview: allowUserQuestions === true && context?.kind === 'review',
+              });
+            } else {
+              if (!decision.manualResume) {
+                pendingQuotaResumeAck = {
+                  requestId: decision.requestId,
+                  turnNo,
+                  confirmed: false,
+                };
+              }
+              currentPayload = buildQuotaContinuationPrompt({
+                basePrompt: CODEX_CONTINUE_PROMPT,
+                interactionMode: effectiveInteractionMode,
+                mode,
+                isOrchestrationReview: allowUserQuestions === true && context?.kind === 'review',
+              });
+            }
+            continue;
+          }
+        }
+        throw turnErr;
+      }
       flush();
       if (cancelling) {
         throw new Error('ACP prompt cancelled');
@@ -599,6 +868,11 @@ process.once('message', async ({
     if (pendingTurnBoundary) {
       const active = pendingTurnBoundary;
       pendingTurnBoundary = null;
+      active.cleanup?.();
+    }
+    if (pendingQuotaWait) {
+      const active = pendingQuotaWait;
+      pendingQuotaWait = null;
       active.cleanup?.();
     }
     for (const [reqId, resolver] of pendingPermissions.entries()) {

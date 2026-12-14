@@ -141,6 +141,37 @@ export function formatEventClock(ts) {
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}:${String(d.getSeconds()).padStart(2, '0')}`;
 }
 
+function formatQuotaLocalTime(ts, nowMs = Date.now()) {
+  const ms = parseTsMs(ts);
+  if (!ms) return '';
+  const target = new Date(ms);
+  const now = new Date(nowMs);
+  const hh = String(target.getHours()).padStart(2, '0');
+  const mm = String(target.getMinutes()).padStart(2, '0');
+  const sameDay =
+    target.getFullYear() === now.getFullYear() &&
+    target.getMonth() === now.getMonth() &&
+    target.getDate() === now.getDate();
+  if (sameDay) return `今天 ${hh}:${mm}`;
+  const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+  const isTomorrow =
+    target.getFullYear() === tomorrow.getFullYear() &&
+    target.getMonth() === tomorrow.getMonth() &&
+    target.getDate() === tomorrow.getDate();
+  if (isTomorrow) return `明天 ${hh}:${mm}`;
+  return `${target.getMonth() + 1}月${target.getDate()}日 ${hh}:${mm}`;
+}
+
+function resolveActiveDrawerQuotaWait({ cardModel = null, task = null } = {}) {
+  const candidate = (task?.state === 'RUNNING' && task?.quotaWait && typeof task.quotaWait === 'object')
+    ? task.quotaWait
+    : (cardModel?.quotaWait && typeof cardModel.quotaWait === 'object' ? cardModel.quotaWait : null);
+  if (!candidate || candidate.provider !== 'codex') return null;
+  if (!['waiting', 'waiting_slot', 'resuming'].includes(candidate.status)) return null;
+  if (!parseTsMs(candidate.resetAt)) return null;
+  return candidate;
+}
+
 export function isHistoricalDrawerTarget({ cardModel = null, run = null, snapshot = null } = {}) {
   const targetRunId = String(cardModel?.runId || run?.runId || '').trim();
   if (!targetRunId) return { isHistorical: false, reason: '' };
@@ -644,6 +675,7 @@ export function buildDrawerBriefSummary({ cardModel = null, run = null, task = n
   let waitingDetail = '当前状态平稳';
   let waitingTone = 'neutral';
 
+  const activeQuotaWait = resolveActiveDrawerQuotaWait({ cardModel, task });
   if (hist.isHistorical) {
     waitingWho = '历史只读回放';
     waitingDetail = hist.reason;
@@ -684,7 +716,7 @@ export function buildDrawerBriefSummary({ cardModel = null, run = null, task = n
     waitingWho = '双 Agent 协作已暂停';
     waitingDetail = compactText(wf.pauseReason || '等待恢复协作或补充引导', 120);
     waitingTone = 'warn';
-  } else if (task?.controlState === 'paused' || task?.paused === true) {
+  } else if (!activeQuotaWait && (task?.controlState === 'paused' || task?.paused === true)) {
     waitingWho = '任务已暂停，等你继续';
     waitingDetail = compactText(task?.waitingReason || '可前往对话线程继续或补充要求', 120);
     waitingTone = 'warn';
@@ -692,6 +724,28 @@ export function buildDrawerBriefSummary({ cardModel = null, run = null, task = n
     waitingWho = taskState === 'INTERRUPTED' ? '执行中断，等你核查' : '执行失败，等你处理';
     waitingDetail = compactText(task?.waitingReason || cardModel?.actionText || '可查看协作动态排查并决定是否重试', 120);
     waitingTone = 'danger';
+  } else if (activeQuotaWait && cardModel?.isTickingRunning === false) {
+    const localTime = formatQuotaLocalTime(activeQuotaWait.resetAt, nowMs);
+    if (activeQuotaWait.status === 'waiting_slot') {
+      waitingWho = '等待并发空位恢复';
+      waitingDetail = compactText(
+        task?.waitingReason || `Codex 额度已到恢复时间（${localTime || '已就绪'}），正在等待并发空位后沿原会话继续`,
+        120,
+      );
+    } else if (activeQuotaWait.status === 'resuming') {
+      waitingWho = '正在尝试沿原会话继续';
+      waitingDetail = compactText(
+        task?.waitingReason || `Codex 额度已恢复（${localTime || '已就绪'}），正在尝试沿原会话继续执行`,
+        120,
+      );
+    } else {
+      waitingWho = '等待 Codex 额度恢复';
+      waitingDetail = compactText(
+        task?.waitingReason || `Codex 用量已耗尽，预计 ${localTime || '额度恢复'} 后沿原会话自动继续`,
+        120,
+      );
+    }
+    waitingTone = 'info';
   } else if (activeTests.length > 0) {
     waitingWho = '等待测试运行结束';
     waitingDetail = compactText(activeTests[0]?.command || '正在执行自动化验证命令', 120);
@@ -1095,6 +1149,71 @@ export function buildCollaborationTimeline(
         };
         followupEntriesById.set(fid, entry);
         items.push(entry);
+      }
+      continue;
+    }
+
+    if (evt.type === 'task.quota_waiting' || evt.type === 'task.quota_resuming' || evt.type === 'task.quota_wait_cleared') {
+      const localTime = formatQuotaLocalTime(payload.resetAt, parseTsMs(evt.timestamp) || Date.now());
+      if (evt.type === 'task.quota_waiting') {
+        const isSlot = payload.status === 'waiting_slot';
+        items.push({
+          kind: 'quota_wait',
+          key,
+          tone: 'info',
+          badge: isSlot ? '等并发空位' : '等待额度',
+          title: isSlot
+            ? `Codex 额度已到恢复时间${localTime ? `（${localTime}）` : ''}，等待并发空位后继续`
+            : `Codex 额度耗尽，等待至 ${localTime || '恢复时间'} 后沿原会话继续`,
+          detail: compactText(payload.reason || payload.waitingReason || '', 140),
+          timestamp: evt.timestamp,
+          attemptId: evt.attemptId || null,
+        });
+      } else if (evt.type === 'task.quota_resuming') {
+        items.push({
+          kind: 'quota_wait',
+          key,
+          tone: 'info',
+          badge: '尝试继续',
+          title: payload.resumedFromSlotQueue
+            ? '已获得并发空位，尝试沿原会话继续执行'
+            : 'Codex 额度已恢复，尝试沿原会话继续执行',
+          detail: compactText(payload.reason || (localTime ? `预计恢复时间：${localTime}` : ''), 140),
+          timestamp: evt.timestamp,
+          attemptId: evt.attemptId || null,
+        });
+      } else {
+        const outcome = String(payload.outcome || '');
+        let tone = 'neutral';
+        let badge = '等待结束';
+        let title = 'Codex 额度等待已清除';
+        if (outcome === 'resumed') {
+          tone = 'success';
+          badge = '已恢复继续';
+          title = '已沿原会话恢复继续执行';
+        } else if (outcome === 'manual_pause') {
+          tone = 'warn';
+          badge = '转为人工暂停';
+          title = '已手动暂停，取消本次自动续跑';
+        } else if (outcome === 'cancelled') {
+          tone = 'neutral';
+          badge = '已取消等待';
+          title = '任务已取消，终止 Codex 额度等待';
+        } else if (['interrupted', 'failed', 'aborted', 'stale'].includes(outcome)) {
+          tone = 'danger';
+          badge = '等待终止';
+          title = 'Codex 额度等待已终止，请人工核查';
+        }
+        items.push({
+          kind: 'quota_wait',
+          key,
+          tone,
+          badge,
+          title,
+          detail: compactText(payload.reason || '', 140),
+          timestamp: evt.timestamp,
+          attemptId: evt.attemptId || null,
+        });
       }
       continue;
     }

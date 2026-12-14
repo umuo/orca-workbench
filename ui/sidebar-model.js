@@ -6,12 +6,162 @@
   ]);
 
   const RUNNING_TASK_STATES = new Set(['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED']);
+  const QUOTA_WAIT_STATUSES = new Set(['waiting', 'waiting_slot', 'resuming']);
+
+  function sanitizeQuotaWait(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const provider = String(raw.provider || '').trim().toLowerCase();
+    const status = String(raw.status || '').trim();
+    if (provider !== 'codex' || !QUOTA_WAIT_STATUSES.has(status)) return null;
+    let resetAt = null;
+    if (typeof raw.resetAt === 'string' && raw.resetAt.trim()) {
+      const parsed = Date.parse(raw.resetAt);
+      if (Number.isFinite(parsed)) resetAt = new Date(parsed).toISOString();
+    } else if (typeof raw.resetAt === 'number' && Number.isFinite(raw.resetAt) && raw.resetAt > 0) {
+      resetAt = new Date(raw.resetAt).toISOString();
+    }
+    const out = { provider: 'codex', resetAt, status };
+    if (typeof raw.waitId === 'string' && raw.waitId.trim()) out.waitId = raw.waitId.trim();
+    if (Number.isFinite(Number(raw.seq)) && Number(raw.seq) > 0) out.seq = Number(raw.seq);
+    if (typeof raw.turnId === 'string' && raw.turnId.trim()) out.turnId = raw.turnId.trim();
+    if (typeof raw.runId === 'string' && raw.runId.trim()) out.runId = raw.runId.trim();
+    if (raw.scopeKind === 'turn' || raw.scopeKind === 'workflow') out.scopeKind = raw.scopeKind;
+    if (typeof raw.affectsRunTasks === 'boolean') out.affectsRunTasks = raw.affectsRunTasks;
+    return out;
+  }
+
+  function resolveTaskQuotaWait(task) {
+    if (!task || task.state !== 'RUNNING') return null;
+    return sanitizeQuotaWait(task.quotaWait);
+  }
+
+  function formatQuotaResetLocalDateTime(resetAt, nowMs = Date.now()) {
+    if (!resetAt) return '';
+    const targetMs = typeof resetAt === 'number' ? resetAt : Date.parse(resetAt);
+    if (!Number.isFinite(targetMs)) return '';
+    const target = new Date(targetMs);
+    const now = new Date(nowMs);
+    const hh = String(target.getHours()).padStart(2, '0');
+    const mm = String(target.getMinutes()).padStart(2, '0');
+    const sameDay =
+      target.getFullYear() === now.getFullYear() &&
+      target.getMonth() === now.getMonth() &&
+      target.getDate() === now.getDate();
+    if (sameDay) return `今天 ${hh}:${mm}`;
+    const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
+    const isTomorrow =
+      target.getFullYear() === tomorrow.getFullYear() &&
+      target.getMonth() === tomorrow.getMonth() &&
+      target.getDate() === tomorrow.getDate();
+    if (isTomorrow) return `明天 ${hh}:${mm}`;
+    const mo = target.getMonth() + 1;
+    const dd = target.getDate();
+    if (target.getFullYear() !== now.getFullYear()) {
+      return `${target.getFullYear()}年${mo}月${dd}日 ${hh}:${mm}`;
+    }
+    return `${mo}月${dd}日 ${hh}:${mm}`;
+  }
+
+  function formatQuotaRemaining(resetAt, nowMs = Date.now()) {
+    if (!resetAt) return '';
+    const targetMs = typeof resetAt === 'number' ? resetAt : Date.parse(resetAt);
+    if (!Number.isFinite(targetMs)) return '';
+    const diffMs = targetMs - nowMs;
+    if (diffMs <= 0) return '已到重置时间';
+    if (diffMs < 60_000) {
+      return `剩余 ${Math.max(1, Math.ceil(diffMs / 1000))} 秒`;
+    }
+    if (diffMs < 5 * 60_000) {
+      const totalSec = Math.ceil(diffMs / 1000);
+      const mins = Math.floor(totalSec / 60);
+      const secs = totalSec % 60;
+      return secs > 0
+        ? `剩余 ${mins} 分 ${String(secs).padStart(2, '0')} 秒`
+        : `剩余 ${mins} 分钟`;
+    }
+    const totalMin = Math.ceil(diffMs / 60_000);
+    if (totalMin < 60) {
+      return `剩余约 ${totalMin} 分钟`;
+    }
+    const hours = Math.floor(totalMin / 60);
+    const remMin = totalMin % 60;
+    if (hours < 24) {
+      return remMin > 0 ? `剩余约 ${hours} 小时 ${remMin} 分` : `剩余约 ${hours} 小时`;
+    }
+    const days = Math.floor(hours / 24);
+    const remHours = hours % 24;
+    return remHours > 0 ? `剩余约 ${days} 天 ${remHours} 小时` : `剩余约 ${days} 天`;
+  }
+
+  function buildQuotaWaitPresentation(rawQuotaWait, nowMs = Date.now()) {
+    const qw = sanitizeQuotaWait(rawQuotaWait);
+    if (!qw) return null;
+    const localTime = formatQuotaResetLocalDateTime(qw.resetAt, nowMs);
+    const remaining = formatQuotaRemaining(qw.resetAt, nowMs);
+    const targetMs = qw.resetAt ? Date.parse(qw.resetAt) : NaN;
+    const isDue = Number.isFinite(targetMs) && targetMs <= nowMs;
+
+    if (qw.status === 'waiting_slot') {
+      return {
+        status: 'waiting_slot',
+        title: '已到重置时间，等待并发空位',
+        shortBadge: '等待空位',
+        badgeTone: 'info',
+        dotCls: 'queued',
+        activeAnimation: false,
+        localTime,
+        remaining: '等待并发空位',
+        detailText: localTime
+          ? `重置时间 ${localTime} · 有空位后将在原会话尝试继续`
+          : '已到重置时间 · 有空位后将在原会话尝试继续',
+      };
+    }
+
+    if (qw.status === 'resuming') {
+      return {
+        status: 'resuming',
+        title: '已到重置时间，正在原会话尝试继续…',
+        shortBadge: '正在继续',
+        badgeTone: 'info',
+        dotCls: 'running pulse',
+        activeAnimation: true,
+        localTime,
+        remaining: '正在尝试继续',
+        detailText: localTime
+          ? `重置时间 ${localTime} · 已发起原会话续跑，等待响应确认`
+          : '已发起原会话续跑，等待响应确认',
+      };
+    }
+
+    // status === 'waiting' (never prematurely claim recovered!)
+    const detailText = localTime
+      ? (isDue
+        ? `已到预计重置时间（${localTime}），等待缓冲后尝试自动继续`
+        : `预计 ${localTime}（${remaining}）后尝试自动继续`)
+      : '等待 Codex 额度重置后尝试自动继续';
+
+    return {
+      status: 'waiting',
+      title: '等待 Codex 额度恢复',
+      shortBadge: '等待额度',
+      badgeTone: 'warn',
+      dotCls: 'waiting',
+      activeAnimation: false,
+      localTime,
+      remaining: remaining || '等待重置',
+      detailText,
+    };
+  }
 
   function resolveTaskPauseState(task) {
     if (!task || task.state !== 'RUNNING') return 'none';
     const raw = String(task.pauseState || '').trim();
     if (raw === 'resume_waiting_slot') return 'resume_waiting_slot';
-    if (task.attemptState === 'PAUSED' || raw === 'paused') return 'paused';
+    if (raw === 'paused') return 'paused';
+    // Tasks parked for Codex quota wait set attemptState='PAUSED' to release concurrency slot;
+    // do NOT misclassify them as manually paused when quotaWait is active.
+    if (resolveTaskQuotaWait(task)) return 'none';
+    if (task.attemptState === 'PAUSED') return 'paused';
     if (raw === 'pause_requested') return 'pause_requested';
     return 'none';
   }
@@ -511,10 +661,17 @@
       };
     }
 
-    // Priority 2: Active / Paused
+    // Priority 2: Active / Quota-Waiting / Paused
+    const quotaWaitingTasks = runningTasks.filter(t => {
+      const qw = resolveTaskQuotaWait(t);
+      return Boolean(qw && (qw.status === 'waiting' || qw.status === 'waiting_slot'));
+    });
     const activeRunningTasks = runningTasks.filter(t => {
       const ps = resolveTaskPauseState(t);
-      return ps !== 'paused' && ps !== 'resume_waiting_slot';
+      if (ps === 'paused' || ps === 'resume_waiting_slot') return false;
+      const qw = resolveTaskQuotaWait(t);
+      if (qw && (qw.status === 'waiting' || qw.status === 'waiting_slot')) return false;
+      return true;
     });
     const pausedTasks = runningTasks.filter(t => resolveTaskPauseState(t) === 'paused');
     const resumeWaitingTasks = runningTasks.filter(t => resolveTaskPauseState(t) === 'resume_waiting_slot');
@@ -525,8 +682,11 @@
         const t = activeRunningTasks[0];
         const actor = t.roleName || t.agent || '';
         const ps = resolveTaskPauseState(t);
+        const qw = resolveTaskQuotaWait(t);
         if (ps === 'pause_requested') {
           subtitle = actor ? `${actor}已请求暂停` : '已请求暂停';
+        } else if (qw?.status === 'resuming') {
+          subtitle = actor ? `${actor}已到重置时间，正在继续` : '已到重置时间，正在继续';
         } else {
           const verb = deriveTaskActionVerb(t);
           subtitle = actor ? `${actor}${verb}` : verb;
@@ -534,6 +694,9 @@
       } else {
         const primary = activeRunningTasks.find(t => deriveTaskActionVerb(t) === '正在跑测试') || activeRunningTasks[0];
         subtitle = `${deriveTaskActionVerb(primary)} · 另有 ${activeRunningTasks.length - 1} 项进行中`;
+      }
+      if (quotaWaitingTasks.length > 0) {
+        subtitle += ` · ${quotaWaitingTasks.length} 项等待额度`;
       }
       if (pausedTasks.length > 0) {
         subtitle += ` · ${pausedTasks.length} 项已暂停`;
@@ -547,6 +710,30 @@
         badgeTone: '',
         hasTasks: true,
         runningCount: activeRunningTasks.length,
+        pendingApprovalCount: 0,
+      };
+    }
+
+    if (quotaWaitingTasks.length > 0) {
+      const first = quotaWaitingTasks[0];
+      const qw = resolveTaskQuotaWait(first);
+      const actor = first.roleName || first.agent || '任务';
+      const isSlot = qw?.status === 'waiting_slot';
+      const localClock = qw?.resetAt ? formatQuotaResetLocalDateTime(qw.resetAt) : '';
+      const subtitle = quotaWaitingTasks.length === 1
+        ? (isSlot
+          ? `${actor}等待并发空位继续`
+          : `${actor}等待 Codex 额度恢复${localClock ? `（${localClock}）` : ''}`)
+        : `${quotaWaitingTasks.length} 项任务等待 Codex 额度恢复`;
+      return {
+        group: 'active',
+        title,
+        subtitle: withQueueSuffix(subtitle, queuedCount),
+        dot: isSlot ? 'queued' : 'waiting',
+        badge: isSlot ? '等待空位' : '等待额度',
+        badgeTone: isSlot ? 'info' : 'warn',
+        hasTasks: true,
+        runningCount: 0,
         pendingApprovalCount: 0,
       };
     }
@@ -584,6 +771,27 @@
         badge: '等空位',
         badgeTone: 'info',
         hasTasks: true,
+        runningCount: 0,
+        pendingApprovalCount: 0,
+      };
+    }
+
+    const mainQuotaWait = sanitizeQuotaWait(draft?.quotaWait);
+    if (mainQuotaWait) {
+      const pres = buildQuotaWaitPresentation(mainQuotaWait);
+      return {
+        group: 'active',
+        title,
+        subtitle: withQueueSuffix(
+          pres.status === 'waiting' && pres.localTime
+            ? `等待 Codex 额度恢复（${pres.localTime}）`
+            : pres.title,
+          queuedCount,
+        ),
+        dot: pres.dotCls,
+        badge: pres.shortBadge,
+        badgeTone: pres.badgeTone,
+        hasTasks: plan.length > 0,
         runningCount: 0,
         pendingApprovalCount: 0,
       };
@@ -1382,9 +1590,16 @@
     }
 
     // Non-workflow runs & direct replying
+    const quotaWaitingTasks = runningTasks.filter(t => {
+      const qw = resolveTaskQuotaWait(t);
+      return Boolean(qw && (qw.status === 'waiting' || qw.status === 'waiting_slot'));
+    });
     const activeRunningTasks = runningTasks.filter(t => {
       const ps = resolveTaskPauseState(t);
-      return ps !== 'paused' && ps !== 'resume_waiting_slot';
+      if (ps === 'paused' || ps === 'resume_waiting_slot') return false;
+      const qw = resolveTaskQuotaWait(t);
+      if (qw && (qw.status === 'waiting' || qw.status === 'waiting_slot')) return false;
+      return true;
     });
     const pausedTasks = runningTasks.filter(t => resolveTaskPauseState(t) === 'paused');
     const resumeWaitingTasks = runningTasks.filter(t => resolveTaskPauseState(t) === 'resume_waiting_slot');
@@ -1400,10 +1615,15 @@
       } else if (activeRunningTasks.length === 1) {
         const t = activeRunningTasks[0];
         owner = t.roleName || t.agent || t.agentId || '执行 Agent';
+        const qw = resolveTaskQuotaWait(t);
         if (resolveTaskPauseState(t) === 'pause_requested') {
           headline = `${owner} 已请求暂停，本轮结束后生效`;
           pillText = '已请求暂停';
           pillTone = 'warn';
+        } else if (qw?.status === 'resuming') {
+          headline = `${owner} 已到重置时间，正在原会话尝试继续`;
+          pillText = '正在继续';
+          pillTone = 'info';
         } else {
           headline = formatConcreteTaskPhrase(t, owner);
         }
@@ -1412,6 +1632,9 @@
         const first = activeRunningTasks[0];
         const firstOwner = first.roleName || first.agent || first.agentId || 'Agent';
         headline = `${formatConcreteTaskPhrase(first, firstOwner)} 等 ${activeRunningTasks.length} 项进行中`;
+      }
+      if (quotaWaitingTasks.length > 0) {
+        headline += ` · ${quotaWaitingTasks.length} 项等待额度`;
       }
       if (pausedTasks.length > 0) {
         headline += ` · ${pausedTasks.length} 项已暂停`;
@@ -1427,8 +1650,38 @@
         dotCls: 'roster-dot running pulse',
         pillText,
         pillTone,
-        stopLabel: activeRunningTasks.length === 1 && pausedTasks.length === 0 ? `停止${owner}` : '停止任务',
+        stopLabel: activeRunningTasks.length === 1 && pausedTasks.length === 0 && quotaWaitingTasks.length === 0 ? `停止${owner}` : '停止任务',
         stopTitle: `手动停止当前执行（保留队列）`,
+        canStop: true,
+        cta: null,
+        totalTasks,
+      };
+    }
+
+    if (quotaWaitingTasks.length > 0) {
+      const first = quotaWaitingTasks[0];
+      const qw = resolveTaskQuotaWait(first);
+      const owner = first.roleName || first.agent || first.agentId || '执行 Agent';
+      const isSlot = qw?.status === 'waiting_slot';
+      const localTime = qw?.resetAt ? formatQuotaResetLocalDateTime(qw.resetAt) : '';
+      let headline = quotaWaitingTasks.length === 1
+        ? (isSlot
+          ? `${owner} 已到重置时间，等待并发空位`
+          : `${owner} 等待 Codex 额度恢复${localTime ? `（预计 ${localTime}）` : ''}`)
+        : `${quotaWaitingTasks.length} 项子任务等待 Codex 额度恢复`;
+      if (totalTasks > 1) {
+        headline += ` · ${totalTasks} 个任务`;
+      }
+      return {
+        owner,
+        ownerKey: `quota:${quotaWaitingTasks.map(t => `${t.taskId}:${resolveTaskQuotaWait(t)?.status || ''}`).join(',')}`,
+        roundNo,
+        headline,
+        dotCls: isSlot ? 'roster-dot queued' : 'roster-dot waiting',
+        pillText: isSlot ? '等待空位' : '等待额度',
+        pillTone: isSlot ? 'info' : 'warn',
+        stopLabel: quotaWaitingTasks.length === 1 ? `停止${owner}` : '停止任务',
+        stopTitle: '取消自动恢复并停止当前等待中的任务',
         canStop: true,
         cta: null,
         totalTasks,
@@ -1511,6 +1764,27 @@
         stopTitle: '停止当前任务',
         canStop: runningTasks.length > 0 || workflowRunning,
         cta,
+        totalTasks,
+      };
+    }
+
+    const mainQuotaWait = sanitizeQuotaWait(draft?.quotaWait);
+    if (mainQuotaWait) {
+      const pres = buildQuotaWaitPresentation(mainQuotaWait);
+      return {
+        owner: 'Codex',
+        ownerKey: `main-quota:${draft?.id || 'conv'}:${pres.status}`,
+        roundNo,
+        headline: pres.status === 'waiting' && pres.localTime
+          ? `等待 Codex 额度恢复 · 预计 ${pres.localTime}`
+          : pres.title,
+        dotCls: `roster-dot ${pres.dotCls}`,
+        pillText: pres.shortBadge,
+        pillTone: pres.badgeTone,
+        stopLabel: '取消自动恢复',
+        stopTitle: '取消自动恢复并停止当前主会话任务',
+        canStop: true,
+        cta: null,
         totalTasks,
       };
     }
@@ -2024,6 +2298,7 @@
     let statusTag = '待执行';
     let statusTone = 'muted';
     const pauseState = resolveTaskPauseState(task);
+    const quotaWait = resolveTaskQuotaWait(task);
     if (pauseState === 'paused') {
       statusTag = '已暂停';
       statusTone = 'warn';
@@ -2033,6 +2308,10 @@
     } else if (pauseState === 'resume_waiting_slot') {
       statusTag = '等待空位';
       statusTone = 'info';
+    } else if (quotaWait) {
+      const pres = buildQuotaWaitPresentation(quotaWait);
+      statusTag = pres?.shortBadge || '等待额度';
+      statusTone = pres?.badgeTone || 'warn';
     } else if (state === 'RUNNING' || state === 'WAITING_AGENT') {
       statusTag = '进行中';
       statusTone = 'info';
@@ -2101,6 +2380,11 @@
     groupThreadsByProject,
     getConversationDeleteInfo,
     makeSubtaskKey,
+    sanitizeQuotaWait,
+    resolveTaskQuotaWait,
+    formatQuotaResetLocalDateTime,
+    formatQuotaRemaining,
+    buildQuotaWaitPresentation,
     resolveTaskPauseState,
     createSidebarTreeUnreadStore,
     deriveSubtaskDisplayMeta,
