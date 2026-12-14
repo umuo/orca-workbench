@@ -11,6 +11,7 @@ import {
   extractLatestExhaustedWindowResetMs,
   isVerifiableCodexAcpProfile,
   parseCodexResetTimeMs,
+  stripVerifiedTrailingQuotaError,
   waitForCodexReset,
 } from '../runtime/codex-quota-wait.mjs';
 import {
@@ -1145,6 +1146,112 @@ test('ACP v2 quota exhaustion -> post-reset auth_required / 429 terminalFailureP
       });
       assert.equal(res.reply, '带非致命通知的正常回复。');
     }
+  } finally {
+    shutdownAllWarmAcpSessions();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('stripVerifiedTrailingQuotaError strictly requires verified quota event, preserves preceding & quoted normal text, and syncs corrected main preview', async () => {
+  const errLineShort = "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro) or try again at 2026-12-14T01:40:35Z.";
+  const errLineLong = "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at 2026-12-14T01:40:35Z.";
+  const signalShort = { code: -32603, data: { codexErrorInfo: 'usageLimitExceeded', message: errLineShort } };
+
+  // 1. NEVER strips when verifiedQuotaEvent is false
+  const unverified = stripVerifiedTrailingQuotaError(`已读取目标文件并整理第一阶段分析。${errLineShort}\n\n`, {
+    verifiedQuotaEvent: false,
+    lastChunk: `${errLineShort}\n\n`,
+    failureSignal: signalShort,
+  });
+  assert.equal(unverified.stripped, false);
+  assert.ok(unverified.text.includes(errLineShort));
+
+  // 2. Strips exact verified trailing provider error chunk (short & long variants) while preserving preceding text verbatim
+  const strippedShort = stripVerifiedTrailingQuotaError(`已读取目标文件并整理第一阶段分析。${errLineShort}\n\n`, {
+    verifiedQuotaEvent: true,
+    lastChunk: `${errLineShort}\n\n`,
+    failureSignal: signalShort,
+  });
+  assert.equal(strippedShort.stripped, true);
+  assert.equal(strippedShort.text, '已读取目标文件并整理第一阶段分析。');
+
+  const strippedLong = stripVerifiedTrailingQuotaError(`已读取目标文件并整理第一阶段分析。\n\n${errLineLong}\n\n`, {
+    verifiedQuotaEvent: true,
+    lastChunk: '',
+    failureSignal: { code: -32603, data: { codexErrorInfo: 'usageLimitExceeded', message: errLineLong } },
+  });
+  assert.equal(strippedLong.stripped, true);
+  assert.equal(strippedLong.text, '已读取目标文件并整理第一阶段分析。');
+
+  // 3. NEVER strips short normal trailing chunks ("limit", ".", "a") that happen to be substrings of error message
+  for (const shortNormalChunk of ['limit', '.', 'Pro', 'try again']) {
+    const res = stripVerifiedTrailingQuotaError(`分析结论关于 ${shortNormalChunk}`, {
+      verifiedQuotaEvent: true,
+      lastChunk: shortNormalChunk,
+      failureSignal: signalShort,
+    });
+    assert.equal(res.stripped, false, `Short normal chunk "${shortNormalChunk}" must NOT be stripped`);
+    assert.equal(res.text, `分析结论关于 ${shortNormalChunk}`);
+  }
+
+  // 4. NEVER strips normal prose quoting or explaining the exact same wording
+  const quotedCases = [
+    `文档原文为："${errLineShort}"`,
+    `例如：${errLineShort}`,
+    `${errLineShort} 这类提示表示 Codex 账号用量已达上限。`,
+  ];
+  for (const normalProse of quotedCases) {
+    const res = stripVerifiedTrailingQuotaError(normalProse, {
+      verifiedQuotaEvent: true,
+      lastChunk: normalProse,
+      failureSignal: signalShort,
+    });
+    assert.equal(res.stripped, false, `Normal cited prose must NOT be stripped: ${normalProse}`);
+    assert.equal(res.text, normalProse);
+  }
+
+  // 5. Real ACP main-session turn: emits corrected kind:'reply' preview before quota_wait (preserving partial output, stripping Upgrade to Pro tail)
+  const dir = makeTempDir('u74-main-preview-sync-');
+  try {
+    const traceFile = path.join(dir, 'trace-preview.jsonl');
+    let virtualNow = Date.UTC(2026, 11, 14, 1, 0, 0);
+    const resetIso = '2026-12-14T01:05:00Z';
+    const resetMs = Date.parse(resetIso);
+    const model = makeCodexModel([
+      '--scenario=quota-once-v1',
+      `--trace-file=${traceFile}`,
+      `--reset-text=${resetIso}`,
+      '--partial-before-limit',
+      '--reply-text=继续完成第二阶段分析。',
+    ]);
+    const events = [];
+    const res = await handleUserTurnWithAcp({
+      goal: '验证主会话流式预览同步清除尾部额度错误',
+      team: [],
+      model,
+      timeoutMs: 5000,
+      onProgress: evt => {
+        events.push(evt);
+        if (evt?.stage === 'quota_wait') {
+          setTimeout(() => { virtualNow = resetMs + 6_000; }, 30);
+        }
+      },
+      quotaWaitOptions: {
+        nowFn: () => virtualNow,
+        bufferMs: 5_000,
+        maxChunkMs: 20,
+      },
+    });
+    const waitIdx = events.findIndex(e => e?.stage === 'quota_wait');
+    assert.ok(waitIdx > 0, 'Expected quota_wait stage event');
+    const repliesBeforeWait = events.slice(0, waitIdx).filter(e => e?.kind === 'reply');
+    assert.ok(repliesBeforeWait.length >= 1, 'Expected reply preview events before quota_wait');
+    const lastPreviewAtWait = repliesBeforeWait[repliesBeforeWait.length - 1].text;
+    assert.equal(lastPreviewAtWait, '前半段已完成。');
+    assert.doesNotMatch(lastPreviewAtWait, /usage limit|Upgrade to Pro|chatgpt\.com|2026-12-14T/i);
+    assert.ok(res.reply.includes('前半段已完成。'));
+    assert.ok(res.reply.includes('继续完成第二阶段分析。'));
+    assert.doesNotMatch(res.reply, /usage limit|Upgrade to Pro|chatgpt\.com/i);
   } finally {
     shutdownAllWarmAcpSessions();
     rmSync(dir, { recursive: true, force: true });

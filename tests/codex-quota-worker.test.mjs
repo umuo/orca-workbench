@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { TaskStore } from '../runtime/task-store.mjs';
 import {
@@ -1143,6 +1143,113 @@ test('13. TaskStore attempt-freshness guard: old attempt or non-existent attempt
     assert.equal(store.get(task.taskId).quotaWait, null);
     assert.equal(store.get(task.taskId).waitingReason, null);
   } finally {
+    store.db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('14. Real offline codex-acp worker strips verified trailing quota error chunk before flush (preserving preceding text), while normal quoted text is untouched', async () => {
+  const dir = makeTempDir('u74-qw-strip-tail-');
+  const appServerFixture = path.join(__dirname, 'fixtures', 'codex-quota-ui-appserver-fixture.mjs');
+  const codexAcpEntry = path.resolve(__dirname, '..', 'node_modules', '@agentclientprotocol', 'codex-acp', 'dist', 'index.js');
+  const resetIso = new Date(Date.now() + 3 * 60_000).toISOString().replace(/\.\d+Z$/, 'Z');
+  const mockCodexBin = path.join(dir, 'codex');
+  writeFileSync(
+    mockCodexBin,
+    `#!/bin/sh\nexport ORCA_U74_RESET_ISO="${resetIso}"\nexec "${process.execPath}" "${appServerFixture}" "$@"\n`,
+    { mode: 0o755 },
+  );
+  chmodSync(mockCodexBin, 0o755);
+
+  const { store, tasks: [quotaTask, normalTask] } = createOrchestrationStore(dir, [
+    {
+      planKey: 'real-codex-strip',
+      agentId: 'codex-strip-14a',
+      kind: 'execute',
+      mode: 'read-only',
+      objective: 'Verify worker strips echoed trailing usage limit error chunk before flushing',
+    },
+    {
+      planKey: 'normal-quote-preserve',
+      agentId: 'codex-strip-14b',
+      kind: 'execute',
+      mode: 'read-only',
+      objective: 'Verify normal output quoting usage limit without provider quota event stays intact',
+    },
+  ], { maxConcurrency: 2 });
+
+  const traceNormal = path.join(dir, 'trace-normal-14.json');
+  try {
+    // Part A: Real codex-acp hits usageLimitExceeded after emitting preceding Chinese text
+    const realCodexProfile = {
+      id: 'codex-strip-14a',
+      name: 'Codex Real ACP',
+      vendor: 'codex-strip-14a',
+      driverKind: 'codex-acp',
+      canExecute: true,
+      enabled: true,
+      command: process.execPath,
+      args: [codexAcpEntry],
+      environment: {
+        CODEX_PATH: mockCodexBin,
+        INITIAL_AGENT_MODE: 'read-only',
+        MODEL_PROVIDER: 'openai',
+        NO_BROWSER: '1',
+      },
+      selectedModel: 'gpt-5-codex',
+      selectedConfig: {},
+      capabilities: { sessions: true, cancel: true, approval: true, planMode: true },
+    };
+
+    const hQuota = await dispatch(store, quotaTask.taskId, {
+      agents: [realCodexProfile],
+      timeoutMs: 25_000,
+      maxTotalMs: 40_000,
+    });
+
+    await waitUntil(() => {
+      const t = store.get(quotaTask.taskId);
+      if (['FAILED', 'INTERRUPTED', 'CANCELLED', 'SUCCEEDED'].includes(t.state)) {
+        throw new Error(`Unexpected state before quota_waiting: ${t.state} ${t.result}`);
+      }
+      return t.quotaWait?.status === 'waiting' ? t : null;
+    }, { timeoutMs: 20_000, label: 'real codex-acp worker quota_waiting' });
+
+    const deltaEvents = store.db
+      .prepare("SELECT payload FROM sa_events WHERE task=? AND type='message.delta' ORDER BY seq ASC")
+      .all(quotaTask.taskId)
+      .map(r => JSON.parse(r.payload || '{}').text || '')
+      .join('');
+    assert.ok(deltaEvents.includes('已读取目标文件并整理第一阶段分析。'), `Preceding text must be preserved, got: ${deltaEvents}`);
+    assert.doesNotMatch(deltaEvents, /usage limit|Upgrade to Pro|chatgpt\.com\/explore\/pro/i, `Provider quota error tail must NOT leak into message.delta: ${deltaEvents}`);
+    assert.equal(deltaEvents.includes(resetIso), false, `Raw UTC reset ISO must NOT leak into message.delta: ${deltaEvents}`);
+
+    cancel(store, quotaTask.taskId);
+    await hQuota.done;
+
+    // Part B: Normal assistant output quoting "You've hit your usage limit" WITHOUT a provider quota event stays 100% intact
+    const normalProfile = makeCodexProfile({
+      id: 'codex-strip-14b',
+      scenario: 'v2_model_text_fake_session_failure',
+      traceFile: traceNormal,
+    });
+    const hNormal = await dispatch(store, normalTask.taskId, {
+      agents: [normalProfile],
+      timeoutMs: 10_000,
+      maxTotalMs: 20_000,
+    });
+    const normalDone = await hNormal.done;
+    assert.equal(normalDone.state, 'SUCCEEDED');
+    const normalPersisted = store.get(normalTask.taskId);
+    assert.match(String(normalPersisted?.result || ''), /usage limit/i, 'Normal output quoting usage limit without provider quota event must NOT be stripped');
+    const normalDeltas = store.db
+      .prepare("SELECT payload FROM sa_events WHERE task=? AND type='message.delta' ORDER BY seq ASC")
+      .all(normalTask.taskId)
+      .map(r => JSON.parse(r.payload || '{}').text || '')
+      .join('');
+    assert.match(normalDeltas, /usage limit/i, 'Normal message.delta quoting usage limit must NOT be stripped');
+  } finally {
+    await shutdownAllWorkers();
     store.db.close();
     rmSync(dir, { recursive: true, force: true });
   }

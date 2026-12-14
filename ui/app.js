@@ -5687,6 +5687,31 @@ function deriveRunMergeState(allTasks = [], runId = '', runDetail = null, draft 
   };
 }
 
+const TRAILING_VERIFIED_QUOTA_ERROR_RE =
+  /(?:^|(?<=[\s。！？.!?;；）)\]]))(?:you(?:'|’)?ve\s+hit\s+your\s+usage\s+limit|usage\s+limit\s+(?:exceeded|reached)|codex\s+usage\s+limit(?:\s+(?:exceeded|reached))?)(?:[.!:]\s*(?:(?:upgrade\s+to\s+[A-Za-z0-9 _+-]{1,48}(?:\s*\(https?:\/\/[^)\s]{1,160}\))?(?:,\s*visit\s+https?:\/\/[^\s,]{1,160}(?:\s+to\s+[A-Za-z0-9 _-]{1,48})?)?(?:\s+or\s+)?|(?:please\s+)?)?(?:try\s+again|resets?|available(?:\s+again)?|wait\s+until)\s+(?:at|on|after|until|in)\s+[A-Za-z0-9:,/+_\s-]{1,64}(?:\.\d{1,3}(?:Z|[+-]\d{2}:?\d{2})?)?|upgrade\s+to\s+[A-Za-z0-9 _+-]{1,48}(?:\s*\(https?:\/\/[^)\s]{1,160}\))?(?:,\s*visit\s+https?:\/\/[^\s,]{1,160}(?:\s+to\s+[A-Za-z0-9 _-]{1,48})?)?))?[.!]?$/i;
+
+function stripVerifiedTrailingQuotaErrorForDisplay(raw) {
+  if (typeof raw !== 'string' || !raw) return { text: '', stripped: false };
+  const normRight = raw.replace(/\r\n/g, '\n').replace(/[ \t\r\n]+$/, '');
+  const m = normRight.match(TRAILING_VERIFIED_QUOTA_ERROR_RE);
+  if (!m || typeof m.index !== 'number') return { text: raw, stripped: false };
+  const before = normRight.slice(0, m.index);
+  const trimmedH = before.replace(/[ \t]+$/, '');
+  if (trimmedH) {
+    const lastChar = trimmedH[trimmedH.length - 1];
+    if (/['"`“‘”’「『《〈:：(\[A-Za-z0-9]/.test(lastChar)) {
+      return { text: raw, stripped: false };
+    }
+    if (!/[\r\n。！？.!?;；）)\]]/.test(lastChar)) {
+      return { text: raw, stripped: false };
+    }
+  }
+  return {
+    text: before.replace(/(?:\n[ \t]*)+$/, '').replace(/[ \t]+$/, ''),
+    stripped: true,
+  };
+}
+
 function getTaskLiveText(item) {
   if (!item) return '';
   const runScoped = item.runId
@@ -5698,7 +5723,8 @@ function getTaskLiveText(item) {
     : null;
   const streamed = runScoped ?? fallback ?? '';
   if (['RUNNING', 'WAITING_AGENT', 'CANCEL_REQUESTED'].includes(item.state)) {
-    return streamed || item.activity || '';
+    const raw = streamed || item.activity || '';
+    return item.quotaWait ? stripVerifiedTrailingQuotaErrorForDisplay(raw).text : raw;
   }
   return item.result || streamed || item.activity || '';
 }
@@ -20210,6 +20236,49 @@ function onRuntimeEventMessage(evt) {
         resetAt: evt.payload?.resetAt || null,
         status: evt.payload?.status === 'waiting_slot' ? 'waiting_slot' : 'waiting',
       };
+      // Strictly at verified provider task.quota_waiting boundary: clean any already-streamed
+      // trailing Codex provider error echo from live preview buffers without touching raw audit logs.
+      const rtKey = makeRunTaskKey(evt.runId || '', evt.taskId);
+      let cleanedText = null;
+      if (evt.runId && liveStreamByRunTask.has(rtKey)) {
+        const cleaned = stripVerifiedTrailingQuotaErrorForDisplay(liveStreamByRunTask.get(rtKey));
+        if (cleaned.stripped) {
+          setRunTaskLiveStream(rtKey, cleaned.text);
+          cleanedText = cleaned.text;
+        }
+      }
+      if (activeRunId && evt.runId === activeRunId && liveStreamByTask.has(evt.taskId)) {
+        const cleaned = stripVerifiedTrailingQuotaErrorForDisplay(liveStreamByTask.get(evt.taskId));
+        if (cleaned.stripped) {
+          liveStreamByTask.set(evt.taskId, cleaned.text);
+          if (cleanedText === null) cleanedText = cleaned.text;
+        }
+      }
+      if (cleanedText !== null && activeDraft && activeRunId && evt.runId === activeRunId) {
+        for (const pre of document.querySelectorAll(`[data-task-console="${CSS.escape(evt.taskId)}"]`)) {
+          if ((pre.dataset.runId || '') !== activeRunId || (pre.dataset.convId || '') !== activeDraft.id) continue;
+          const wrap = pre.closest('.task-console-wrap, .pipeline-console-wrap');
+          const jumpBtn = wrap?.querySelector('.task-jump-latest') || null;
+          const copyBtn = wrap?.querySelector('.task-copy-btn, .pipeline-copy-btn') || null;
+          const stateKey = pre.dataset.consoleStateKey || '';
+          if (!cleanedText.trim()) {
+            pre.closest('.pipeline-console-wrap')?.classList.add('hidden');
+          }
+          if (stateKey) {
+            updateTaskConsoleOutput(pre, jumpBtn, copyBtn, stateKey, cleanedText, {
+              isPlaceholder: !cleanedText.trim(),
+              isStreamingDelta: false,
+            });
+          } else {
+            pre.textContent = cleanedText;
+          }
+        }
+        const lastLine = cleanedText.trim().split('\n').pop() || '';
+        for (const sn of document.querySelectorAll(`[data-task-snippet="${CSS.escape(evt.taskId)}"]`)) {
+          if ((sn.dataset.runId || '') !== activeRunId || (sn.dataset.convId || '') !== activeDraft.id) continue;
+          sn.textContent = lastLine.slice(0, 110);
+        }
+      }
     } else if (evt.type === 'task.quota_resuming') {
       nextQw = {
         provider: evt.payload?.provider || 'codex',

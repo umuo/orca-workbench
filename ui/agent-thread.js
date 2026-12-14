@@ -61,6 +61,29 @@
     rejected: '已拒绝',
   };
 
+  const TRAILING_VERIFIED_QUOTA_ERROR_RE =
+    /(?:^|(?<=[\s。！？.!?;；）)\]]))(?:you(?:'|’)?ve\s+hit\s+your\s+usage\s+limit|usage\s+limit\s+(?:exceeded|reached)|codex\s+usage\s+limit(?:\s+(?:exceeded|reached))?)(?:[.!:]\s*(?:(?:upgrade\s+to\s+[A-Za-z0-9 _+-]{1,48}(?:\s*\(https?:\/\/[^)\s]{1,160}\))?(?:,\s*visit\s+https?:\/\/[^\s,]{1,160}(?:\s+to\s+[A-Za-z0-9 _-]{1,48})?)?(?:\s+or\s+)?|(?:please\s+)?)?(?:try\s+again|resets?|available(?:\s+again)?|wait\s+until)\s+(?:at|on|after|until|in)\s+[A-Za-z0-9:,/+_\s-]{1,64}(?:\.\d{1,3}(?:Z|[+-]\d{2}:?\d{2})?)?|upgrade\s+to\s+[A-Za-z0-9 _+-]{1,48}(?:\s*\(https?:\/\/[^)\s]{1,160}\))?(?:,\s*visit\s+https?:\/\/[^\s,]{1,160}(?:\s+to\s+[A-Za-z0-9 _-]{1,48})?)?))?[.!]?$/i;
+
+  function stripVerifiedTrailingQuotaErrorForDisplay(raw) {
+    if (typeof raw !== 'string' || !raw) return { text: '', stripped: false };
+    const normRight = raw.replace(/\r\n/g, '\n').replace(/[ \t\r\n]+$/, '');
+    const m = normRight.match(TRAILING_VERIFIED_QUOTA_ERROR_RE);
+    if (!m || typeof m.index !== 'number') return { text: raw, stripped: false };
+    const before = normRight.slice(0, m.index);
+    const trimmedH = before.replace(/[ \t]+$/, '');
+    if (trimmedH) {
+      const lastChar = trimmedH[trimmedH.length - 1];
+      if (/['"`“‘”’「『《〈:：(\[A-Za-z0-9]/.test(lastChar)) {
+        return { text: raw, stripped: false };
+      }
+      if (!/[\r\n。！？.!?;；）)\]]/.test(lastChar)) {
+        return { text: raw, stripped: false };
+      }
+    }
+    const cleanText = before.replace(/(?:\n[ \t]*)+$/, '').replace(/[ \t]+$/, '');
+    return { text: cleanText, stripped: true };
+  }
+
   function redactDisplayText(raw) {
     if (typeof raw !== 'string') return '';
     let out = raw;
@@ -332,6 +355,7 @@
       }
 
       // Any non-delta event breaks the adjacent assistant text segment cleanly
+      const prevAssistantEntry = att.lastAssistantEntry;
       att.lastAssistantEntry = null;
 
       if (evt.type === 'task.control_followup_delivered' || evt.type === 'task.control_followup_failed') {
@@ -386,6 +410,18 @@
         || evt.type === 'task.quota_resuming'
         || evt.type === 'task.quota_wait_cleared'
       ) {
+        // Strictly only at a verified provider task.quota_waiting boundary: omit an echoed
+        // trailing Codex service error chunk from display/copy without mutating raw audit events.
+        if (evt.type === 'task.quota_waiting' && prevAssistantEntry && typeof prevAssistantEntry.rawText === 'string') {
+          const cleaned = stripVerifiedTrailingQuotaErrorForDisplay(prevAssistantEntry.rawText);
+          if (cleaned.stripped) {
+            prevAssistantEntry.rawText = cleaned.text;
+            if (!prevAssistantEntry.rawText.trim()) {
+              const segIdx = att.entries.indexOf(prevAssistantEntry);
+              if (segIdx >= 0) att.entries.splice(segIdx, 1);
+            }
+          }
+        }
         att.entries.push({
           kind: 'quota_boundary',
           key: `quota::${att.key}::${evt.type}::${evtKey}`,
@@ -658,9 +694,12 @@
     }
 
     // Detect missing event stream when persisted final result/activity exists
-    const persistedFallbackText = (!hasAnyDelta && item)
-      ? redactDisplayText(String(item.result || item.activity || '').slice(0, MAX_SEGMENT_CHARS)).trim()
+    const rawFallback = (!hasAnyDelta && item)
+      ? redactDisplayText(String(item.result || item.activity || '').slice(0, MAX_SEGMENT_CHARS))
       : '';
+    const persistedFallbackText = (rawFallback && item?.quotaWait)
+      ? stripVerifiedTrailingQuotaErrorForDisplay(rawFallback).text.trim()
+      : rawFallback.trim();
     const missingDetailFallback = Boolean(persistedFallbackText && item?.state === 'SUCCEEDED');
 
     return {

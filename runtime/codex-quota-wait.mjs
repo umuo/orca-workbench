@@ -1006,3 +1006,198 @@ export function buildCodexQuotaManualError(reason, { resetAtMs = null, nowMs = D
   }
   return err;
 }
+
+const STANDALONE_CODEX_QUOTA_ERROR_MSG_RE =
+  /^(?:you(?:'|’)?ve\s+hit\s+your\s+usage\s+limit|usage\s+limit\s+(?:exceeded|reached)|codex\s+usage\s+limit(?:\s+(?:exceeded|reached))?)(?:[.!:]\s*(?:(?:upgrade\s+to\s+[A-Za-z0-9 _+-]{1,48}(?:\s*\(https?:\/\/[^)\s]{1,160}\))?(?:,\s*visit\s+https?:\/\/[^\s,]{1,160}(?:\s+to\s+[A-Za-z0-9 _-]{1,48})?)?(?:\s+or\s+)?|(?:please\s+)?)?(?:try\s+again|resets?|available(?:\s+again)?|wait\s+until)\s+(?:at|on|after|until|in)\s+[A-Za-z0-9:,/+_\s-]{1,64}(?:\.\d{1,3}(?:Z|[+-]\d{2}:?\d{2})?)?|upgrade\s+to\s+[A-Za-z0-9 _+-]{1,48}(?:\s*\(https?:\/\/[^)\s]{1,160}\))?(?:,\s*visit\s+https?:\/\/[^\s,]{1,160}(?:\s+to\s+[A-Za-z0-9 _-]{1,48})?)?))?[.!]?$/i;
+
+const TRAILING_QUOTA_ERROR_SUFFIX_RE =
+  /(?:^|(?<=[\s。！？.!?;；）)\]]))(?:you(?:'|’)?ve\s+hit\s+your\s+usage\s+limit|usage\s+limit\s+(?:exceeded|reached)|codex\s+usage\s+limit(?:\s+(?:exceeded|reached))?)(?:[.!:]\s*(?:(?:upgrade\s+to\s+[A-Za-z0-9 _+-]{1,48}(?:\s*\(https?:\/\/[^)\s]{1,160}\))?(?:,\s*visit\s+https?:\/\/[^\s,]{1,160}(?:\s+to\s+[A-Za-z0-9 _-]{1,48})?)?(?:\s+or\s+)?|(?:please\s+)?)?(?:try\s+again|resets?|available(?:\s+again)?|wait\s+until)\s+(?:at|on|after|until|in)\s+[A-Za-z0-9:,/+_\s-]{1,64}(?:\.\d{1,3}(?:Z|[+-]\d{2}:?\d{2})?)?|upgrade\s+to\s+[A-Za-z0-9 _+-]{1,48}(?:\s*\(https?:\/\/[^)\s]{1,160}\))?(?:,\s*visit\s+https?:\/\/[^\s,]{1,160}(?:\s+to\s+[A-Za-z0-9 _-]{1,48})?)?))?[.!]?$/i;
+
+function normalizeQuotaErrorText(raw) {
+  return String(raw ?? '').replace(/\r\n/g, '\n').trim();
+}
+
+function unwrapCodexServiceErrorText(raw) {
+  const norm = normalizeQuotaErrorText(raw);
+  if (!norm) return [];
+  const results = [norm];
+  if (norm.startsWith('{') && norm.endsWith('}')) {
+    try {
+      const parsed = JSON.parse(norm);
+      if (
+        parsed &&
+        typeof parsed === 'object' &&
+        parsed.type === 'error' &&
+        typeof parsed.error?.message === 'string' &&
+        parsed.error.message.trim()
+      ) {
+        results.push(normalizeQuotaErrorText(parsed.error.message));
+      }
+    } catch {}
+  }
+  return results;
+}
+
+/**
+ * Extract verifiable provider-level Codex quota error texts from a confirmed failure signal
+ * and its same-turn `session_info_update` metadata. Rejects short generic wrapper messages
+ * (e.g. "Internal error") so normal prose can never be matched accidentally.
+ */
+export function extractVerifiedCodexQuotaErrorTexts(failureSignal, updates = []) {
+  const rawInputs = [];
+  if (failureSignal && typeof failureSignal === 'object') {
+    rawInputs.push(
+      failureSignal.data?.message,
+      failureSignal.data?.additionalDetails,
+      failureSignal.message,
+      failureSignal._meta?.jetbrains?.air?.sessionFailure?.title,
+      failureSignal._meta?.jetbrains?.air?.sessionFailure?.details,
+    );
+  }
+  if (Array.isArray(updates)) {
+    for (const upd of updates.slice(-MAX_SESSION_INFO_UPDATES)) {
+      if (!upd || typeof upd !== 'object' || upd.sessionUpdate !== 'session_info_update') continue;
+      const meta = upd._meta;
+      if (!meta || typeof meta !== 'object') continue;
+      rawInputs.push(
+        meta.codex?.error?.message,
+        meta.codex?.error?.additionalDetails,
+        meta.jetbrains?.air?.sessionFailure?.title,
+        meta.jetbrains?.air?.sessionFailure?.details,
+      );
+    }
+  }
+
+  const seen = new Set();
+  const out = [];
+  for (const input of rawInputs) {
+    if (typeof input !== 'string' || !input.trim()) continue;
+    for (const candidate of unwrapCodexServiceErrorText(input)) {
+      if (!candidate || seen.has(candidate)) continue;
+      // Only trust candidates that explicitly carry Codex usage-limit wording (never generic "Internal error" or short tokens)
+      if (!OFFICIAL_USAGE_LIMIT_TEXT_RE.test(candidate)) continue;
+      seen.add(candidate);
+      out.push(candidate);
+    }
+  }
+  return out;
+}
+
+/**
+ * Check whether `candidateText` is strictly a standalone provider-emitted Codex quota error
+ * (either an exact match to a verified provider error text, or an anchored standalone official
+ * Codex usage-limit service error with no surrounding prose or quote wrappers).
+ */
+export function isVerifiedTrailingQuotaErrorText(candidateText, { providerErrorTexts = [] } = {}) {
+  const norm = normalizeQuotaErrorText(candidateText);
+  if (!norm || norm.length > 512) return false;
+  if (Array.isArray(providerErrorTexts) && providerErrorTexts.length > 0) {
+    for (const errText of providerErrorTexts) {
+      if (errText && norm === errText) return true;
+    }
+  }
+  if (norm.includes('\n')) return false;
+  return STANDALONE_CODEX_QUOTA_ERROR_MSG_RE.test(norm);
+}
+
+function isAllowedQuotaTailBoundary(textBefore) {
+  if (!textBefore) return true;
+  const trimmedH = textBefore.replace(/[ \t]+$/, '');
+  if (!trimmedH) return true;
+  const lastChar = trimmedH[trimmedH.length - 1];
+  // Never strip when preceded by quotes, colons, backticks, or alphanumerics (indicates quoted/cited prose)
+  if (/['"`“‘”’「『《〈:：(\[A-Za-z0-9]/.test(lastChar)) return false;
+  return /[\r\n。！？.!?;；）)\]]/.test(lastChar);
+}
+
+function trimCleanTrailingSeparator(textBefore, removedStart) {
+  // Preserve preceding normal text intact; only trim trailing horizontal spaces/blank lines
+  // that served solely as a separator before the stripped provider error chunk.
+  if (!textBefore) return '';
+  if (removedStart && /^\s/.test(removedStart)) return textBefore;
+  return textBefore.replace(/(?:\n[ \t]*)+$/, '').replace(/[ \t]+$/, '');
+}
+
+/**
+ * Strictly strip a provider-echoed trailing Codex quota error chunk ONLY when a verified
+ * provider quota event has occurred (`verifiedQuotaEvent === true`).
+ *
+ * - Never runs when `verifiedQuotaEvent !== true`.
+ * - Never strips substring matches inside normal prose or quoted citations.
+ * - Preserves all preceding normal assistant text verbatim.
+ */
+export function stripVerifiedTrailingQuotaError(
+  text,
+  {
+    verifiedQuotaEvent = false,
+    lastChunk = '',
+    failureSignal = null,
+    updates = [],
+    transformCandidate = null,
+  } = {},
+) {
+  const rawText = typeof text === 'string' ? text : '';
+  if (verifiedQuotaEvent !== true || !rawText) {
+    return { text: rawText, stripped: false, removed: '' };
+  }
+
+  const baseCandidates = extractVerifiedCodexQuotaErrorTexts(failureSignal, updates);
+  const providerErrorTexts = [];
+  const seen = new Set();
+  for (const cand of baseCandidates) {
+    if (!seen.has(cand)) {
+      seen.add(cand);
+      providerErrorTexts.push(cand);
+    }
+    if (typeof transformCandidate === 'function') {
+      const transformed = normalizeQuotaErrorText(transformCandidate(cand));
+      if (transformed && !seen.has(transformed)) {
+        seen.add(transformed);
+        providerErrorTexts.push(transformed);
+      }
+    }
+  }
+
+  // Strategy 1 (strictest): exact chunk-boundary match on the final streamed chunk
+  if (typeof lastChunk === 'string' && lastChunk.length > 0 && rawText.endsWith(lastChunk)) {
+    if (isVerifiedTrailingQuotaErrorText(lastChunk, { providerErrorTexts })) {
+      const before = rawText.slice(0, rawText.length - lastChunk.length);
+      return {
+        text: trimCleanTrailingSeparator(before, lastChunk),
+        stripped: true,
+        removed: lastChunk,
+      };
+    }
+  }
+
+  // Strategy 2: exact verified provider error string at the very tail (after valid boundary, ignoring trailing whitespace)
+  const trimmedRight = rawText.replace(/[ \t\r\n]+$/, '');
+  const normRight = trimmedRight.replace(/\r\n/g, '\n');
+  const sortedErrors = [...providerErrorTexts].sort((a, b) => b.length - a.length);
+  for (const errText of sortedErrors) {
+    if (!errText || !normRight.endsWith(errText)) continue;
+    const before = normRight.slice(0, normRight.length - errText.length);
+    if (!isAllowedQuotaTailBoundary(before)) continue;
+    return {
+      text: trimCleanTrailingSeparator(before, ''),
+      stripped: true,
+      removed: rawText.slice(before.length),
+    };
+  }
+
+  // Strategy 3: anchored standalone official Codex usage-limit service error at the very tail
+  // (only when verifiedQuotaEvent === true, e.g. when provider error text differed from data.message or was structured-only)
+  const suffixMatch = normRight.match(TRAILING_QUOTA_ERROR_SUFFIX_RE);
+  if (suffixMatch && typeof suffixMatch.index === 'number') {
+    const before = normRight.slice(0, suffixMatch.index);
+    if (isAllowedQuotaTailBoundary(before)) {
+      return {
+        text: trimCleanTrailingSeparator(before, ''),
+        stripped: true,
+        removed: rawText.slice(before.length),
+      };
+    }
+  }
+
+  return { text: rawText, stripped: false, removed: '' };
+}

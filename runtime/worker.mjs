@@ -28,6 +28,7 @@ import {
   extractTerminalSessionFailure,
   buildQuotaContinuationPrompt,
 } from './quota-worker.mjs';
+import { stripVerifiedTrailingQuotaError } from './codex-quota-wait.mjs';
 
 const PLAN_MODE_SYSTEM_NOTICE = [
   '【当前处于 Plan 仅规划模式】',
@@ -356,6 +357,7 @@ process.once('message', async ({
 
     async function runPromptTurn(payload) {
       let turnOutput = '';
+      let lastTextChunk = '';
       let sawAcpResponse = false;
       let sawVerifiableQuotaProgress = false;
       const promptSessionInfoUpdates = [];
@@ -461,6 +463,7 @@ process.once('message', async ({
             confirmPendingQuotaResume('first_text');
           }
           const safeChunk = redactText(chunk.text);
+          lastTextChunk = safeChunk;
           turnOutput += safeChunk;
           pending += safeChunk;
           if (turnOutput.length > 160000) throw new Error('Output limit exceeded');
@@ -470,6 +473,11 @@ process.once('message', async ({
           try {
             Object.defineProperty(turnErr, '__promptSessionInfoUpdates', {
               value: promptSessionInfoUpdates,
+              enumerable: false,
+              configurable: true,
+            });
+            Object.defineProperty(turnErr, '__lastTextChunk', {
+              value: lastTextChunk,
               enumerable: false,
               configurable: true,
             });
@@ -489,7 +497,15 @@ process.once('message', async ({
       if (!cancelling) {
         const terminalFailure = extractTerminalSessionFailure(lastPromptResponseMeta, promptSessionInfoUpdates);
         if (terminalFailure) {
-          throw buildTerminalSessionFailureError(terminalFailure, promptSessionInfoUpdates);
+          const termErr = buildTerminalSessionFailureError(terminalFailure, promptSessionInfoUpdates);
+          try {
+            Object.defineProperty(termErr, '__lastTextChunk', {
+              value: lastTextChunk,
+              enumerable: false,
+              configurable: true,
+            });
+          } catch {}
+          throw termErr;
         }
       }
       // Valid no-text ACP completion (session/prompt returned stopReason end_turn cleanly while agent stayed alive).
@@ -681,6 +697,18 @@ process.once('message', async ({
             nowMs: Date.now(),
           });
           if (detected !== null) {
+            if (pending) {
+              const cleanedPending = stripVerifiedTrailingQuotaError(pending, {
+                verifiedQuotaEvent: true,
+                lastChunk: typeof turnErr?.__lastTextChunk === 'string' ? turnErr.__lastTextChunk : '',
+                failureSignal: turnErr,
+                updates,
+                transformCandidate: redactText,
+              });
+              if (cleanedPending.stripped) {
+                pending = cleanedPending.text;
+              }
+            }
             const proc = agent.connection.agentProcess;
             if (!proc || proc.exitCode !== null || proc.signalCode !== null) {
               const lostErr = buildCodexQuotaManualError('connection_lost');

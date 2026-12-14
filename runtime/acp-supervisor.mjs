@@ -40,6 +40,7 @@ import {
   buildQuotaWaitState,
   detectCodexQuotaWait,
   formatCodexResetTimeLabel,
+  stripVerifiedTrailingQuotaError,
   waitForCodexReset,
 } from './codex-quota-wait.mjs';
 
@@ -758,24 +759,20 @@ export async function withAcpSupervisorSession(
           turnState.stage = 'awaiting_prompt_response';
           resetWatchdog();
           emitProgress({ kind: 'stage', stage: 'awaiting_prompt_response', label: `${profile.name} 正在思考…` });
+          const computeStreamingPreview = buf => {
+            if (turnState.rawMarkdownStream) {
+              const trimmedStart = buf.trimStart();
+              const maybeJson = trimmedStart.startsWith('{') || /^```json\b/i.test(trimmedStart);
+              const replyText = maybeJson ? extractStreamingReplyPreview(buf).replyText : buf;
+              return { replyText, action: 'direct' };
+            }
+            return extractStreamingReplyPreview(buf);
+          };
+
           turnState.activeChunkSink = chunk => {
             lastChunkText = chunk;
             out += chunk;
-            if (turnState.rawMarkdownStream) {
-              const trimmedStart = out.trimStart();
-              const maybeJson = trimmedStart.startsWith('{') || /^```json\b/i.test(trimmedStart);
-              const nextText = maybeJson ? extractStreamingReplyPreview(out).replyText : out;
-              if (nextText !== lastPreviewText) {
-                lastPreviewText = nextText;
-                emitProgress({
-                  kind: 'reply',
-                  text: redactText(nextText),
-                  action: 'direct',
-                });
-              }
-              return;
-            }
-            const preview = extractStreamingReplyPreview(out);
+            const preview = computeStreamingPreview(out);
             if (preview.replyText !== lastPreviewText || preview.action !== lastPreviewAction) {
               lastPreviewText = preview.replyText;
               lastPreviewAction = preview.action;
@@ -803,28 +800,27 @@ export async function withAcpSupervisorSession(
             return null;
           };
 
-          const stripTrailingQuotaErrorChunk = (failureSignal) => {
-            if (!lastChunkText) return;
-            const errStrings = [
-              failureSignal?.data?.message,
-              failureSignal?.data?.additionalDetails,
-              failureSignal?.message,
-              failureSignal?._meta?.jetbrains?.air?.sessionFailure?.details,
-              failureSignal?._meta?.jetbrains?.air?.sessionFailure?.title,
-            ].filter(s => typeof s === 'string' && s.trim());
-            const trimmedChunk = lastChunkText.trim();
-            const isQuotaErrorChunk =
-              /you(?:'|’)?ve\s+hit\s+your\s+usage\s+limit|usage\s+limit\s+(?:exceeded|reached)|usagelimitexceeded/i.test(trimmedChunk) ||
-              errStrings.some(s => trimmedChunk.includes(s.trim()) || s.trim().includes(trimmedChunk));
-            if (isQuotaErrorChunk && out.endsWith(lastChunkText)) {
-              out = out.slice(0, out.length - lastChunkText.length);
-              lastChunkText = '';
-              lastPreviewText = '';
-              lastPreviewAction = null;
-              if (!out.trim()) {
-                emitProgress({ kind: 'reset' });
-              }
-            }
+          const stripTrailingQuotaErrorChunk = (failureSignal, updates = []) => {
+            const cleaned = stripVerifiedTrailingQuotaError(out, {
+              verifiedQuotaEvent: true,
+              lastChunk: lastChunkText,
+              failureSignal,
+              updates,
+            });
+            if (!cleaned.stripped) return false;
+            out = cleaned.text;
+            lastChunkText = '';
+            const nextPreview = out.trim()
+              ? computeStreamingPreview(out)
+              : { replyText: '', action: lastPreviewAction || 'direct' };
+            lastPreviewText = nextPreview.replyText;
+            lastPreviewAction = nextPreview.action;
+            emitProgress({
+              kind: 'reply',
+              text: redactText(nextPreview.replyText),
+              action: nextPreview.action,
+            });
+            return true;
           };
 
           const buildTypedSessionFailureError = (promptRes, { afterQuotaWait = false } = {}) => {
@@ -926,6 +922,7 @@ export async function withAcpSupervisorSession(
                 }
               } else {
                 turnState.quotaExhaustedDetected = true;
+                stripTrailingQuotaErrorChunk(failureSignal, turnState.promptSessionInfoUpdates);
 
                 if (!Number.isFinite(quotaHit.resetAtMs)) {
                   clearQuotaWaitProgress();
@@ -955,8 +952,6 @@ export async function withAcpSupervisorSession(
                     nowMs: nowFn(),
                   });
                 }
-
-                stripTrailingQuotaErrorChunk(failureSignal);
 
                 const resetLabel = formatCodexResetTimeLabel(quotaHit.resetAtMs, { nowMs: nowFn() });
                 const waitingState = buildQuotaWaitState(quotaHit.resetAtMs, 'waiting');
@@ -1069,6 +1064,7 @@ export async function withAcpSupervisorSession(
                     nowMs: nowFn(),
                   });
                   if (secondHit) {
+                    stripTrailingQuotaErrorChunk(contFailureSignal, turnState.promptSessionInfoUpdates);
                     clearQuotaWaitProgress();
                     throw buildCodexQuotaManualError('second_exhaustion', {
                       resetAtMs: secondHit.resetAtMs,

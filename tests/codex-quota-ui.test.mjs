@@ -351,6 +351,12 @@ exec "${process.execPath}" -e "const fs=require('fs');const f=${JSON.stringify(c
       role: 'user',
       content: '这是一条普通空闲对照对话。',
     });
+    store.addMessage({
+      conversationId: convIdleId,
+      runId: null,
+      role: 'assistant',
+      content: '正常说明：如果服务端返回 "You\'ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro) or try again at 2026-12-14T01:40:35Z." 请等待额度重置。',
+    });
   } finally {
     store.db.close();
   }
@@ -486,6 +492,7 @@ exec "${process.execPath}" -e "const fs=require('fs');const f=${JSON.stringify(c
 
       const liveTurn = document.getElementById('conversation-live-turn');
       const headDisplay = getComputedStyle(liveTurn.querySelector('.live-turn-head')).display;
+      const liveBodyText = liveTurn.querySelector('.live-turn-md')?.textContent?.trim() || '';
       const card = document.getElementById('live-turn-quota-card');
       const titleText = card.querySelector('.quota-wait-title')?.textContent || '';
       const detail1 = card.querySelector('.quota-wait-detail')?.textContent || '';
@@ -497,6 +504,7 @@ exec "${process.execPath}" -e "const fs=require('fs');const f=${JSON.stringify(c
       return {
         hasQuotaWaitCls: liveTurn.classList.contains('has-quota-wait'),
         headDisplay,
+        liveBodyText,
         titleText,
         detail1,
         detail2,
@@ -511,6 +519,9 @@ exec "${process.execPath}" -e "const fs=require('fs');const f=${JSON.stringify(c
 
     assert.equal(mainUiCheck.hasQuotaWaitCls, true);
     assert.equal(mainUiCheck.headDisplay, 'none', 'Duplicate .live-turn-head + elapsed timer must be hidden during quota wait');
+    assert.ok(mainUiCheck.liveBodyText.includes('已读取目标文件并整理第一阶段分析。'), `Main session must preserve preceding reply text, got: ${mainUiCheck.liveBodyText}`);
+    assert.doesNotMatch(mainUiCheck.liveBodyText, /usage limit|Upgrade to Pro|chatgpt\.com\/explore\/pro/i, `Main session live preview must NOT show English usage-limit/Upgrade tail: ${mainUiCheck.liveBodyText}`);
+    assert.equal(mainUiCheck.liveBodyText.includes(sharedResetIso), false, `Main session live preview must NOT show raw UTC timestamp: ${mainUiCheck.liveBodyText}`);
     assert.match(mainUiCheck.titleText, /等待 Codex 额度恢复/);
     assert.match(mainUiCheck.detail1, /剩余 \d+ 分 \d{2} 秒/);
     assert.notEqual(mainUiCheck.detail1, mainUiCheck.detail2, 'Local-clock countdown must advance text in place');
@@ -544,10 +555,11 @@ exec "${process.execPath}" -e "const fs=require('fs');const f=${JSON.stringify(c
       const qw = liveQuotaWaitByConv.get(${JSON.stringify(convMainId)});
       const cardVisible = !document.getElementById('live-turn-quota-card')?.classList.contains('hidden');
 
-      // Switch to idle conv -> hidden; switch back -> restored
+      // Switch to idle conv -> hidden AND normal quoted usage-limit text is untouched; switch back -> restored
       openDraft(drafts.find(d => d.id === ${JSON.stringify(convIdleId)}));
       await wait(100);
       const hiddenOnIdle = document.getElementById('live-turn-quota-card')?.classList.contains('hidden');
+      const idleTurnsText = document.getElementById('conversation-turns')?.textContent || '';
       openDraft(drafts.find(d => d.id === ${JSON.stringify(convMainId)}));
       await wait(100);
       const restoredAfterSwitch = !document.getElementById('live-turn-quota-card')?.classList.contains('hidden');
@@ -581,6 +593,7 @@ exec "${process.execPath}" -e "const fs=require('fs');const f=${JSON.stringify(c
         reloadedTurnId: qw?.turnId || '',
         cardVisible,
         hiddenOnIdle,
+        idleTurnsText,
         restoredAfterSwitch,
         analyticsVisible,
         clearedAfterCancel,
@@ -592,6 +605,7 @@ exec "${process.execPath}" -e "const fs=require('fs');const f=${JSON.stringify(c
     assert.equal(reloadedMain.reloadedTurnId, turn1Wait.turnId);
     assert.equal(reloadedMain.cardVisible, true);
     assert.equal(reloadedMain.hiddenOnIdle, true);
+    assert.match(reloadedMain.idleTurnsText, /Upgrade to Pro/, 'Normal assistant message quoting Upgrade to Pro / usage limit must NOT be stripped');
     assert.equal(reloadedMain.restoredAfterSwitch, true);
     assert.equal(reloadedMain.analyticsVisible, true);
     assert.equal(reloadedMain.clearedAfterCancel, true);
@@ -751,11 +765,18 @@ exec "${process.execPath}" -e "const fs=require('fs');const f=${JSON.stringify(c
       }
       const expandedSummary = document.getElementById('plan-summary')?.textContent || '';
       const dotCls = document.getElementById('exec-summary-dot')?.className || '';
-      const rows = [...document.querySelectorAll('#agents-roster .pipeline-item')].map(el => ({
-        taskId: el.dataset.taskId,
-        oneliner: el.querySelector('.pipeline-oneliner')?.textContent || '',
-        hasCountdownAttr: el.querySelector('.pipeline-oneliner')?.dataset?.quotaCountdown === '1',
-      }));
+      const runTasks = getDisplayedRunTasks(dSub);
+      const rows = [...document.querySelectorAll('#agents-roster .pipeline-item')].map(el => {
+        const taskId = el.dataset.taskId;
+        const item = runTasks.find(t => t && t.taskId === taskId) || null;
+        return {
+          taskId,
+          oneliner: el.querySelector('.pipeline-oneliner')?.textContent || '',
+          hasCountdownAttr: el.querySelector('.pipeline-oneliner')?.dataset?.quotaCountdown === '1',
+          consoleText: el.querySelector('.pipeline-console')?.textContent?.trim() || '',
+          copyLiveText: item ? getTaskLiveText(item).trim() : '',
+        };
+      });
       return { collapsedSummary, expandedSummary, dotCls, rows };
     })()`);
 
@@ -764,6 +785,15 @@ exec "${process.execPath}" -e "const fs=require('fs');const f=${JSON.stringify(c
     assert.equal(parallelUi.dotCls.includes('pulse'), false);
     assert.equal(parallelUi.rows.length, 2);
     assert.equal(parallelUi.rows.every(r => r.hasCountdownAttr), true);
+    for (const row of parallelUi.rows) {
+      assert.ok(row.copyLiveText.includes('已读取目标文件并整理第一阶段分析。'), `Subtask ${row.taskId} copy/live text must preserve preceding text, got: ${row.copyLiveText}`);
+      assert.doesNotMatch(row.copyLiveText, /usage limit|Upgrade to Pro|chatgpt\.com\/explore\/pro/i, `Subtask ${row.taskId} copy/live text must NOT leak provider quota tail: ${row.copyLiveText}`);
+      assert.equal(row.copyLiveText.includes(sharedResetIso), false, `Subtask ${row.taskId} copy/live text must NOT leak raw UTC reset ISO: ${row.copyLiveText}`);
+      if (row.consoleText) {
+        assert.doesNotMatch(row.consoleText, /usage limit|Upgrade to Pro|chatgpt\.com\/explore\/pro/i);
+        assert.equal(row.consoleText.includes(sharedResetIso), false);
+      }
+    }
 
     await snap('u74-parallel-1280-light.png', { width: 1280, height: 820, theme: 'light' });
     await snap('u74-parallel-1280-dark.png', { width: 1280, height: 820, theme: 'dark' });
@@ -784,6 +814,9 @@ exec "${process.execPath}" -e "const fs=require('fs');const f=${JSON.stringify(c
       const bannerTitle = document.querySelector('#agent-thread-quota-banner .quota-wait-title')?.textContent || '';
       const bannerDetail = document.querySelector('#agent-thread-quota-banner .quota-wait-detail')?.textContent || '';
       const dotCls = document.querySelector('#agent-thread-reader .agent-thread-head .roster-dot')?.className || '';
+      const assistantNodes = [...document.querySelectorAll('#agent-thread-reader .agent-thread-entry.agent-thread-assistant')];
+      const renderedReplyText = assistantNodes.map(n => n.querySelector('.agent-thread-md')?.textContent?.trim() || '').join('\\n');
+      const copySegTexts = assistantNodes.map(n => String(n._segText || '').trim());
       window.dispatchEvent(new Event('focus'));
       document.dispatchEvent(new Event('visibilitychange'));
       await wait(60);
@@ -801,7 +834,7 @@ exec "${process.execPath}" -e "const fs=require('fs');const f=${JSON.stringify(c
         sourceMode: 'split',
       });
       await wait(260);
-      return { pillText, bannerTitle, bannerDetail, dotCls, analyticsOpened };
+      return { pillText, bannerTitle, bannerDetail, dotCls, analyticsOpened, renderedReplyText, copySegTexts };
     })()`);
 
     assert.match(drawerInfo.pillText, /等待 Codex 额度恢复/);
@@ -810,6 +843,14 @@ exec "${process.execPath}" -e "const fs=require('fs');const f=${JSON.stringify(c
     assert.doesNotMatch(drawerInfo.bannerTitle + drawerInfo.bannerDetail, /额度已恢复/);
     assert.equal(drawerInfo.dotCls.includes('pulse'), false);
     assert.equal(drawerInfo.analyticsOpened, true);
+    assert.ok(drawerInfo.renderedReplyText.includes('已读取目标文件并整理第一阶段分析。'), `Subtask detail reader must preserve preceding text, got: ${drawerInfo.renderedReplyText}`);
+    assert.doesNotMatch(drawerInfo.renderedReplyText, /usage limit|Upgrade to Pro|chatgpt\.com\/explore\/pro/i, `Subtask detail reader must NOT show English usage-limit/Upgrade tail: ${drawerInfo.renderedReplyText}`);
+    assert.equal(drawerInfo.renderedReplyText.includes(sharedResetIso), false, `Subtask detail reader must NOT show raw UTC reset ISO: ${drawerInfo.renderedReplyText}`);
+    assert.ok(drawerInfo.copySegTexts.some(t => t.includes('已读取目标文件并整理第一阶段分析。')), `Subtask 复制分段 text must preserve preceding text: ${JSON.stringify(drawerInfo.copySegTexts)}`);
+    for (const segCopy of drawerInfo.copySegTexts) {
+      assert.doesNotMatch(segCopy, /usage limit|Upgrade to Pro|chatgpt\.com\/explore\/pro/i, `Subtask 复制分段 must NOT include English usage-limit/Upgrade tail: ${segCopy}`);
+      assert.equal(segCopy.includes(sharedResetIso), false, `Subtask 复制分段 must NOT include raw UTC timestamp: ${segCopy}`);
+    }
 
     await snap('u74-subtask-1280-light.png', { width: 1280, height: 820, theme: 'light' });
     await snap('u74-subtask-1280-dark.png', { width: 1280, height: 820, theme: 'dark' });
@@ -896,20 +937,55 @@ exec "${process.execPath}" -e "const fs=require('fs');const f=${JSON.stringify(c
     assert.equal(subtaskCancelResult.alphaBannerHidden, true);
 
     // =========================================================================
-    // D. ORPHAN TASK REJECTION (NO LIVE WORKER): MUST REJECT QUOTA_WAIT_ORPHAN
-    //    AND NEVER FALSELY MARK CANCELLED!
+    // D. ORPHAN TASK REJECTION (NO LIVE WORKER) + IMMUTABLE AUDIT RECORD DISPLAY/COPY
+    //    SANITIZATION + NORMAL QUOTED SUBTASK PRESERVATION
     // =========================================================================
     let orphanAttemptId;
+    let normalAuditTaskId;
+    let normalAuditRunId;
+    const rawAuditTextWithTail = `前文审计保留。You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro) or try again at ${sharedResetIso}.\n\n`;
+    const normalQuotedSubtaskText = `正常子任务引用："You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro) or try again at ${sharedResetIso}."`;
     const orphanStore = new TaskStore(path.join(userDataDir, 'super-agent.sqlite'));
     try {
       const aOrphan = orphanStore.startAttempt(taskOrphanId, { maxConcurrency: 4 });
       orphanAttemptId = aOrphan.attemptId;
+      // Record raw message.delta WITH provider error tail followed by verified task.quota_waiting
+      // to verify display/copy strips the tail WITHOUT rewriting raw sa_events audit rows!
+      orphanStore.event(taskOrphanId, orphanAttemptId, 'message.delta', { text: rawAuditTextWithTail });
       orphanStore.pauseAttempt({ taskId: taskOrphanId, attemptId: orphanAttemptId, waitingReason: '等待 Codex 额度重置' });
       orphanStore.setTaskQuotaWait(taskOrphanId, orphanAttemptId, {
         provider: 'codex',
         resetAt: sharedResetIso,
         status: 'waiting',
       }, { waitingReason: '等待 Codex 额度重置' });
+      orphanStore.event(taskOrphanId, orphanAttemptId, 'task.quota_waiting', {
+        provider: 'codex',
+        resetAt: sharedResetIso,
+        status: 'waiting',
+      });
+
+      // Also record a normal completed subtask (NO task.quota_waiting) quoting the exact same words
+      const normalRec = orphanStore.record(
+        '正常引用额度提示文案对照子任务',
+        [{
+          id: 'normal_quote_1',
+          agentId: 'codex',
+          agent: 'Codex',
+          roleName: '文档整理',
+          kind: 'execute',
+          mode: 'read-only',
+          objective: '引用 Codex 错误提示原文用于文档说明',
+          acceptance: '完整保留引用文本',
+          dependsOn: [],
+        }],
+        randomUUID(),
+        { conversation: convIdleId, projectRoot: projectDir, workflowMode: 'orchestration' },
+      );
+      normalAuditRunId = normalRec[0].runId;
+      normalAuditTaskId = normalRec[0].taskId;
+      const aNorm = orphanStore.startAttempt(normalAuditTaskId, { maxConcurrency: 4 });
+      orphanStore.event(normalAuditTaskId, aNorm.attemptId, 'message.delta', { text: normalQuotedSubtaskText });
+      orphanStore.complete(normalAuditTaskId, aNorm.attemptId, 'SUCCEEDED', normalQuotedSubtaskText);
     } finally {
       orphanStore.db.close();
     }
@@ -926,21 +1002,60 @@ exec "${process.execPath}" -e "const fs=require('fs');const f=${JSON.stringify(c
         taskId: ${JSON.stringify(taskOrphanId)},
         sourceMode: 'split',
       });
-      await wait(240);
+      await wait(260);
+      const auditNodes = [...document.querySelectorAll('#agent-thread-reader .agent-thread-entry.agent-thread-assistant')];
+      const auditRendered = auditNodes.map(n => n.querySelector('.agent-thread-md')?.textContent?.trim() || '').join('\\n');
+      const auditCopySegs = auditNodes.map(n => String(n._segText || '').trim());
 
       // Click cancel button on orphan task -> must fail cleanly with inline error, NEVER falsely mark CANCELLED!
       document.getElementById('agent-thread-quota-cancel-btn')?.click();
       await wait(240);
       const inlineErr = document.getElementById('agent-thread-quota-error')?.textContent || '';
       const [afterOrphan] = await window.desktop.status([${JSON.stringify(taskOrphanId)}]);
+
+      // Now open the normal completed subtask (no task.quota_waiting) -> quoted wording MUST stay intact!
+      openDraft(drafts.find(d => d.id === ${JSON.stringify(convIdleId)}));
+      await wait(120);
+      await refreshActiveRun();
+      await wait(120);
+      agentThreadReader.open({
+        convId: ${JSON.stringify(convIdleId)},
+        runId: ${JSON.stringify(normalAuditRunId)},
+        taskId: ${JSON.stringify(normalAuditTaskId)},
+        sourceMode: 'split',
+      });
+      await wait(260);
+      const normNodes = [...document.querySelectorAll('#agent-thread-reader .agent-thread-entry.agent-thread-assistant')];
+      const normRendered = normNodes.map(n => n.querySelector('.agent-thread-md')?.textContent?.trim() || '').join('\\n');
+      const normCopySegs = normNodes.map(n => String(n._segText || '').trim());
+
       return {
+        auditRendered,
+        auditCopySegs,
         inlineErr,
         orphanStateAfter: afterOrphan?.state || '',
+        normRendered,
+        normCopySegs,
       };
     })()`);
 
+    assert.equal(orphanCheck.auditRendered, '前文审计保留。', 'Display-layer defense-in-depth must omit trailing provider error before task.quota_waiting while preserving preceding text');
+    assert.deepEqual(orphanCheck.auditCopySegs, ['前文审计保留。'], 'Copy-segment text must omit trailing provider error before task.quota_waiting');
     assert.match(orphanCheck.inlineErr, /孤儿任务|不存在|已退出/, `Orphan cancel must reject explicitly, got: ${orphanCheck.inlineErr}`);
     assert.equal(orphanCheck.orphanStateAfter, 'RUNNING', 'Orphan task must NOT be falsely marked CANCELLED');
+    assert.ok(orphanCheck.normRendered.includes('Upgrade to Pro') && orphanCheck.normRendered.includes(sharedResetIso), 'Normal subtask quoting usage limit without task.quota_waiting must stay intact');
+    assert.ok(orphanCheck.normCopySegs.some(s => s.includes('Upgrade to Pro') && s.includes(sharedResetIso)), 'Normal subtask copy-segment text must stay intact');
+
+    // Verify raw sa_events audit row in SQLite was NEVER rewritten!
+    const verifyAuditStore = new TaskStore(path.join(userDataDir, 'super-agent.sqlite'));
+    try {
+      const rawRow = verifyAuditStore.db
+        .prepare("SELECT payload FROM sa_events WHERE task=? AND type='message.delta' ORDER BY seq ASC LIMIT 1")
+        .get(taskOrphanId);
+      assert.equal(JSON.parse(rawRow.payload).text, rawAuditTextWithTail, 'Raw sa_events audit record must NEVER be rewritten');
+    } finally {
+      verifyAuditStore.db.close();
+    }
 
     // =========================================================================
     // E. ZERO ACCOUNT QUOTA QUERIES VERIFICATION
